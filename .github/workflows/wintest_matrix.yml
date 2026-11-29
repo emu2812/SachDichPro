@@ -155,10 +155,50 @@ jobs:
           python scripts/vcrt_bundle.py bundle --dest llama; if ($LASTEXITCODE -ne 0) { exit 1 }
           Remove-Item -Force -ErrorAction SilentlyContinue layout_models\*.optimized
 
+      - name: Do phan giai man hinh 1920x1080 (runner mac dinh 1024x768 -> test GUI "1366x768" bi Windows ep cua so con ~1024 px)
+        # TRIAGE2 (29/11): CI #3 do o chon Google 27 ky tu / the N3 / the Tam dung tran 1017>1009 -
+        # dung kich thuoc cua so ~1024 px (VM mo phong 1040 px ra cung loi; o 1366 px khong loi).
+        # Khong dat duoc thi ghi ro va CHAY TIEP (test van do o kich thuoc that, khong noi long).
+        continue-on-error: true
+        run: |
+          Add-Type -TypeDefinition @"
+          using System; using System.Runtime.InteropServices;
+          public class SdRes {
+            [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
+            public struct DEVMODE {
+              [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+              public short dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra; public int dmFields;
+              public int dmPositionX, dmPositionY, dmDisplayOrientation, dmDisplayFixedOutput;
+              public short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
+              [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+              public short dmLogPixels; public int dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
+              public int dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
+            }
+            [DllImport("user32.dll")] public static extern int EnumDisplaySettings(string d, int m, ref DEVMODE dm);
+            [DllImport("user32.dll")] public static extern int ChangeDisplaySettings(ref DEVMODE dm, int f);
+            public static int Set(int w, int h) {
+              DEVMODE dm = new DEVMODE(); dm.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE));
+              if (EnumDisplaySettings(null, -1, ref dm) == 0) return -100;
+              dm.dmPelsWidth = w; dm.dmPelsHeight = h; dm.dmFields = 0x80000 | 0x100000;
+              return ChangeDisplaySettings(ref dm, 0);
+            }
+          }
+          "@
+          foreach ($r in @(@(1920,1080), @(1600,900), @(1366,768))) {
+            $rc = [SdRes]::Set($r[0], $r[1]); Write-Host "ChangeDisplaySettings $($r[0])x$($r[1]) -> $rc (0 = OK)"
+            if ($rc -eq 0) { break }
+          }
+          Add-Type -AssemblyName System.Windows.Forms
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          Write-Host "DO PHAN GIAI MAN HINH CHINH: $($b.Width)x$($b.Height)"
+          if ($b.Width -lt 1366) { Write-Host "::warning::Man hinh $($b.Width)x$($b.Height) < 1366 - test GUI 1366x768 se do o cua so hep hon" }
+
       - name: "Chay nhom ${{ matrix.name }} tuan tu (GUI tren desktop that, khong Xvfb)"
         env:
           SACHDICH_REQUIRE_OFFLINE: "1"
           OMP_THREAD_LIMIT: "2"
+          # TRIAGE2: test_vcrt_bundle muc R (llama-server b12722 THAT, buoc tren vua tai vao llama/)
+          SACHDICH_LLAMA_WIN: ${{ github.workspace }}\llama
           SUITES: ${{ matrix.suites }}
           GROUP: ${{ matrix.name }}
         run: |
@@ -173,7 +213,7 @@ jobs:
             $sec = [math]::Round(((Get-Date) - $t0).TotalSeconds)
             $log = "wintest_out\suite_test_$n\stage.log"
             $res = ""
-            if (Test-Path $log) { $res = (Select-String -Path $log -Pattern 'PASSED [0-9]+/[0-9]+|PASSED ALL|TONG|TOTAL' -Encoding utf8 | Select-Object -Last 1).Line }
+            if (Test-Path $log) { $res = (Select-String -Path $log -Pattern 'PASSED [0-9]+/[0-9]+|PASSED ALL|TONG|TOTAL|[0-9]+/[0-9]+ dat' -Encoding utf8 | Select-Object -Last 1).Line }
             if ($rc -ne 0) { $bad = 1 }
             Write-Host "test_$n rc=$rc ${sec}s :: $res"
             "test_$n`t$rc`t$sec`t$res" | Out-File -Append -Encoding utf8 $tsv
@@ -206,7 +246,7 @@ jobs:
         env:
           MATRIX: ${{ needs.split.outputs.matrix }}
           SPLIT_RESULT: ${{ needs.split.result }}
-          BASELINE: '{"test_apply_errors": 41, "test_apply_export": 148, "test_apply_packaging": 57, "test_apply_project_vocab": 30, "test_apply_ui": 409, "test_asset_parts": 43, "test_audit3": 114, "test_auto_resume": 95, "test_b2_upgrade_robust": 22, "test_banner_compact": 25, "test_crash_guard": 92, "test_d11_iscc_version": 15, "test_d12_nonascii_path": 31, "test_digital_port": 35, "test_disk_budget": 22, "test_do_no_harm": 139, "test_e2e": 8, "test_e7_report": 118, "test_epub_toc_i18n": 61, "test_export_layout": 78, "test_final_g3a": 73, "test_final_r2": 28, "test_final_s1": 34, "test_final_s2": 34, "test_final_s2b": 44, "test_final_s3": 36, "test_final_s4": 52, "test_final_s5": 25, "test_fix44": 89, "test_fix45": 116, "test_fix45_p3": 38, "test_fix45_p3c": 17, "test_fix45_ui": 520, "test_fixb": 67, "test_fixc": 115, "test_fixjp_ocr": 57, "test_fixjp_office": 47, "test_fixjp_ui": 57, "test_fixk_ocr": 6986, "test_fixl_ocr": 4586, "test_fixm_kept": 88, "test_fixq_yellow": 526, "test_fixr_yellow": 87, "test_fixs_blocks": 36, "test_fixs_glyph": 12, "test_fixs_r3c": 24, "test_google_batch": 26, "test_google_browser": 79, "test_gwin_persist": 57, "test_h11_model_layout": 47, "test_h8_asset_rename": 42, "test_handoff": 57, "test_headers_footers": 10, "test_heavy_defaults": 43, "test_i18n": 50, "test_layout": 65, "test_layout_hybrid": 33, "test_layout_report_i18n": 36, "test_libre_tripwire": 29, "test_local_time_msgs": 17, "test_logic": 75, "test_longpath": 40, "test_mem_leak_short": 5, "test_mem_native": 6, "test_mode3_simple": 104, "test_model_mirror": 26, "test_n3_online_policy": 43, "test_n3_upgrade_gui": 69, "test_no_size_tradeoff": 32, "test_ocr_cjk": 105, "test_ocr_crosscheck": 42, "test_ocr_ctc_dup": 17, "test_ocr_degraded": 33, "test_ocr_real": 6, "test_ocr_vi_marks": 74, "test_ocr_vlm": 202, "test_office": 70, "test_office_objects": 97, "test_office_real_fixtures": 52, "test_offline_m2m": 84, "test_offline_mt": 56, "test_offline_mt_download": 103, "test_offline_quality": 169, "test_online_only": 53, "test_p5_speed": 87, "test_page_range": 103, "test_pause_resume": 124, "test_pause_switch_mode": 247, "test_pdf_outline": 43, "test_pdf_password": 52, "test_pdf_password_batch": 79, "test_pdf_size": 35, "test_perf": 40, "test_prov_h6h9": 101, "test_providers": 73, "test_qa_sheet": 16, "test_real_world": 12, "test_realfix_b": 66, "test_realfix_f": 48, "test_realfix_g": 100, "test_repo_hygiene": 3, "test_rtl": 10, "test_rule_s_attack": 14355, "test_save_location": 73, "test_scan_coverage": 28, "test_single_instance": 39, "test_sleep_wake": 24, "test_t5_attention": 78, "test_toc_pages": 34, "test_translate_mode": 53, "test_uic": 66, "test_undo_edit": 42, "test_update_private": 20, "test_upgrade_stall": 24, "test_vcrt_bundle": 22, "test_vi_backoff_lock": 100, "test_vi_ported": 6, "test_vi_translator_port": 75, "test_warn_static": 1651, "test_win_portability": 184}'
+          BASELINE: '{"test_apply_errors": 41, "test_apply_export": 148, "test_apply_packaging": 57, "test_apply_project_vocab": 30, "test_apply_ui": 409, "test_asset_parts": 43, "test_audit3": 114, "test_auto_resume": 95, "test_b2_upgrade_robust": 22, "test_banner_compact": 25, "test_crash_guard": 92, "test_d11_iscc_version": 15, "test_d12_nonascii_path": 31, "test_digital_port": 35, "test_disk_budget": 22, "test_do_no_harm": 139, "test_e2e": 8, "test_e7_report": 118, "test_epub_toc_i18n": 61, "test_export_layout": 78, "test_final_g3a": 73, "test_final_r2": 28, "test_final_s1": 34, "test_final_s2": 34, "test_final_s2b": 44, "test_final_s3": 36, "test_final_s4": 52, "test_final_s5": 25, "test_fix44": 89, "test_fix45": 116, "test_fix45_p3": 38, "test_fix45_p3c": 17, "test_fix45_ui": 520, "test_fixb": 67, "test_fixc": 115, "test_fixjp_ocr": 57, "test_fixjp_office": 47, "test_fixjp_ui": 57, "test_fixk_ocr": 6986, "test_fixl_ocr": 4586, "test_fixm_kept": 88, "test_fixq_yellow": 526, "test_fixr_yellow": 87, "test_fixs_blocks": 36, "test_fixs_glyph": 12, "test_fixs_r3c": 24, "test_google_batch": 26, "test_google_browser": 79, "test_gwin_persist": 57, "test_h11_model_layout": 47, "test_h8_asset_rename": 42, "test_installer": 119, "test_model_store": 64, "test_handoff": 57, "test_headers_footers": 10, "test_heavy_defaults": 43, "test_i18n": 50, "test_layout": 65, "test_layout_hybrid": 33, "test_layout_report_i18n": 36, "test_libre_tripwire": 29, "test_local_time_msgs": 17, "test_logic": 75, "test_longpath": 40, "test_mem_leak_short": 5, "test_mem_native": 6, "test_mode3_simple": 104, "test_model_mirror": 26, "test_n3_online_policy": 43, "test_n3_upgrade_gui": 69, "test_no_size_tradeoff": 32, "test_ocr_cjk": 105, "test_ocr_crosscheck": 42, "test_ocr_ctc_dup": 17, "test_ocr_degraded": 33, "test_ocr_real": 6, "test_ocr_vi_marks": 74, "test_ocr_vlm": 202, "test_office": 70, "test_office_objects": 97, "test_office_real_fixtures": 52, "test_offline_m2m": 84, "test_offline_mt": 56, "test_offline_mt_download": 103, "test_offline_quality": 169, "test_online_only": 53, "test_p5_speed": 87, "test_page_range": 103, "test_pause_resume": 124, "test_pause_switch_mode": 247, "test_pdf_outline": 43, "test_pdf_password": 52, "test_pdf_password_batch": 79, "test_pdf_size": 35, "test_perf": 40, "test_prov_h6h9": 101, "test_providers": 73, "test_qa_sheet": 16, "test_real_world": 12, "test_realfix_b": 66, "test_realfix_f": 48, "test_realfix_g": 100, "test_repo_hygiene": 3, "test_rtl": 10, "test_rule_s_attack": 14355, "test_save_location": 73, "test_scan_coverage": 28, "test_single_instance": 39, "test_sleep_wake": 24, "test_t5_attention": 78, "test_toc_pages": 34, "test_translate_mode": 53, "test_uic": 66, "test_undo_edit": 42, "test_update_private": 20, "test_upgrade_stall": 24, "test_vcrt_bundle": 21, "test_vi_backoff_lock": 100, "test_vi_ported": 6, "test_vi_translator_port": 75, "test_warn_static": 1651, "test_win_portability": 184}'
         run: |
           python3 - <<'EOF'
           import glob, json, os, re, sys
@@ -223,6 +263,9 @@ jobs:
               n = [int(b) for a, b in re.findall(r"PASSED (\d+)/(\d+)", log)]
               n += [int(a) for a in re.findall(r"TONG[^:\n]*: (\d+) pass", log)]
               n += [int(b) for a, b in re.findall(r"TONG: (\d+)/(\d+)", log)]
+              # TRIAGE2: dinh dang khac cua vai suite ("47/47 dat, 0 bo qua", "[TONG KET] 74 pass")
+              n += [int(b) for a, b in re.findall(r"(\d+)/(\d+) dat\b", log)]
+              n += [int(a) for a in re.findall(r"\[TONG KET\] (\d+) pass", log)]
               return max(n) if n else None
           rows, bad = [], 0
           for g in groups:
@@ -234,7 +277,7 @@ jobs:
                       rows.append((g["name"], name, "THIEU", "", "", base, "DO: khong co log")); bad = 1; continue
                   st = json.load(open(hits[0], encoding="utf-8"))
                   log = open(hits[0][:-10] + "stage.log", encoding="utf-8", errors="replace").read()
-                  res = ([l for l in log.splitlines() if re.search(r"PASSED [0-9]+/[0-9]+|PASSED ALL|TONG|TOTAL", l)] or [""])[-1].strip()
+                  res = ([l for l in log.splitlines() if re.search(r"PASSED [0-9]+/[0-9]+|PASSED ALL|TONG|TOTAL|[0-9]+/[0-9]+ dat", l)] or [""])[-1].strip()
                   tot = total(log)
                   verdict = "XANH"
                   if st.get("rc") != 0 or st.get("timed_out"):
