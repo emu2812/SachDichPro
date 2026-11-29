@@ -103,6 +103,9 @@ finally:
 # File that tren dia (Linux cho phep '\' trong ten file -> mo phong dung byte).
 _d = tempfile.mkdtemp(prefix="r2drop-")
 _bs = os.path.join(_d, "Sách\\Tim mạch {1}.pdf")
+if os.name == "nt":
+    # Windows: '\\' la dau phan cach -> file THAT trong thu muc con "Sách" (duong dan Windows that)
+    os.makedirs(os.path.dirname(_bs), exist_ok=True)
 open(_bs, "wb").close()
 check("R2-1: file that ten co '\\' + {} + dau cach + dau -> nhan dung",
       _gui.split_drop_data("{" + _bs + "}", _tcl.splitlist) == [_bs])
@@ -236,8 +239,10 @@ if sys.platform == "win32":
 else:
     import fcntl
     fcntl.flock(h, fcntl.LOCK_EX | fcntl.LOCK_NB)
-with open(p, "r+b") as w:
-    w.seek(0); w.write(b"0"); w.seek(1)
+with open(p, "r+b") as w:  # nhu app (profile_lock): Windows KHONG ghi byte 0 da khoa (msvcrt khoa bat buoc)
+    if sys.platform != "win32":
+        w.seek(0); w.write(b"0")
+    w.seek(1)
     w.write(("%s %d\n" % (rec if rec != "self" else os.getpid(), time.time())).encode()); w.truncate()
 print("LOCKED", flush=True)
 time.sleep(hold)

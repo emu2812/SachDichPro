@@ -290,7 +290,10 @@ with _isolate.tempdir() as d:
                 mock.patch("os.path.isfile", side_effect=_pf_isfile):
             check("F6 KHONG goi kem, KHONG PATH -> Program Files",
                   config.find_tesseract({}) == r"C:\Program Files\Tesseract-OCR\tesseract.exe")
-        with mock.patch("shutil.which", return_value=None):
+        # may CI Windows CO Tesseract that o Program Files (choco) -> gia lap "khong co o dau" ca
+        # Program Files (truoc day test doc trung file that cua runner -> do sai).
+        with mock.patch("shutil.which", return_value=None), \
+                mock.patch("os.path.isfile", return_value=False):
             check("F7 khong tim thay o dau -> '' (de GUI bao ro)", config.find_tesseract({}) == "")
 
 # ================================================================ E. gac bo test

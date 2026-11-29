@@ -27,8 +27,31 @@ D = gb._parse_persist_arg(sys.argv[1:]) or os.environ.get("GWIN_DIR") or "."
 
 
 def log(ev):
-    with open(os.path.join(D, "windows.log"), "a", encoding="utf-8") as f:
-        f.write(f"{os.getpid()} {ev}\n")
+    """Ghi 1 dong '<pid> <su kien>'. Nhieu tien trinh cung ghi: Windows 'a' KHONG nguyen tu giua
+    cac tien trinh (PC wintest: dong bi tron -> 'not enough values to unpack') -> khoa file."""
+    line = f"{os.getpid()} {ev}\n".encode()
+    with open(os.path.join(D, "windows.log.lock"), "a+b") as lk:
+        if os.name == "nt":
+            import msvcrt
+
+            lk.seek(0)
+            while True:
+                try:
+                    msvcrt.locking(lk.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.01)
+        else:
+            import fcntl
+
+            fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            with open(os.path.join(D, "windows.log"), "ab") as f:
+                f.write(line)
+        finally:
+            if os.name == "nt":
+                lk.seek(0)
+                msvcrt.locking(lk.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 class FakeDriver(gb.WebViewDriver):

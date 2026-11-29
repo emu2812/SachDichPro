@@ -64,7 +64,9 @@ def run_app(mode, action, d, text, env=None, timeout=90):
 def wlog(d):
     try:
         with open(os.path.join(d, "windows.log"), encoding="utf-8") as f:
-            return [ln.split(" ", 1) for ln in f.read().splitlines()]
+            # dong hong (khong co '<pid> <su kien>') -> giu lai thanh ("?", dong) de check that bai
+            # RO RANG thay vi crash ca bo test (PC wintest: ValueError unpack).
+            return [ln.split(" ", 1) if " " in ln else ["?", ln] for ln in f.read().splitlines()]
     except OSError:
         return []
 
@@ -83,7 +85,10 @@ def wait_dead(pid, t=8.0):
 def reap():
     # Worker la chau (con cua app da thoat) -> tren Linux tro thanh zombie cua
     # init/subreaper; pid_alive dung os.kill(0) nen zombie van "song". Don zombie
-    # neu chinh test nay la subreaper (khong phai thi bo qua).
+    # neu chinh test nay la subreaper (khong phai thi bo qua). Windows: khong co
+    # zombie / waitpid(-1) -> khong can don.
+    if not hasattr(os, "WNOHANG"):
+        return
     try:
         while True:
             pid, _ = os.waitpid(-1, os.WNOHANG)
@@ -344,7 +349,7 @@ for pid in launch:
 
 # ============================================================== C. App THAT (gui.destroy)
 DC = tempfile.mkdtemp(prefix="gwin C ")
-if os.environ.get("DISPLAY"):
+if os.environ.get("DISPLAY") or os.name == "nt":  # Windows co man hinh, khong co bien DISPLAY
     c1, pc = run_app("gui", "close", DC, "Gui one", timeout=180)
     WC = c1.get("worker_pid")
     time.sleep(0.8)

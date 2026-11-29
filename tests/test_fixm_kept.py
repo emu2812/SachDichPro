@@ -50,8 +50,21 @@ BAD = {"vi": "không phải là một file thường", "en": "is not a regular f
 UNV = {"vi": "Xuất chưa thành công", "en": "Export did not succeed", "fr": "L'export n'a pas abouti"}
 
 WORK = tempfile.mkdtemp(prefix="fixjp2 units ")
-FIFO = os.path.join(WORK, "ong dan.txt")
-os.mkfifo(FIFO)
+# Windows khong co FIFO tren he thong file (os.mkfifo khong ton tai) -> bo cac ca
+# "pipe" o Windows, IN RO so ca bo qua; ca thu muc + ten thiet bi NUL/CON (dung la
+# rui ro tren Windows) van chay day du.
+IS_NT = os.name == "nt"
+if IS_NT:
+    FIFO = None
+    print("[BO QUA] ca 'pipe' (FIFO) - Windows khong co FIFO tren he thong file")
+else:
+    FIFO = os.path.join(WORK, "ong dan.txt")
+    os.mkfifo(FIFO)
+
+
+def _tg(*pairs):
+    """Bo cac ca co duong dan None (pipe tren Windows)."""
+    return tuple(x for x in pairs if x[1] is not None)
 DIRP = os.path.join(WORK, "thu muc.pdf")
 os.mkdir(DIRP)
 NUL = os.path.join(WORK, "NUL.pdf")
@@ -68,8 +81,8 @@ check("O0 co module kiem dich xuat (app.outdest)", OD is not None)
 
 # ---------------------------------------------------------------- O1 bad_reason (ham thuan)
 if OD is not None:
-    cases = [("/dev/full", True), ("/dev/null", True), ("/dev/sda", True), ("/proc/version", True),
-             (FIFO, True), (DIRP, True), (NUL, True), (os.path.join(WORK, "con.txt"), True),
+    cases = ([] if IS_NT else [("/dev/full", True), ("/dev/null", True), ("/dev/sda", True),
+                               ("/proc/version", True), (FIFO, True)]) + [(DIRP, True), (NUL, True), (os.path.join(WORK, "con.txt"), True),
              (os.path.join(WORK, "COM1.docx"), True), (os.path.join(WORK, "lpt9"), True), ("", True),
              (OK, False), (os.path.join(WORK, "console.pdf"), False), (os.path.join(WORK, "nul_le.pdf"), False)]
     for p, bad in cases:
@@ -94,14 +107,14 @@ from app import gui as G  # noqa: E402
 
 for lg in ("vi", "en", "fr"):
     try:
-        OD.check_dest(FIFO)
+        OD.check_dest(FIFO or DIRP)
         e = None
     except Exception as ex:  # noqa: BLE001
         e = ex
     box = G._safe_err_box(e, lg, ctx="export") if e else ""
     line = G._safe_err(e, lg) if e else ""
     check(f"O2[{lg}] hop loi dung ngon ngu + ten file, khong Errno/duong dan",
-          e is not None and BAD[lg] in box and "ong dan.txt" in box and "Errno" not in box and WORK not in box,
+          e is not None and BAD[lg] in box and os.path.basename(FIFO or DIRP) in box and "Errno" not in box and WORK not in box,
           box)
     check(f"O2[{lg}] dong nhat ky (_safe_err) cung cau nguoi dung", e is not None and BAD[lg] in line, line)
 if OD is not None:
@@ -119,7 +132,7 @@ if OD is not None:
         check("O3 verify_written: file 0 byte -> loi E-OUT-04 + cau vi/en/fr",
               classify_exception(ex)[0] == "E-OUT-04" and all(UNV[lg] in G._safe_err_box(ex, lg, ctx="export")
                                                                for lg in UNV), G._safe_err_box(ex, "en"))
-    for nm, p in (("khong ton tai", os.path.join(WORK, "khong co.txt")), ("thu muc", DIRP), ("pipe", FIFO)):
+    for nm, p in _tg(("khong ton tai", os.path.join(WORK, "khong co.txt")), ("thu muc", DIRP), ("pipe", FIFO)):
         try:
             OD.verify_written(p)
             check(f"O3 verify_written: {nm} -> loi", False)
@@ -136,7 +149,7 @@ PAGES = [{"page_no": 0, "orig": "Hello world.", "trans": "Xin chào thế giới
 for kind, fn in (("txt", lambda p: EX.export_txt(p, "Sach", PAGES)),
                  ("docx", lambda p: EX.export_docx(p, "Sach", PAGES, "vi", "en")),
                  ("epub", lambda p: EX.export_epub(p, "Sach", PAGES, "vi"))):
-    for nm, p in (("pipe", FIFO), ("thu muc", DIRP), ("NUL", NUL)):
+    for nm, p in _tg(("pipe", FIFO), ("thu muc", DIRP), ("NUL", NUL)):
         err = None
         try:
             fn(p)
@@ -145,7 +158,9 @@ for kind, fn in (("txt", lambda p: EX.export_txt(p, "Sach", PAGES)),
         st = os.lstat(p) if os.path.lexists(p) else None
         intact = {"pipe": st is not None and stat.S_ISFIFO(st.st_mode),
                   "thu muc": st is not None and stat.S_ISDIR(st.st_mode),
-                  "NUL": st is None}[nm]
+                  # Windows: "NUL.pdf" la THIET BI NUL (lstat thanh cong, khong phai file thuong) ->
+                  # nguyen ven = khong tao file thuong nao (Linux: khong ton tai).
+                  "NUL": st is None or not stat.S_ISREG(st.st_mode)}[nm]
         check(f"O4 export_{kind} -> {nm}: tu choi TRUOC khi ghi (dich nguyen ven, cau nguoi dung)",
               err is not None and getattr(err, "user_msg", False) and intact, (repr(err)[:120], intact))
     left = [f for f in os.listdir(WORK) if f.startswith(".sachdich-export-")]
@@ -192,7 +207,7 @@ _d.save(SRC)
 _d.close()
 from app import pdf_translate as PT  # noqa: E402
 
-for nm, p in (("pipe", FIFO), ("thu muc", DIRP), ("NUL", NUL)):
+for nm, p in _tg(("pipe", FIFO), ("thu muc", DIRP), ("NUL", NUL)):
     tr = _Tr()
     err = None
     try:
@@ -216,7 +231,7 @@ from docx import Document  # noqa: E402
 _doc = Document()
 _doc.add_paragraph("Hello medical world.")
 _doc.save(DOCX)
-for nm, p in (("pipe", FIFO), ("thu muc", DIRP), ("NUL", os.path.join(WORK, "nul.docx"))):
+for nm, p in _tg(("pipe", FIFO), ("thu muc", DIRP), ("NUL", os.path.join(WORK, "nul.docx"))):
     tr = _Tr()
     err = None
     try:
@@ -229,7 +244,7 @@ for nm, p in (("pipe", FIFO), ("thu muc", DIRP), ("NUL", os.path.join(WORK, "nul
 from app import project as PJ  # noqa: E402
 from app import save_open as SO  # noqa: E402
 
-for nm, p in (("pipe", FIFO), ("thu muc", DIRP), ("NUL", os.path.join(WORK, "NUL.sach"))):
+for nm, p in _tg(("pipe", FIFO), ("thu muc", DIRP), ("NUL", os.path.join(WORK, "NUL.sach"))):
     err = None
     try:
         PJ.save_project(p, {"title": "x", "pages": []})
@@ -242,7 +257,8 @@ for nm, p in (("pipe", FIFO), ("thu muc", DIRP), ("NUL", os.path.join(WORK, "NUL
     except Exception as ex:  # noqa: BLE001
         err = ex
     check(f"O7 copy_to -> {nm}: chan", err is not None and getattr(err, "user_msg", False), repr(err)[:120])
-check("O7 pipe con nguyen la pipe sau moi lan thu", stat.S_ISFIFO(os.lstat(FIFO).st_mode))
+if FIFO is not None:
+    check("O7 pipe con nguyen la pipe sau moi lan thu", stat.S_ISFIFO(os.lstat(FIFO).st_mode))
 check("O7 khong tao file NUL.*", not any(f.upper().startswith("NUL.") for f in os.listdir(WORK)),
       os.listdir(WORK))
 check("O7 doi chung: dich hop le van xuat duoc (txt/docx/sach/copy)",

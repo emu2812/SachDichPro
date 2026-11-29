@@ -69,7 +69,9 @@ def sha(p):
         return hashlib.sha256(fh.read()).hexdigest()
 
 
-ROOT_RUN = os.geteuid() == 0  # root bo qua quyen chmod -> ca chi doc gia lap
+# chmod khong chan ghi khi: chay bang root (Linux) HOAC Windows (thuoc tinh chi doc
+# cua THU MUC khong chan tao file) -> ca "thu muc chi doc" gia lap bang patch.
+ROOT_RUN = os.name == "nt" or os.geteuid() == 0
 
 # ---------------------------------------------------------------- tripwire mang
 NET_CALLS = []
@@ -97,6 +99,7 @@ class World:
         return "GG: " + text
 
 
+_SO_OPEN_FOLDER = SO.open_folder
 WW = {"w": World()}
 OPENS = []  # (kieu, duong_dan) moi lan app "mo" (thay os.startfile/xdg-open)
 DIALOGS = []  # moi hop thoai thong bao bat len
@@ -106,6 +109,10 @@ _PATCHES = [
     patch.object(T, "_google_translate", side_effect=lambda *a, **k: WW["w"].google(*a, **k)),
     patch.object(T.Translator, "_use_browser", lambda self: False),
     patch.object(G, "open_path", lambda p: OPENS.append(("default", p)) or True),
+    # Windows: mo thu muc = "explorer /select, <file>" -> ghi nhu mo thu muc chua file (cung
+    # ket qua voi user), KHONG chay explorer that tren may test.
+    patch.object(SO, "open_folder", lambda p, _popen=None, _default=None: _SO_OPEN_FOLDER(
+        p, _popen=_popen or (lambda a, **k: OPENS.append(("default", os.path.dirname(a[-1])))), _default=_default)),
     patch.object(G.messagebox, "showinfo", lambda *a, **k: DIALOGS.append(("info", a))),
     patch.object(G.messagebox, "showwarning", lambda *a, **k: DIALOGS.append(("warn", a))),
     patch.object(G.messagebox, "showerror", lambda *a, **k: DIALOGS.append(("error", a))),
@@ -368,8 +375,9 @@ except FileNotFoundError:
     _fnf = True
 check("L19 ban dich bi xoa truoc khi mo -> FileNotFoundError (nguoi goi bao 1 dong)", _fnf)
 _dft.clear()
-check("L20 Mo thu muc (ngoai Windows mo thu muc chua file)",
-      SO.open_folder(_cp_src, _default=_dft.append) == "folder" and _dft == [VN])
+with patch.object(SO, "IS_WIN", False):  # nhanh NGOAI Windows (nhanh Windows kiem ngay duoi)
+    check("L20 Mo thu muc (ngoai Windows mo thu muc chua file)",
+          _SO_OPEN_FOLDER(_cp_src, _default=_dft.append) == "folder" and _dft == [VN])
 with patch.object(SO, "IS_WIN", True):
     _pop.clear()
     SO.open_folder(_cp_src, _popen=_pop.append, _default=_dft.append)
@@ -809,15 +817,17 @@ close(app)
 
 # ====================================================================== Q
 print("== Q: duong dan dai + don file tam luc mo app (HARDEN G4/G5) ==")
+from app import longpath as LPM  # noqa: E402
 from app import save_open as SO  # noqa: E402
 
-QD = os.path.join(WORK, "Q", "Thư mục rất dài " * 8)
-os.makedirs(QD, exist_ok=True)
+QD = os.path.join(WORK, "Q", ("Thư mục rất dài " * 8).rstrip())  # Windows bo dau cach cuoi ten thu muc
+# Tao file mau bang duong \\?\ (PC user: LongPathsEnabled=0 -> makedirs thuong FileNotFoundError;
+# day la buoc DUNG FILE MAU, khong phai duong cua app).
+os.makedirs(LPM.extended(QD), exist_ok=True)
 qsrc = os.path.join(QD, "Giáo trình nội khoa " * 6 + ".docx")
-open(qsrc, "wb").write(b"x")
+open(LPM.extended(qsrc), "wb").write(b"x")
 qdst, qnote = SO.plan_output(qsrc, {"save_location": "beside_source"}, lang="vi", ext=".docx")
 SO.release(qdst) if qdst else None
-from app import longpath as LPM  # noqa: E402
 
 check("Q1 duong dan qua dai -> rut ten truoc khi ghi (moi dinh dang) + bao 1 dong ly do",
       qdst and LPM.u16len(qdst) <= LPM.OUTPUT_LIMIT and qdst.endswith(".docx")

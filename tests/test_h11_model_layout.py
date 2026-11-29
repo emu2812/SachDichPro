@@ -255,6 +255,26 @@ def static_checks():
           "offline_models" not in spec and not any(f'"{d}"' in spec for d in upd.VINAI_PAYLOAD_DIRS))
     check("N5: spec dong goi app/model_data (vinai_config + vinai_shared_vocabulary)",
           all(f'"{f}"' in spec for f in ("vinai_config.json", "vinai_shared_vocabulary.json")))
+    # CI wintest #1: sentencepiece (Windows) khong mo duoc duong dan co dau qua model_file=
+    # -> moi cho nap phai qua offline_mt._spm_load (doc bytes, model_proto=).
+    src_om = open(os.path.join(ROOT, "app", "offline_mt.py"), encoding="utf-8").read()
+    check("sentencepiece: khong con nap bang model_file= (Windows hong voi duong dan co dau)",
+          "model_file=" not in src_om and src_om.count("_spm_load(") >= 5, src_om.count("_spm_load("))
+    _spm_src = os.path.join(ROOT, "offline_models", "en_vi", "sentencepiece.model")
+    if os.path.isfile(_spm_src):
+        _vn = os.path.join(tempfile.mkdtemp(prefix="spm "), "Tải về", "Mô hình Đặng")
+        os.makedirs(_vn)
+        shutil.copyfile(_spm_src, os.path.join(_vn, "sentencepiece.model"))
+        _sp = om._spm_load(os.path.join(_vn, "sentencepiece.model"))
+        import sentencepiece as _spmod
+
+        with open(_spm_src, "rb") as _fh:
+            _ref = _spmod.SentencePieceProcessor(model_proto=_fh.read())
+        _t = "Furosemide 40 mg IV twice daily."
+        check("sentencepiece: nap THAT tu thu muc co dau (Tải về/Mô hình Đặng), tach tu giong het",
+              _sp.encode(_t, out_type=str) == _ref.encode(_t, out_type=str) and _sp.get_piece_size() > 1000)
+    else:
+        skipped.append("spm nap duong dan co dau (khong co offline_models/en_vi)")
     sys.path.remove(ROOT)
     iss = open(os.path.join(ROOT, "installer", "SachDichPro.iss"), encoding="utf-8-sig").read()
     check("Setup: KHONG chep de offline_models da tai (Excludes \\offline_models)", "\\offline_models" in iss)

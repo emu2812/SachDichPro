@@ -257,6 +257,19 @@ def _read_vocab(path):
         return {ln.rstrip("\n") for ln in f if ln.strip("\n")}
 
 
+
+def _spm_load(path):
+    """Nap mo hinh sentencepiece TU BYTES (model_proto). Ban Windows cua sentencepiece
+    mo file bang duong dan ANSI -> thu muc co dau ("Tải về", ten user tieng Viet...)
+    bao NOT_FOUND va hong dich offline (CI wintest #1, test_h11). Doc file bang Python
+    (Unicode day du) roi dua bytes - giong het noi dung, moi nen tang."""
+    import sentencepiece
+
+    with open(path, "rb") as fh:
+        data = fh.read()
+    return sentencepiece.SentencePieceProcessor(model_proto=data)
+
+
 def vocab_symbol_gaps(model_root):
     """Ky hieu trong VOCAB_PROBE_SYMBOLS ma mo hinh KHONG doc/viet duoc
     (manh sentencepiece cua no nam ngoai tu vung CT2 = thanh <unk>).
@@ -264,7 +277,7 @@ def vocab_symbol_gaps(model_root):
     hoac thu muc CT2 truc tiep (VinAI/M2M: sentencepiece.bpe.model). Tra
     {"source": [...], "target": [...]} ; None neu khong kiem duoc (thieu file)."""
     try:
-        import sentencepiece
+        import sentencepiece  # noqa: F401 - chi kiem co goi (nap qua _spm_load)
     except Exception:  # noqa: BLE001
         return None
 
@@ -292,7 +305,7 @@ def vocab_symbol_gaps(model_root):
         vt = vs if vt is None else vt
         out = {}
         for side, spm_path, vocab in (("source", src_spm, vs), ("target", tgt_spm, vt)):
-            sp = sentencepiece.SentencePieceProcessor(model_file=spm_path)
+            sp = _spm_load(spm_path)
             gaps = []
             for sym in VOCAB_PROBE_SYMBOLS:
                 # sentencepiece chuan hoa NFKC: µ (micro) -> μ (Hy Lap)
@@ -1194,7 +1207,6 @@ def _load_vinai(a, b):
         if not path:
             raise OfflineUnavailableError(f"Thiếu mô hình VinAI Translate {pair}")
         import ctranslate2
-        import sentencepiece
 
         from . import size_policy  # n6 D2: kieu tinh theo chinh sach da do
 
@@ -1203,9 +1215,7 @@ def _load_vinai(a, b):
         tr = ctranslate2.Translator(
             path, device="cpu", compute_type=ct, inter_threads=1, intra_threads=_cpu_threads()
         )
-        sp = sentencepiece.SentencePieceProcessor(
-            model_file=os.path.join(path, "sentencepiece.bpe.model")
-        )
+        sp = _spm_load(os.path.join(path, "sentencepiece.bpe.model"))
         item = (tr, _VinaiSP(sp, argos_code(a), argos_code(b)))
         _vinai_cache[pair] = item
         return item
@@ -1231,7 +1241,6 @@ def _load_m2m():
         if not path:
             raise OfflineUnavailableError("Chưa tải mô hình dịch offline chất lượng cao M2M100")
         import ctranslate2
-        import sentencepiece
 
         from . import size_policy  # n6 D2: kieu tinh theo chinh sach da do
 
@@ -1240,9 +1249,7 @@ def _load_m2m():
         tr = ctranslate2.Translator(
             path, device="cpu", compute_type=ct, inter_threads=1, intra_threads=_cpu_threads()
         )
-        sp = sentencepiece.SentencePieceProcessor(
-            model_file=os.path.join(path, "sentencepiece.bpe.model")
-        )
+        sp = _spm_load(os.path.join(path, "sentencepiece.bpe.model"))
         _m2m_cache["m"] = (path, tr, sp)
         return tr, sp
 
@@ -1271,7 +1278,6 @@ def _load(a, b, engine="argos"):
         if not path:
             raise OfflineUnavailableError(f"Chưa có gói dịch offline {a}->{b} trên máy")
         import ctranslate2
-        import sentencepiece
 
         from . import size_policy  # n6 D2: kieu tinh theo chinh sach da do
 
@@ -1284,9 +1290,7 @@ def _load(a, b, engine="argos"):
             inter_threads=1,
             intra_threads=_cpu_threads(),
         )
-        sp = sentencepiece.SentencePieceProcessor(
-            model_file=os.path.join(path, "sentencepiece.model")
-        )
+        sp = _spm_load(os.path.join(path, "sentencepiece.model"))
         while len(_loaded) >= _LOADED_MAX:
             _loaded.pop(next(iter(_loaded)))
         _loaded[pair] = (tr, sp)

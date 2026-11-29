@@ -1613,7 +1613,8 @@ class App(_BASE_TK):
             except Exception:
                 out = text
             # Ban ngan cho thanh trang thai (ban day du vao nhat ky):
-            # 1 = bo ve sau ';', 2 = bo them phan trong ngoac.
+            # 1 = bo ve sau ';', 2 = bo them phan trong ngoac (ban GON giu so
+            # giay: _google_notice_compact).
             if short >= 1:
                 out = out.split(";")[0].strip()
             if short >= 2:
@@ -1622,6 +1623,22 @@ class App(_BASE_TK):
         # N4 (user 22:03): dich vu thu 2 da bo hẳn -> khong con thong bao het han
         # muc rieng; dich vu khac (Libre do user cau hinh) hien nguyen van.
         return text
+
+    def _google_notice_compact(self, text, level):
+        """Cau gon cho thanh trang thai, GIU con so (giay cho / giay thu lai)
+        cua thong bao Google mat ket noi. level 3 = gon, 4 = ngan nhat.
+        Khong nhan ra mau -> None (dung cac ban cat ngan cu)."""
+        try:
+            from . import warn_i18n as _wi
+
+            for _key, _ik in (("google_outage_wait", "status_g_wait"),
+                              ("google_outage_fallback", "status_g_fallback")):
+                m = _wi._compile(_wi.TEMPLATES[_key]["vi"]).match(str(text))
+                if m:
+                    return "⚠ " + self.t(f"{_ik}_{'short' if level <= 3 else 'min'}", **m.groupdict())
+        except Exception:  # noqa: BLE001 - chi la ban hien thi gon
+            return None
+        return None
 
     def _show_provider_notice(self, provider, text, remaining=None):
         """Hien NGAY thong bao dich vu (vd Google mat ket noi): thanh
@@ -1670,6 +1687,17 @@ class App(_BASE_TK):
             # cung la ve dau (truoc \" - \") - KHONG BAO GIO 3 dong.
             _cands = [("⚠ " + self._provider_notice_text(provider, text, remaining, short=k)) for k in (1, 2)]
             _head = _cands[-1].split(" - ")[0].strip()
+            # TRIAGE1 (CI Windows fr 125%: chi con "⚠ Connexion à Google Traduction
+            # perdue", MAT "pause de 48 secondes"): them 2 ban GON van giu so giay
+            # (3 = gon, 4 = ngan nhat). Moi ban 1 DONG duoc thu truoc moi ban 2 dong
+            # (thanh day khong cao them); het cho thi dung ban ngan nhat CO SO,
+            # khong roi ve "dau cau" bo mat con so.
+            for _k in (3, 4):
+                _c = self._google_notice_compact(text, _k) if provider == "google" else None
+                if _c and _c not in _cands:
+                    _cands.append(_c)
+            if len(_cands) > 2:
+                _head = _cands[-1]
             msg = None
             if avail > 50:
                 for _lim in (avail, 2 * avail - _fnt.measure("MMMMMM")):
@@ -1762,7 +1790,61 @@ class App(_BASE_TK):
         # de the 1 hang khong bi day ra ngoai cua so o 125%.
         self.n3_m2m_var = tk.BooleanVar(value=True)
         self.chk_n3_m2m = ttk.Checkbutton(card, text="", variable=self.n3_m2m_var)
+        # TRIAGE1 (CI Windows vi 125%: o "Nhớ lựa chọn này" bi ep con 79/157 px):
+        # pack ep widget dong goi SAU CUNG khi hang chat -> cau bao (dau hang,
+        # tu xuong dong duoc) nhuong cho: wraplength = phan con lai sau nut + o.
+        _fit = lambda _e=None: self._schedule_fit_offline_card()  # noqa: E731
+        for _w in (card, self.btn_offline_now, self.btn_wait_online, self.btn_n3_download,
+                   self._n3_dl_bar, self.chk_n3_remember):
+            _w.bind("<Configure>", _fit, add="+")
         return card
+
+    def _schedule_fit_offline_card(self):
+        if getattr(self, "_fit_oc_pending", False):
+            return
+        self._fit_oc_pending = True
+
+        def _run():
+            self._fit_oc_pending = False
+            self._fit_offline_card()
+
+        try:
+            self.after_idle(_run)
+        except tk.TclError:
+            self._fit_oc_pending = False
+
+    def _fit_offline_card(self):
+        """Cau bao the N3 chi xuong dong khi hang KHONG du cho cho ca 2 nut + o
+        nho (khong bao gio de o/nut bi cat chu)."""
+        card = getattr(self, "_offline_card", None)
+        msg = getattr(self, "_offline_msg", None)
+        if card is None or msg is None:
+            return
+        try:
+            cw = card.winfo_width()
+            if cw < 200 or not card.winfo_manager():
+                return
+            import tkinter.font as _tkf
+
+            def _padx(w):
+                p = w.pack_info().get("padx", 0)
+                if isinstance(p, (tuple, list)):
+                    return sum(int(x) for x in p)
+                return sum(int(x) for x in str(p).split())
+
+            others = sum(
+                w.winfo_reqwidth() + _padx(w)
+                for w in card.pack_slaves()
+                if w is not msg and str(w.pack_info().get("side")) in ("left", "right")
+            )
+            room = cw - others - _padx(msg) - 8
+            f = _tkf.Font(font=ttk.Style().lookup("Warn.TLabel", "font") or "TkDefaultFont")
+            need = f.measure(str(msg.cget("text")))
+            wl = 0 if need <= room else max(120, room)
+            if int(str(msg.cget("wraplength") or 0) or 0) != wl:
+                msg.configure(wraplength=wl)
+        except (tk.TclError, ValueError):
+            pass
 
     def _build_pause_card(self, parent):
         """FIXE (user 2026-11-26 22:27 + 22:44): the TAM DUNG - hien NGAY khi bam
@@ -3286,7 +3368,8 @@ class App(_BASE_TK):
             background=p["accent"],
             foreground=p["accent_fg"],
             font=_ui_font(11, bold=True),
-            padding=(18, 8),
+            # TRIAGE1: 8 -> 6 (hang nut Dich thap 4 px; hang Ket qua 1366x768@125%).
+            padding=(18, 6),
             borderwidth=0,
         )
         s.map(
@@ -3382,7 +3465,8 @@ class App(_BASE_TK):
             background=p["tree_alt"],
             foreground=p["muted"],
             font=_ui_font(10, bold=True),
-            padding=(14, 8),
+            # TRIAGE1: tab doc 8 -> 6 (them cho doc cho tab Dich o 1366x768@125%).
+            padding=(14, 6),
             borderwidth=0,
         )
         s.map(
@@ -5335,29 +5419,63 @@ class App(_BASE_TK):
         return w, h
 
     def _fit_google_combo(self, _event=None):
-        """fix45 E6: combo "Mo o" chi rong toi da phan con trong cua hang ->
-        nut "Mo cua so Google Dich" (ben phai) KHONG BAO GIO bi cat chu (do
-        that: fr 125% truoc day thieu ~50px)."""
+        """fix45 E6 + TRIAGE1: combo "Mo o" chi rong toi da phan con trong cua
+        hang -> nut "Mo cua so Google Dich" (ben phai) KHONG BAO GIO bi cat chu.
+        Do bang PIXEL voi DUNG font cua combo (truoc day dem ky tu theo
+        TkTextFont: tren Windows TkTextFont = Segoe UI 9 con combo = Segoe UI 10
+        -> combo rong hon tinh toan ~2 px/ky tu -> CI Windows fr 125% nut bi cat
+        req=301 w=221). Combo da o muc toi thieu ma van chat -> nut dung nhan
+        ngan "Mo Google Dich" (cung lenh); du cho thi tra lai nhan day du."""
         c = getattr(self, "google_mode_combo", None)
         row = getattr(self, "_run_row2", None)
+        btn = getattr(self, "btn_open_google", None)
         if c is None or row is None:
             return
         try:
             rw = row.winfo_width()
             if rw < 200:
                 return
-            used = sum(
-                w.winfo_reqwidth() + 14 for w in row.winfo_children() if w is not c
-            )
             import tkinter.font as _tkf
 
-            f = _tkf.nametofont("TkTextFont")
-            per = max(6, f.measure("0"))
-            avail = (rw - used - 40) // per
+            def _padx(w):
+                try:
+                    p = w.pack_info().get("padx", 0)
+                except tk.TclError:
+                    return 0
+                if isinstance(p, (tuple, list)):
+                    return sum(int(x) for x in p)
+                return sum(int(x) for x in str(p).split())
+
+            fixed = sum(
+                w.winfo_reqwidth() + _padx(w)
+                for w in row.winfo_children()
+                if w is not c and w is not btn and w.winfo_manager()
+            ) + _padx(c)
+            cf = _tkf.Font(font=c.cget("font") or "TkTextFont")
+            per = max(5, cf.measure("0"))
+            cur = int(str(c.cget("width")))
+            c_over = max(0, c.winfo_reqwidth() - cur * per)  # mui ten + vien + dem
             want = getattr(self, "_g_combo_want", 30)
-            new = max(12, min(want, avail))
-            if int(str(c.cget("width"))) != new:
+            full, short = self.t("btn_open_google"), self.t("btn_open_google_short")
+            b_w = {"full": 0, "short": 0}
+            if btn is not None:
+                bf = _tkf.Font(font=ttk.Style().lookup("TButton", "font") or "TkDefaultFont")
+                b_over = max(0, btn.winfo_reqwidth() - bf.measure(str(btn.cget("text"))))
+                b_w = {"full": bf.measure(full) + b_over, "short": bf.measure(short) + b_over}
+            margin = 16
+            _MIN_CH = 12
+            label = "full"
+            avail_px = rw - fixed - margin - b_w["full"] - (_padx(btn) if btn is not None else 0)
+            if btn is not None and (avail_px - c_over) // per < _MIN_CH:
+                label = "short"
+                avail_px = rw - fixed - margin - b_w["short"] - _padx(btn)
+            new = max(6, min(want, (avail_px - c_over) // per))
+            if cur != new:
                 c.configure(width=new)
+            if btn is not None:
+                txt = full if label == "full" else short
+                if str(btn.cget("text")) != txt:
+                    btn.configure(text=txt)
         except (tk.TclError, ValueError):
             pass
 
@@ -5583,9 +5701,8 @@ class App(_BASE_TK):
         if self.careful_var.get():
             hint.configure(text=self.t("hint_careful"))
             hint.grid()
-        elif self.bilingual_var.get():
-            hint.configure(text=self.t("hint_bilingual"))
-            hint.grid()
+        # TRIAGE1: bo goi y song ngu tren man - LAP y o tick "Xuất thêm bản song
+        # ngữ (PDF 2 ngôn ngữ)" va them 1 hang (day hang Ket qua ra ngoai 125%).
         else:
             hint.grid_remove()
 
@@ -5612,10 +5729,16 @@ class App(_BASE_TK):
         combo.configure(state="readonly" if _on else "disabled")
         _fr = getattr(self, "_bilingual_style_frame", None)
         if _fr is not None:
-            if _on:
-                _fr.grid()
-            else:
-                _fr.grid_remove()
+            if _on and not _fr.winfo_manager():
+                _fr.pack(side="left", anchor="n", padx=(4, 0))
+            elif not _on and _fr.winfo_manager():
+                _fr.pack_forget()
+            _wrap = getattr(self, "_wrap_option_checks", None)
+            if _wrap is not None:
+                try:
+                    self.after_idle(_wrap)
+                except tk.TclError:
+                    pass
 
     def _queue_file_info(self, path):
         """(so_trang, kich_thuoc) co cache theo (mtime, size) de ve lai
@@ -6081,10 +6204,11 @@ class App(_BASE_TK):
         for c in range(3):
             op.columnconfigure(2 * c, weight=0)
             op.columnconfigure(2 * c + 1, weight=1, uniform="opts")
+        _row1_labels = []
         for _c, _k in enumerate(("lbl_src_lang", "lbl_dst_lang", "lbl_specialty")):
-            ttk.Label(op, text=self.t(_k)).grid(
-                row=1, column=2 * _c, sticky="w", padx=(6, 0), pady=(4, 2)
-            )
+            _l1 = ttk.Label(op, text=self.t(_k))
+            _l1.grid(row=1, column=2 * _c, sticky="w", padx=(6, 0), pady=(4, 2))
+            _row1_labels.append(_l1)
         self.src_combo = ttk.Combobox(
             op, values=lang_choices(with_auto=True, lang=self._lang), state="readonly", width=24
         )
@@ -6139,12 +6263,37 @@ class App(_BASE_TK):
         def _wrap_option_checks(_event=None):
             # Chu checkbox dai (nhat la tieng Phap) tu xuong dong theo
             # chieu rong cot, khong bi cat o mep phai.
+            # TRIAGE1: do THAT be rong o (grid_bbox cot 2c..2c+1) tru o tick va
+            # (o song ngu) combo kieu - truoc day uoc (w // 3) - 50 hep hon o that
+            # ~30 px -> "Dùng từ điển y khoa (…Y tế)" xuong 2 dong vo ich (+23 px).
             w = op.winfo_width()
             if w > 100:
-                for _lb in (_lb_medical, _lb_layout, _lb_bilingual):
-                    _lb.configure(wraplength=max(80, (w // 3) - 50))
+                # Be rong o tinh tu be rong the + nhan hang 1 (KHONG tu chinh chu
+                # o tick) -> khong vong lap Configure <-> wraplength.
+                _l1w = [_l.winfo_reqwidth() + 6 for _l in _row1_labels]
+                _share = max(40, (w - 4 - sum(_l1w)) // 3)
+                for _c, (_fr, _lb, _cb) in enumerate(_opt_cells):
+                    cell = _l1w[_c] + _share - 12
+                    extra = 0
+                    for _x in _fr.pack_slaves():
+                        if _x is not _lb:
+                            try:
+                                _p = _x.pack_info().get("padx", 0)
+                                _p = sum(int(v) for v in (_p if isinstance(_p, (tuple, list)) else str(_p).split()))
+                            except (tk.TclError, ValueError):
+                                _p = 0
+                            extra += _x.winfo_reqwidth() + _p
+                    _wl = max(80, cell - extra - 4)
+                    if abs(int(str(_lb.cget("wraplength") or 0) or 0) - _wl) > 2:
+                        _lb.configure(wraplength=_wl)
                 self.opts_hint.configure(wraplength=max(120, (w * 2 // 3) - 30))
 
+        _opt_cells = (
+            (_fr_medical, _lb_medical, _cb_medical),
+            (_fr_layout, _lb_layout, _cb_layout),
+            (_fr_bilingual, _lb_bilingual, _cb_bilingual),
+        )
+        self._wrap_option_checks = _wrap_option_checks
         op.bind("<Configure>", _wrap_option_checks, add="+")
         self.careful_var.trace_add("write", lambda *_a: self._refresh_opts_hint())
         self.bilingual_var.trace_add("write", lambda *_a: self._refresh_opts_hint())
@@ -6154,15 +6303,17 @@ class App(_BASE_TK):
             ("alternating", "bilingual_style_alt"),
             ("layers", "bilingual_style_layers"),
         ]
-        _style_fr = ttk.Frame(op)
-        _style_fr.grid(row=4, column=4, columnspan=2, sticky="w", padx=6, pady=(0, 4))
+        # TRIAGE1 (CI Windows 1366x768 @125%: bat song ngu them 1 HANG ~41 px ->
+        # hang "4. Ket qua" phai cuon 19-42 px): combo kieu song ngu nam NGAY
+        # TRONG o "Xuat them ban song ngu" (cung hang 3), khong them hang nao.
+        # Nhan "Kiểu song ngữ:" bo khoi man (o tick ngay ben trai da noi ro).
+        _style_fr = ttk.Frame(_fr_bilingual)
         self._bilingual_style_frame = _style_fr
-        ttk.Label(_style_fr, text=self.t("lbl_bilingual_style")).pack(side="left")
         self.bilingual_style_combo = ttk.Combobox(
             _style_fr,
             values=[self.t(k) for _k, k in self._bilingual_styles],
             state="readonly",
-            width=18,
+            width=16,
         )
         self.bilingual_style_combo.pack(side="left", padx=(6, 0))
         _cur_style = self.settings.get("bilingual_style", "side-by-side")
@@ -7152,16 +7303,15 @@ class App(_BASE_TK):
         ~85px thay vi ~155px, nho do khung Xuat van thay duoc khong can
         cuon o cua so nho nhat (1024x768, tieng Phap)."""
         empty = ttk.Frame(self.queue_inner)
-        ttk.Label(empty, text="📄", font=_ui_font(24)).pack(side="left", padx=(8, 10), anchor="n")
-        _txt = ttk.Frame(empty)
-        _txt.pack(side="left", fill="x", expand=True)
-        ttk.Label(_txt, text=self.t("queue_empty_title"), font=_ui_font(13, bold=True)).pack(
-            anchor="w"
+        # TRIAGE1 (CI Windows 1366x768 @125%: hang "4. Ket qua" phai cuon 3-42 px):
+        # icon + tieu de + 2 nut tren CUNG 1 HANG (truoc: tieu de 1 hang, nut 1
+        # hang ben duoi -> cao ~87 px; nay ~ chieu cao 1 nut). Cung chu, cung nut.
+        ttk.Label(empty, text="📄", font=_ui_font(16)).pack(side="left", padx=(8, 8))
+        ttk.Label(empty, text=self.t("queue_empty_title"), font=_ui_font(13, bold=True)).pack(
+            side="left", padx=(0, 14)
         )
-        # fix45: nut + dong giai thich tren CUNG 1 hang (gon hon ~35px de
-        # the Ket qua van thay duoc tren man 1366x768).
-        btns = ttk.Frame(_txt)
-        btns.pack(fill="x", anchor="w", pady=(4, 2))
+        btns = ttk.Frame(empty)
+        btns.pack(side="left", pady=2)
         ttk.Button(
             btns,
             text=self.t("btn_choose_file"),

@@ -57,7 +57,7 @@ STRINGS = {
             "(chậm hơn nhưng chuẩn nhất)"
         ),
         "chk_twocol": "Tự tách 2 cột + bỏ số trang/đầu trang thừa",
-        "chk_medical": "Dùng từ điển y khoa (khi chọn chuyên ngành Y tế)",
+        "chk_medical": "Dùng từ điển y khoa (chuyên ngành Y tế)",
         "chk_layout": "Giữ nguyên bố cục PDF gốc khi xuất",
         "chk_overwrite": "Ghi đè file đã dịch (không chọn = bỏ qua file đã có)",
         "btn_start": "▶  BẮT ĐẦU QUÉT & DỊCH",
@@ -178,7 +178,7 @@ STRINGS = {
         "queue_added": "Đã thêm {n} file.",
         "dlg_add_file": "Chọn sách / tài liệu",
         "ft_all": "Tất cả file hỗ trợ",
-        "chk_bilingual": "Xuất thêm bản song ngữ (PDF 2 ngôn ngữ)",
+        "chk_bilingual": "Xuất thêm PDF song ngữ",
         "hint_careful": (
             "Chế độ ĐỌC KỸ: đọc chữ (OCR) 2 lần + so sánh chéo — chậm hơn nhưng chuẩn nhất."
         ),
@@ -619,6 +619,7 @@ STRINGS = {
         "g_mode_app": "Cửa sổ riêng của phần mềm",
         "g_mode_real": "Hồ sơ Chrome hằng ngày của bạn",
         "btn_open_google": "Mở cửa sổ Google Dịch",
+        "btn_open_google_short": "Mở Google Dịch",
         "g_opening": "Đang mở cửa sổ Google Dịch…",
         "g_opened": "Đã mở cửa sổ Google Dịch ({where})",
         "g_fail_title": "Chưa mở được Google Dịch",
@@ -690,6 +691,10 @@ STRINGS = {
         "btn_n3_wait": "Chờ Google (chất lượng tốt nhất)",
         "chk_n3_remember": "Nhớ lựa chọn này",
         "status_wait_online": "{what} — tự thử lại {when}",
+        "status_g_wait_short": "Mất kết nối tới Google Dịch - tạm dừng {s} giây rồi tự gửi lại (lần chờ {n})",
+        "status_g_wait_min": "Mất kết nối tới Google Dịch - tạm dừng {s} giây",
+        "status_g_fallback_short": "Google Dịch mất kết nối hơn {s} giây - các đoạn tiếp theo tạm dịch bằng dịch vụ kế tiếp, tự thử lại Google mỗi {p} giây",
+        "status_g_fallback_min": "Google Dịch mất kết nối hơn {s} giây - tự thử lại Google mỗi {p} giây",
         "n3_chose_offline": "Đã chọn dịch offline — các đoạn này sẽ tự dịch lại bằng Google khi Google dùng lại được.",
         "n3_chose_wait": "Đã chọn chờ Google — việc dịch tạm dừng và tự chạy tiếp khi Google dùng lại được.",
         "n3_online_back": "Google đã dùng lại được — dịch tiếp đúng chỗ đang dừng.",
@@ -1013,7 +1018,7 @@ STRINGS = {
             "(slower but most accurate)"
         ),
         "chk_twocol": "Auto-split 2 columns + remove page numbers/extra headers",
-        "chk_medical": "Use the medical glossary (when Medical specialty is selected)",
+        "chk_medical": "Use the medical glossary (Medical specialty)",
         "chk_layout": "Keep the original PDF layout when exporting",
         "chk_overwrite": (
             "Overwrite existing translations (unticked = skip files already translated)"
@@ -1138,7 +1143,7 @@ STRINGS = {
         "queue_added": "Added {n} file(s).",
         "dlg_add_file": "Choose books / documents",
         "ft_all": "All supported files",
-        "chk_bilingual": "Also export a bilingual PDF (2 languages)",
+        "chk_bilingual": "Also export a bilingual PDF",
         "hint_careful": (
             "Careful mode: reads text (OCR) twice + cross-checks — slower but most accurate."
         ),
@@ -1583,6 +1588,7 @@ STRINGS = {
         "g_mode_app": "The program's own window",
         "g_mode_real": "Your everyday Chrome profile",
         "btn_open_google": "Open Google Translate window",
+        "btn_open_google_short": "Open Google Translate",
         "g_opening": "Opening the Google Translate window…",
         "g_opened": "Google Translate window opened ({where})",
         "g_fail_title": "Could not open Google Translate",
@@ -1654,6 +1660,10 @@ STRINGS = {
         "btn_n3_wait": "Wait for Google (best quality)",
         "chk_n3_remember": "Remember this choice",
         "status_wait_online": "{what} — retrying automatically {when}",
+        "status_g_wait_short": "Lost connection to Google Translate - pausing {s} seconds, then retrying (wait {n})",
+        "status_g_wait_min": "Lost connection to Google Translate - pausing {s} s",
+        "status_g_fallback_short": "Google Translate unreachable for more than {s} seconds - the next passages use the next service, rechecking Google every {p} s",
+        "status_g_fallback_min": "Google Translate unreachable for more than {s} seconds - rechecking every {p} s",
         "n3_chose_offline": "Offline translation chosen — these passages will be retranslated with Google automatically once Google is available again.",
         "n3_chose_wait": "Waiting for Google — translation is paused and continues automatically once Google is available again.",
         "n3_online_back": "Google is available again — continuing from exactly where it stopped.",
@@ -1977,8 +1987,8 @@ STRINGS = {
             "(plus lent mais le plus précis)"
         ),
         "chk_twocol": "Séparer automatiquement 2 colonnes + supprimer numéros de page et en-têtes superflus",
-        "chk_medical": "Utiliser le glossaire médical (quand le domaine Médecine est sélectionné)",
-        "chk_layout": "Conserver la mise en page d'origine du PDF lors de l'export",
+        "chk_medical": "Utiliser le glossaire médical (domaine Médecine)",
+        "chk_layout": "Conserver la mise en page d'origine du PDF",
         "chk_overwrite": (
             "Écraser les traductions existantes (décoché = ignorer les fichiers déjà traduits)"
         ),
@@ -2104,7 +2114,7 @@ STRINGS = {
         "queue_added": "{n} fichier(s) ajouté(s).",
         "dlg_add_file": "Choisir des livres / documents",
         "ft_all": "Tous les fichiers pris en charge",
-        "chk_bilingual": "Exporter aussi un PDF bilingue (2 langues)",
+        "chk_bilingual": "Exporter aussi un PDF bilingue",
         "hint_careful": (
             "Mode LECTURE APPROFONDIE : lecture du texte (OCR) en 2 passes + vérification croisée — "
             "plus lent mais plus précis."
@@ -2561,6 +2571,7 @@ STRINGS = {
         "g_mode_app": "Fenêtre propre du logiciel",
         "g_mode_real": "Votre profil Chrome habituel",
         "btn_open_google": "Ouvrir la fenêtre Google Traduction",
+        "btn_open_google_short": "Ouvrir Google Traduction",
         "g_opening": "Ouverture de la fenêtre Google Traduction…",
         "g_opened": "Fenêtre Google Traduction ouverte ({where})",
         "g_fail_title": "Impossible d'ouvrir Google Traduction",
@@ -2632,6 +2643,10 @@ STRINGS = {
         "btn_n3_wait": "Attendre Google (meilleure qualité)",
         "chk_n3_remember": "Mémoriser ce choix",
         "status_wait_online": "{what} — nouvel essai automatique {when}",
+        "status_g_wait_short": "Connexion à Google Traduction perdue - pause de {s} secondes, puis nouvel essai (attente {n})",
+        "status_g_wait_min": "Connexion à Google Traduction perdue - pause de {s} s",
+        "status_g_fallback_short": "Google Traduction injoignable depuis plus de {s} secondes - passages suivants par le service suivant, revérification toutes les {p} s",
+        "status_g_fallback_min": "Google Traduction injoignable depuis plus de {s} secondes - revérification toutes les {p} s",
         "n3_chose_offline": "Traduction hors ligne choisie — ces passages seront retraduits automatiquement avec Google dès que Google sera de nouveau disponible.",
         "n3_chose_wait": "En attente de Google — la traduction est en pause et reprendra automatiquement dès que Google sera de nouveau disponible.",
         "n3_online_back": "Google est de nouveau disponible — reprise exactement là où elle s'était arrêtée.",

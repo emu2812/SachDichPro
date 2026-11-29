@@ -468,12 +468,30 @@ class _WinDll:
             return 1
 
 
-ocr_vlm.MANAGER.server.proc._handle = 4321  # Popen POSIX khong co handle Windows -> gia lap
-with patch.object(sys, "platform", "win32"), patch.object(ctypes, "windll", _WinDll, create=True):
-    PP.set_yield(True)
-    PP.set_yield(False)
+_proc8 = ocr_vlm.MANAGER.server.proc
+if os.name == "nt":
+    # Windows: dung HANDLE THAT cua Popen (truoc day test ghi de _handle=4321 -> poll() loi
+    # WinError 6, live_servers() rong -> P8 [] + "Exception ignored in Popen.__del__").
+    _h8 = int(_proc8._handle)
+    _old_h8 = None
+else:
+    _old_h8 = getattr(_proc8, "_handle", None)
+    _proc8._handle = _h8 = 4321  # Popen POSIX khong co handle Windows -> gia lap
+try:
+    with patch.object(sys, "platform", "win32"), patch.object(ctypes, "windll", _WinDll, create=True):
+        PP.set_yield(True)
+        PP.set_yield(False)
+finally:
+    if os.name != "nt":
+        if _old_h8 is None:
+            try:
+                del _proc8._handle
+            except AttributeError:
+                pass
+        else:
+            _proc8._handle = _old_h8
 check("P8 doi Nhuong may <-> Toan luc -> doi NGAY muc uu tien llama-server dang chay (Below normal roi Normal)",
-      _sp == [(4321, BN), (4321, NM)], _sp)
+      _sp == [(_h8, BN), (_h8, NM)], _sp)
 ocr_vlm.end_job()
 check("P9 ket thuc dot -> llama-server tat", not ocr_vlm.live_servers())
 

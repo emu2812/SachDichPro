@@ -792,6 +792,89 @@ def h3_invisible_cjk_fit():
     check("H3 dong Latin ngan: co chu theo chieu cao (khong bi thu nho)", sz and abs(sz[0] - max(4.0, (60 * 72 / 300 + 4) * 0.7)) < 0.2, sz)
 
 
+# ============================================================ H4 (CI wintest #1, test_e2e tren Windows)
+def h4_scan_rerendered_background():
+    """Anh scan 3:4 dat tren trang A4 (phu 94% < 95%) -> overlay_ocr_page chen lai nen render ca
+    trang + viet chu dich len anh scan. Chot cu coi anh scan la 'hinh minh hoa' -> E-IMAGE-DAMAGED,
+    giu goc CA TRANG ('nocand') du dich dung. Doi chung: hinh minh hoa NHO (khong phai anh scan)
+    bi viet de tren trang co nen render lai -> VAN bao."""
+    import io as _io
+
+    from PIL import Image as _Im
+    from PIL import ImageDraw as _Dr
+
+    from app.output_audit import audit_page
+
+    img = _Im.new("RGB", (1200, 1600), "white")
+    _Dr.Draw(img).rectangle((80, 100, 700, 130), fill="black")
+    buf = _io.BytesIO()
+    img.save(buf, format="PNG")
+    src = fitz.open()
+    sp = src.new_page(width=595, height=842)
+    sp.insert_image(sp.rect, stream=buf.getvalue())
+    r_img = fitz.Rect(sp.get_image_info()[0]["bbox"])
+    check("H4 tai hien: anh scan phu 90-95% trang", 0.90 <= r_img.get_area() / sp.rect.get_area() < 0.95,
+          r_img.get_area() / sp.rect.get_area())
+    dst = fitz.open()
+    dp = dst.new_page(width=595, height=842)
+    # giong overlay_ocr_page: nen = anh trang render lai phu CA trang, roi xoa dong + viet dich
+    pix = sp.get_pixmap(dpi=150)
+    dp.insert_image(dp.rect, pixmap=pix)
+    dp.draw_rect(fitz.Rect(38, 70, 360, 92), color=None, fill=(1, 1, 1))
+    dp.insert_text((40, 86), "Huyet ap tang trong luc tap the duc.", fontsize=11)
+    errs = audit_page(sp, dp, 0, None, None, None, all_overlaps=True)[0]
+    check("H4 trang scan nen render lai + chu dich tren anh scan -> KHONG bao E-IMAGE-DAMAGED",
+          not any(e["code"] == "E-IMAGE-DAMAGED" for e in errs), errs)
+    # doi chung: hinh minh hoa nho (25% trang) tren trang co nen render lai, bi viet de -> VAN bao
+    src2 = fitz.open()
+    sp2 = src2.new_page(width=595, height=842)
+    fig = _Im.new("RGB", (400, 400), (30, 120, 200))
+    b2 = _io.BytesIO()
+    fig.save(b2, format="PNG")
+    sp2.insert_image(fitz.Rect(150, 300, 450, 600), stream=b2.getvalue())
+    dst2 = fitz.open()
+    dp2 = dst2.new_page(width=595, height=842)
+    dp2.insert_image(dp2.rect, pixmap=sp2.get_pixmap(dpi=150))
+    dp2.draw_rect(fitz.Rect(160, 400, 440, 440), color=None, fill=(1, 1, 1))
+    errs2 = audit_page(sp2, dp2, 0, None, None, None, all_overlaps=True)[0]
+    check("H4 doi chung: hinh minh hoa nho bi xoa/viet de -> VAN bao E-IMAGE-DAMAGED",
+          any(e["code"] == "E-IMAGE-DAMAGED" for e in errs2), errs2)
+
+
+def h5_scan_tiled_strips():
+    """Trang scan = 12 dai anh ghep phu kin trang (may scan luu kieu dai; bia sach that 1.pdf: 20
+    dai), nen anh goc giu nguyen + chu dich viet len -> KHONG phai hong hinh (truoc: moi doan cham
+    dai -> giu goc, 0% dich). Doi chung: dai chi phu NUA trang (khong phai trang scan) -> VAN bao."""
+    import io as _io
+
+    from PIL import Image as _Im
+
+    from app.output_audit import audit_page
+
+    def _mk(nstrip, cover):
+        src = fitz.open()
+        sp = src.new_page(width=595, height=842)
+        for k in range(nstrip):
+            im = _Im.new("RGB", (600, 70), (250, 250, 250) if k % 2 else (240, 240, 235))
+            b = _io.BytesIO()
+            im.save(b, format="JPEG", quality=85)
+            y0, y1 = 842 * cover * k / nstrip, 842 * cover * (k + 1) / nstrip
+            sp.insert_image(fitz.Rect(0, y0, 595, y1), stream=b.getvalue())
+        dst = fitz.open()
+        dst.insert_pdf(src)
+        dp = dst[0]
+        dp.draw_rect(fitz.Rect(40, 100, 400, 125), color=None, fill=(1, 1, 1))
+        dp.insert_text((42, 118), "Suy tim anh huong that trai.", fontsize=12)
+        return audit_page(sp, dp, 0, None, None, None, all_overlaps=True)[0]
+
+    e1 = _mk(12, 1.0)
+    check("H5 trang scan 12 dai phu kin + chu dich -> KHONG bao E-IMAGE-DAMAGED",
+          not any(e["code"] == "E-IMAGE-DAMAGED" for e in e1), e1)
+    e2 = _mk(6, 0.5)
+    check("H5 doi chung: dai chi phu nua trang bi viet de -> VAN bao E-IMAGE-DAMAGED",
+          any(e["code"] == "E-IMAGE-DAMAGED" for e in e2), e2)
+
+
 guard("A1", a1_junk)
 guard("A2/A3", a2_control_and_figure)
 guard("A4", a4_tofu)
@@ -810,6 +893,8 @@ guard("G1", g_snap_toc_number)
 guard("H1", h1_pixel_fine_hit)
 guard("H2", h2_ocr_failed_region)
 guard("H3", h3_invisible_cjk_fit)
+guard("H4", h4_scan_rerendered_background)
+guard("H5", h5_scan_tiled_strips)
 shutil.rmtree(D, ignore_errors=True)
 print(f"PASSED {PASSED}/{PASSED + len(FAILS)}")
 if FAILS:

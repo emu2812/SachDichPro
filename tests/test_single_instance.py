@@ -15,7 +15,6 @@ Chay:  xvfb-run -a -s "-screen 0 1366x768x24" python tests/test_single_instance.
 
 import json
 import os
-import signal
 import subprocess
 import sys
 import tempfile
@@ -132,8 +131,24 @@ check(
     and read_info() is not None
     and read_info().get("pid") == os.getpid(),
 )
-mode = oct(os.stat(INFO).st_mode & 0o777)
-check("U2: instance.json chi user hien tai doc duoc (0600)", mode == "0o600", mode)
+if os.name == "nt":
+    # Windows: bit quyen POSIX khong co nghia (os.stat luon 0o666); file nam trong ho so
+    # user (ACL mac dinh chi user + SYSTEM + Administrators) la dieu kien tuong duong.
+    # Test dat SACHDICH_DATA_DIR = thu muc tam -> kiem QUY TAC THAT cua app: khong override thi
+    # state_dir() = %LOCALAPPDATA%\SachDichPro (nam trong ho so user). (CI/PC: _isolate tro
+    # USERPROFILE/LOCALAPPDATA vao ho so gia -> so voi bien moi truong, khong so duong that.)
+    _ov = os.environ.pop("SACHDICH_DATA_DIR")
+    try:
+        _sd = os.path.normcase(os.path.realpath(SI.state_dir()))
+    finally:
+        os.environ["SACHDICH_DATA_DIR"] = _ov
+    _prof = os.path.normcase(os.path.realpath(os.environ.get("USERPROFILE") or "~"))
+    _lad = os.path.normcase(os.path.realpath(os.environ.get("LOCALAPPDATA") or "~"))
+    check("U2: instance.json mac dinh nam trong ho so rieng cua user (%LOCALAPPDATA%, Windows ACL)",
+          _sd == os.path.join(_lad, "sachdichpro") and _sd.startswith(_prof + os.sep), f"{_sd} / {_prof}")
+else:
+    mode = oct(os.stat(INFO).st_mode & 0o777)
+    check("U2: instance.json chi user hien tai doc duoc (0600)", mode == "0o600", mode)
 inf = read_info()
 check(
     "U3: kenh = Unix socket / named pipe (khong cong mang)",
@@ -218,7 +233,7 @@ check(
     "CLAIM primary" in r.stdout and "[I-INST-06]" in log_text(),
     r.stdout,
 )
-os.kill(hold.pid, signal.SIGKILL)
+hold.kill()  # Linux SIGKILL / Windows TerminateProcess (giet cung)
 hold.wait(10)
 r = driver("claim", env={"SACHDICH_INSTANCE_WAIT_S": "2"})
 check(
@@ -371,7 +386,7 @@ r = subprocess.run([PY, RUN], env=env, capture_output=True, text=True, timeout=6
 got = wait(lambda: "them 0/0 file" in log_text()[log2:], 20)
 check("P11: mo lan 2 KHONG file -> thoat 0 + ban 1 hien cua so", r.returncode == 0 and got)
 check("P12: van chi 1 ban (pid trong instance.json = ban 1)", read_info().get("pid") == p1.pid)
-os.kill(p1.pid, signal.SIGKILL)
+p1.kill()  # Linux SIGKILL / Windows TerminateProcess (giet cung)
 p1.wait(10)
 check(
     "P13: kill -9 ban 1 -> instance.json bi bo lai (pid chet)",

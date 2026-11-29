@@ -288,11 +288,25 @@ with tempfile.TemporaryDirectory() as d:
     doc.save(src)
     dst = os.path.join(d, "h-vi.docx")
     office.translate_docx(src, dst, FlakyTranslator(), {"src_lang": "en", "dst_lang": "vi"})
-    out_text = Document(dst).paragraphs[0].text
+    _od = Document(dst)
+    out_text = _od.paragraphs[0].text
+    # FIXP (USER 2026-11-28 20:29): chu link dich RIENG va viet lai TRONG w:hyperlink (truoc day
+    # gop vao run dau -> link rong = mat lien ket). Ky vong cu "1 chuoi gop" da loi thoi; dieu kiem
+    # goc (KHONG lap chu goc) giu nguyen + them: link con, chu link da dich nam TRONG link.
+    from docx.oxml.ns import qn as _qn
+
+    _hls = list(_od.paragraphs[0]._p.iter(_qn("w:hyperlink")))
+    _hl_txt = "".join(t.text or "" for h in _hls for t in h.iter(_qn("w:t")))
     check(
-        "hyperlink khong lap chu goc",
-        out_text == "[VI] Read the guidelines carefully.",
+        "hyperlink khong lap chu goc (moi phan goc xuat hien dung 1 lan, deu da dich)",
+        all(out_text.count(w) == 1 for w in ("Read the", "guidelines", "carefully."))
+        and out_text.count("[VI]") == 3 and out_text.startswith("[VI] Read the"),
         repr(out_text),
+    )
+    check(
+        "hyperlink con nguyen (r:id) + chu link da dich nam TRONG link",
+        len(_hls) == 1 and _hls[0].get(_qn("r:id")) and _hl_txt == "[VI] guidelines",
+        repr(_hl_txt),
     )
     # bang long trong bang
     doc = Document()

@@ -4125,6 +4125,7 @@ def _ocr_columns(
     all_blocks, warnings = [], []
     _FAILED_REGIONS.items = []
     _last_err = None
+    _last_tried = []
     for ci, (cimg, cbin) in enumerate(zip(col_imgs, col_imgs_bin)):
         col_proc, col_orig = pairs[ci]
         used = None
@@ -4180,6 +4181,7 @@ def _ocr_columns(
             _FAILED_REGIONS.items.append({"bbox": [int(col_orig[0]), 0, int(col_orig[1]), int(img.size[1])],
                                           "column": ci + 1, "reason": "ocr_engine_error"})
             _last_err = last_err
+            _last_tried = list(tried)
             continue
         if tried:
             # Coordinator 2026-11-26: Tesseract thieu goi ngon ngu (vd
@@ -4272,7 +4274,9 @@ def _ocr_columns(
             log_event("WARNING", "E-OCR-02", f"Doc lai dong bi cat o ranh cot loi: {e}")
     if _FAILED_REGIONS.items and len(_FAILED_REGIONS.items) >= len(pairs):
         _FAILED_REGIONS.items = []
-        raise RuntimeError(f"OCR lỗi ở mọi cột ({len(pairs)}): {_last_err}") from _last_err
+        # v1.6.6: noi RO da thu nhung engine nao (khong chi loi cua engine cuoi)
+        raise RuntimeError(f"OCR lỗi ở mọi cột ({len(pairs)}), đã thử {', '.join(_last_tried)}: {_last_err}") \
+            from _last_err
     return all_blocks, warnings
 
 

@@ -319,6 +319,31 @@ def _tofu_rects(page):
     return out
 
 
+def _scan_tiled(sp):
+    """True = trang KHONG co chu that (chi lop chu vo hinh / khong chu), khong net ve, va cac
+    anh (>= 400 pt2) ghep lai phu >= 95% trang = trang scan (1 anh hoac nhieu dai/o). Loi -> False."""
+    try:
+        if _visible_spans([s for b in sp.get_text("dict")["blocks"] if b.get("type") == 0
+                           for ln in b["lines"] for s in ln["spans"] if s.get("text", "").strip()]):
+            return False
+        if sp.get_drawings():
+            return False
+        W, H, N = sp.rect.width, sp.rect.height, 64
+        if W <= 0 or H <= 0:
+            return False
+        cov = [[False] * N for _ in range(N)]
+        for im in sp.get_image_info():
+            r = fitz.Rect(im["bbox"]) & sp.rect
+            if r.is_empty or r.get_area() < 400:
+                continue
+            for gy in range(int(r.y0 / H * N), min(N, int(r.y1 / H * N + 0.999))):
+                for gx in range(int(r.x0 / W * N), min(N, int(r.x1 / W * N + 0.999))):
+                    cov[gy][gx] = True
+        return sum(map(sum, cov)) >= 0.95 * N * N
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _dnh_extra_checks(sp, dp, pno, errors, prot_rects=None, all_found=False):
     """FIXP: kiem tra them de chot 'do no harm' (khong raise):
     E-TOFU (ky tu ve bang o vuong .notdef MOI so voi goc), E-IMAGE-DAMAGED (anh
@@ -342,9 +367,24 @@ def _dnh_extra_checks(sp, dp, pno, errors, prot_rects=None, all_found=False):
     try:
         pa = max(sp.rect.width * sp.rect.height, 1.0)
         seen = []
+        # Trang scan da qua OCR-overlay voi NEN RENDER LAI (overlay_ocr_page chen 1 anh phu
+        # ca trang khi anh scan khong phu kin trang, vd anh 3:4 tren trang A4 = 94%): anh
+        # scan chinh (>= 50% trang) CHINH LA trang sach - chu dich viet len no la co y, vien
+        # chu bi lay mau lai -> KHONG phai "hinh bi hong" (giong luat anh >= 95% o duoi).
+        # Truoc day: ca trang scan bi giu goc (E-IMAGE-DAMAGED, 'nocand') du dich dung (CI
+        # wintest #1 test_e2e). Hinh/cong thuc trong trang scan van duoc bao ve qua prot_rects
+        # (E-PROTECTED) va vung OCR hong.
+        rerendered = _count_full_page_images(dp) > _count_full_page_images(sp)
+        # Trang scan GHEP tu NHIEU dai/o anh (may scan hay luu 1 trang = 12-20 dai JPEG; do that
+        # bia sach that cua user 1.pdf: 20 dai): moi dai < 95% trang nhung CA BO dai chinh la trang
+        # sach -> cung khong phai "hinh minh hoa" (truoc day: moi doan dich cham dai -> giu goc, 0%
+        # dich - tests/test_pdf_size P7).
+        tiled = _scan_tiled(sp)
         for im in sp.get_image_info():
             r = fitz.Rect(im["bbox"]) & sp.rect
             if r.is_empty or r.get_area() / pa >= 0.95 or r.get_area() < 400:
+                continue
+            if tiled or (rerendered and r.get_area() / pa >= 0.5):
                 continue
             if any(abs(r.x0 - q.x0) < 0.5 and abs(r.y0 - q.y0) < 0.5 and abs(r.x1 - q.x1) < 0.5
                    and abs(r.y1 - q.y1) < 0.5 for q in seen):

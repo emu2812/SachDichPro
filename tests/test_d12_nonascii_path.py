@@ -261,14 +261,16 @@ if real_ok:
     # thu lai KHONG the doc duoc (do that tren may user 8.3 tat) - lan thu lai
     # chi co ich o duong dan ASCII; o day chi kiem hanh vi (co thu lai dung 1
     # lan, dung bien) va chi doi doc duoc khi duong dan dung duoc.
-    p5_readable = os.name != "nt" or p5_dir.isascii()
+    # App dua TESSDATA_PREFIX = ban 8.3 cua thu muc (_win_short_path) khi Windows co ten
+    # ngan -> chap nhan ca 2 dang (truoc day test chi chap nhan ban dai -> do sai tren CI).
+    p5_readable = os.name != "nt" or p5_dir.isascii() or O._win_short_path(p5_dir).isascii()
     with patch.object(subprocess, "run", side_effect=flaky):
         try:
             d5 = O._tess_tsv_argv(page, "eng", 6, p5_dir)
             ok5 = (
                 len(calls5) == 2
                 and "--tessdata-dir" not in calls5[1][0]
-                and (calls5[1][1] or {}).get("TESSDATA_PREFIX") == p5_dir
+                and (calls5[1][1] or {}).get("TESSDATA_PREFIX") in (p5_dir, O._win_short_path(p5_dir))
                 and "patient" in " ".join(str(w) for w in d5.get("text", []))
             )
             check("P5 loi data file -> tu thu lai qua TESSDATA_PREFIX, doc duoc", ok5, str(len(calls5)))
@@ -277,7 +279,7 @@ if real_ok:
                 not p5_readable
                 and len(calls5) == 2
                 and "--tessdata-dir" not in calls5[1][0]
-                and (calls5[1][1] or {}).get("TESSDATA_PREFIX") == p5_dir
+                and (calls5[1][1] or {}).get("TESSDATA_PREFIX") in (p5_dir, O._win_short_path(p5_dir))
             )
             check("P5 loi data file -> thu lai 1 lan qua TESSDATA_PREFIX (Windows co dau: van loi, bao ro)", ok5, f"{type(e).__name__}: {e}"[:200])
     calls5.clear()

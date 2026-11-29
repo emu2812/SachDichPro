@@ -148,12 +148,13 @@ try:
         src = os.path.join(TMP, "scan650.pdf")
         img_pdf(src, W, H, DPI, png=png).close()
 
-        seen = []
+        seen, RR = [], []
         _orig = oe.ocr_page
 
         def _spy(img, *a, **k):  # chi GHI kich thuoc anh, goi ham that
             rr = _orig(img, *a, **k)
             seen.append((img.size, rr.get("text") or ""))
+            RR.append(rr)
             return rr
 
         class Tr:
@@ -185,8 +186,36 @@ try:
             direct = _orig(Image.open(png).convert("RGB"), "en", dict(config.DEFAULT_SETTINGS), tess)
             dnum = [t for t in direct["text"].split() if any(c.isdigit() for c in t)]
             enum = [t for t in etext.split() if any(c.isdigit() for c in t)]
-            check("chu so duong xuat == duong doc anh goc (cung du lieu -> cung ket qua/co)", dnum == enum,
-                  (dnum, enum))
+            # CI wintest #1 (Windows, Arial that): duong doc anh TRUC TIEP doc nham "(II)" -> "(11)",
+            # duong xuat doc dung -> so 2 lan OCR voi nhau bao do sai chieu. So voi SU THAT (so da ve
+            # len anh): (a) moi so goc phai co trong chu OCR duong xuat; (b) duong xuat khong de ra so nao ma ca su that lan duong
+            # doc truc tiep deu khong co (khong kem hon duong doc anh goc).
+            truth = [n for _a, b_, c_ in rows for n in (b_, c_.split()[0])]
+            ink_flag = any("không đọc ra được" in w or "could not be read" in w for w in (RR[-1].get("warnings") or []))
+            print("   OCR duong xuat :", enum, "| truc tiep:", dnum, "| canh bao:", RR[-1].get("warnings"))
+            miss = [n for n in truth if n not in etext]
+            # Luat user (cu to vang la duoc): so KHONG doc ra -> chap nhan CHI KHI app to vang dung HANG
+            # do (chu cung hang nam trong low_conf_words + canh bao "net chu chua doc"), khong chap
+            # nhan canh bao chung chung cap trang.
+            low = set(RR[-1].get("low_conf_words") or [])
+            unflagged = []
+            for _a, b_, c_ in rows:
+                for n in (b_, c_.split()[0]):
+                    if n in etext:
+                        continue
+                    row_words = set((_a + " " + b_ + " " + c_).split()) - {n}
+                    if not (ink_flag and row_words & low):
+                        unflagged.append(n)
+            check("moi so goc (lieu/khoang tri so) co trong OCR duong xuat HOAC hang do duoc to vang",
+                  not unflagged, (unflagged, miss, enum, sorted(low)[:12]))
+            # (b) so "la" o duong xuat (khong co trong su that, vd "(II)" doc thanh "(11)" = yeu to
+            # XI!) PHAI duoc to vang (low_conf_words) - luat user: chi loi KHONG gan co moi tinh.
+            extra = [t for t in enum if not any(n in t for n in truth)]
+            blk = {t: [(b.get("conf"), b.get("text")) for b in RR[-1].get("blocks") or [] if t in (b.get("text") or "")]
+                   for t in extra}
+            print("   so la o duong xuat:", extra, "| khoi:", blk, "| low:", sorted(low)[:20])
+            check("duong xuat: so KHONG co tren trang goc (doc nham) -> PHAI to vang", all(
+                t in low or t.strip("()") in low for t in extra), (extra, sorted(low)[:20], dnum, enum))
             check("bao cao ghi trang OCR o dpi goc", any(x.get("dpi", 0) >= 600
                                                          for x in rep.get("scan_ocr_native_dpi") or []),
                   rep.get("scan_ocr_native_dpi"))

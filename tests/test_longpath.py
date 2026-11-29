@@ -83,7 +83,19 @@ check("A16 would_fail: Windows 300 ky tu + registry TAT", LP.would_fail("C:\\" +
 check("A17 would_fail: Windows 300 ky tu + registry BAT -> khong",
       not LP.would_fail("C:\\" + "a\\" * 150, windows=True, enabled=True))
 check("A18 would_fail: thanh phan > 255 (moi he)", LP.would_fail("C:\\" + "b" * 256, windows=True, enabled=True))
-check("A19 long_paths_enabled() tren Linux = None (khong doc registry)", LP.long_paths_enabled() is None)
+if os.name == "nt":
+    # Windows: doc registry that, doc lap voi app, so sanh (True/False, khong None).
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\FileSystem") as _k:
+            _reg = bool(winreg.QueryValueEx(_k, "LongPathsEnabled")[0])
+    except OSError:
+        _reg = False
+    check("A19 long_paths_enabled() tren Windows = gia tri registry LongPathsEnabled (bool)",
+          LP.long_paths_enabled() is _reg, f"app={LP.long_paths_enabled()!r} reg={_reg!r}")
+else:
+    check("A19 long_paths_enabled() tren Linux = None (khong doc registry)", LP.long_paths_enabled() is None)
 check("A20 cat dung bien ky tu (khong vo chu co dau)",
       all(ch.isprintable() for ch in LP.short_name("Điều trị ư" * 40 + "-vi.pdf", 50)))
 

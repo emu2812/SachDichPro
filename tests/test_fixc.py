@@ -654,15 +654,32 @@ print("== I. NEW-MINOR-5: make_stage.sh + .gitignore loai llama/ va *.gguf")
 _ms = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "v166-gate", "fix45",
                    "wintest", "make_stage.sh")
 _ms = os.path.normpath(_ms)
-_txt = open(_ms, encoding="utf-8").read()
-check("I1 make_stage.sh loai thu muc llama/ khoi stage",
-      "'^./llama/'" in _txt or "^./llama/" in _txt, "")
-check("I2 make_stage.sh loai file *.gguf khoi stage",
-      "\\.gguf$" in _txt, "")
-check("I3 .gitignore sinh ra co dong llama/",
-      "llama/" in _txt, "")
-check("I4 .gitignore sinh ra co dong *.gguf",
-      "*.gguf" in _txt, "")
+_repo = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+if os.path.isfile(_ms):
+    # cay phat trien (VM): kiem chinh script tao stage
+    _txt = open(_ms, encoding="utf-8").read()
+    check("I1 make_stage.sh loai thu muc llama/ khoi stage",
+          "'^./llama/'" in _txt or "^./llama/" in _txt, "")
+    check("I2 make_stage.sh loai file *.gguf khoi stage",
+          "\\.gguf$" in _txt, "")
+    check("I3 .gitignore sinh ra co dong llama/",
+          "llama/" in _txt, "")
+    check("I4 .gitignore sinh ra co dong *.gguf",
+          "*.gguf" in _txt, "")
+else:
+    # ban checkout public (CI): script stage nam ngoai repo -> kiem KET QUA cua no tren cay that
+    _gi = os.path.join(_repo, ".gitignore")
+    _gtxt = open(_gi, encoding="utf-8").read() if os.path.isfile(_gi) else ""
+    _gguf, _llama = [], []
+    for _dp, _dn, _fn in os.walk(_repo):
+        if ".git" in _dn:
+            _dn.remove(".git")
+        _llama += [os.path.join(_dp, d) for d in _dn if d == "llama" and _dp == _repo]
+        _gguf += [os.path.join(_dp, f) for f in _fn if f.lower().endswith(".gguf")]
+    check("I1 cay public khong co thu muc llama/", not _llama, str(_llama[:3]))
+    check("I2 cay public khong co file *.gguf", not _gguf, str(_gguf[:3]))
+    check("I3 .gitignore cua repo co dong llama/", "llama/" in _gtxt.splitlines(), _gi)
+    check("I4 .gitignore cua repo co dong *.gguf", "*.gguf" in _gtxt.splitlines(), _gi)
 
 # ====================================================================== J
 print("== J. i18n: khoa moi du 3 ngon ngu")

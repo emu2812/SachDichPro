@@ -219,12 +219,19 @@ class World:
         return "GG: " + text
 
 
+from app import save_open as _SO  # noqa: E402
+
+_SO_OPEN_FOLDER = _SO.open_folder
 WW = {"w": World()}
 OPENS, DIALOGS = [], []
 _PATCHES = [
     patch.object(T, "_google_translate", side_effect=lambda *a, **k: WW["w"].google(*a, **k)),
     patch.object(T.Translator, "_use_browser", lambda self: False),
     patch.object(G, "open_path", lambda p: OPENS.append(p) or True),
+    # Windows: mo thu muc = "explorer /select, <file>" (Popen, khong qua open_path) -> ghi lai
+    # thu muc do, KHONG chay explorer that tren may test (truoc day C2a do tren CI Windows).
+    patch.object(_SO, "open_folder", lambda p, _popen=None, _default=None: _SO_OPEN_FOLDER(
+        p, _popen=_popen or (lambda a, **k: OPENS.append(os.path.dirname(a[-1]))), _default=_default)),
     patch.object(G, "open_verification_in_browser", lambda *a, **k: True),
     patch.object(G.messagebox, "showinfo", lambda *a, **k: DIALOGS.append(("info", a))),
     patch.object(G.messagebox, "showwarning", lambda *a, **k: DIALOGS.append(("warn", a))),

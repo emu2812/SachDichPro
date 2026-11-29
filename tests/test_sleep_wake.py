@@ -46,6 +46,49 @@ from app import online_policy as OP  # noqa: E402
 from app import pdf_translate as PT  # noqa: E402
 from app import translator as T  # noqa: E402
 
+
+def _suspend(pid):
+    """Gia lap may ngu: dung tien trinh. Linux SIGSTOP; Windows (khong co SIGSTOP)
+    -> psutil.Process.suspend() (NtSuspendProcess)."""
+    if hasattr(signal, "SIGSTOP"):
+        os.kill(pid, signal.SIGSTOP)
+    else:
+        import psutil
+
+        # ca CAY tien trinh: python trong venv Windows la launcher -> tien trinh that la con
+        # (do that tren PC: chi dung launcher -> worker van tra loi, F3 sai).
+        _p = psutil.Process(pid)
+        for _q in [_p] + _p.children(recursive=True):
+            _q.suspend()
+
+
+def _resume(pid):
+    if hasattr(signal, "SIGCONT"):
+        os.kill(pid, signal.SIGCONT)
+    else:
+        import psutil
+
+        # ca CAY tien trinh: python trong venv Windows la launcher -> tien trinh that la con
+        # (do that tren PC: chi dung launcher -> worker van tra loi, F3 sai).
+        _p = psutil.Process(pid)
+        for _q in [_p] + _p.children(recursive=True):
+            _q.resume()
+
+
+def _hard_kill(pid):
+    """Giet cung (mo phong crash): Linux SIGKILL, Windows TerminateProcess."""
+    if hasattr(signal, "SIGKILL"):
+        os.kill(pid, signal.SIGKILL)
+    else:
+        import psutil
+
+        # ca CAY tien trinh: python trong venv Windows la launcher -> tien trinh that la con
+        # (do that tren PC: chi dung launcher -> worker van tra loi, F3 sai).
+        _p = psutil.Process(pid)
+        for _q in [_p] + _p.children(recursive=True):
+            _q.kill()
+
+
 PASSED = 0
 TOTAL = 0
 FAILS = []
@@ -134,9 +177,9 @@ th = threading.Thread(target=_read, args=(srv, res))
 t0 = time.time()
 th.start()
 time.sleep(1.2)
-os.kill(srv.proc.pid, signal.SIGSTOP)
+_suspend(srv.proc.pid)
 time.sleep(20)
-os.kill(srv.proc.pid, signal.SIGCONT)
+_resume(srv.proc.pid)
 th.join(120)
 el = time.time() - t0
 check("A1 khong treo (xong trong < 60 s sau khi tiep tuc)", not th.is_alive() and el < 80, f"{el:.1f}s")
@@ -186,7 +229,7 @@ def _kill_on_wake():
             time.sleep(0.6)
             clk.offset += 3600
             killed["pid"] = s.proc.pid
-            os.kill(s.proc.pid, signal.SIGKILL)
+            _hard_kill(s.proc.pid)
             return
         time.sleep(0.05)
 
@@ -372,27 +415,27 @@ try:
             out["e"] = e
 
     th = threading.Thread(target=_tr2)
-    os.kill(pid, signal.SIGSTOP)
+    _suspend(pid)
     th.start()
     time.sleep(15)
-    os.kill(pid, signal.SIGCONT)
+    _resume(pid)
     th.join(90)
     check("F2 SIGSTOP 15 s -> SIGCONT -> doan dich xong", not th.is_alive() and bool(out.get("r")), out)
-    os.kill(pid, signal.SIGSTOP)
+    _suspend(pid)
     t0 = time.time()
     try:
         r3 = w.translate("Treo qua han.", "en", "vi", timeout=3, wait_timeout=6)
         e3 = None
         print("   F3 tra ve (khong mong doi):", repr(r3), "trang thai tien trinh:",
-              open(f"/proc/{pid}/stat").read().split()[2])
+              (open(f"/proc/{pid}/stat").read().split()[2] if os.path.exists(f"/proc/{pid}/stat") else "?"))
     except Exception as e:  # noqa: BLE001
         e3 = e
     el = time.time() - t0
     check("F3 treo qua han -> bao loi ro rang trong <= 15 s (khong treo)", e3 is not None and el <= 15,
           f"{type(e3).__name__ if e3 else None} {el:.1f}s")
     try:
-        os.kill(pid, signal.SIGCONT)
-    except OSError:
+        _resume(pid)
+    except Exception:  # noqa: BLE001 - OSError / psutil.NoSuchProcess
         pass
     # App that (Translator._translate_via_browser): loi Unavailable -> close_browser_worker
     # roi lan can Google sau mo worker MOI (bao user) - lam dung nhu vay.

@@ -476,21 +476,34 @@ else:
     opts = dict(config.DEFAULT_SETTINGS)
     opts["ocr_engine"] = "auto"
     min_conf = float(opts.get("ocr_min_conf", 60))
+
+    def _pick(lang):
+        """(duong_dan_font, chi_so) dung ngon ngu: Noto CJK (chi so Noto) -> font Windows dung
+        ngon ngu (YaHei/Yu Gothic/Malgun, chi so 0) -> font tim duoc chi so 0; None = khong co.
+        CI wintest #1: cac phan sau dung font_index Noto (2/1) cho msyh.ttc -> OSError."""
+        _is_noto = bool(font) and "noto" in os.path.basename(font).lower()
+        if _is_noto and os.path.exists(font):
+            return font, noto_idx[lang]
+        if os.path.exists(win[lang][0]):
+            return win[lang]
+        if font and os.path.exists(font):
+            return font, 0
+        return None
+
+    def _render(lang):
+        _fi = _pick(lang)
+        return render_page(SAMPLES[lang], _fi[0], lang=lang, font_index=_fi[1]) if _fi else None
+
     for lang, code in (("zh", "zh-CN"), ("ja", "ja"), ("ko", "ko")):
         # R2 (realpc2): find_test_font tren Windows tra font Windows (msyh.ttc)
         # -> chi so Noto (2/0/1) sai font. Noto CJK -> chi so Noto; con lai uu
         # tien font Windows DUNG ngon ngu (YaHei/Yu Gothic/Malgun), roi font
         # tim duoc o chi so 0. font=None khong lam vo test (truoc: TypeError).
-        _is_noto = bool(font) and "noto" in os.path.basename(font).lower()
-        if _is_noto and os.path.exists(font):
-            fp, idx = font, noto_idx[lang]
-        elif os.path.exists(win[lang][0]):
-            fp, idx = win[lang]
-        elif font and os.path.exists(font):
-            fp, idx = font, 0
-        else:
+        _fi = _pick(lang)
+        if _fi is None:
             print(f"[SKIP] {lang}: khong co font CJK tren may (Noto CJK / {win[lang][0]})")
             continue
+        fp, idx = _fi
         print(f"   {lang}: font {fp} #{idx}")
         img = render_page(SAMPLES[lang], fp, lang=lang, font_index=idx)
         res = oe.ocr_page(img, code, opts, tess)
@@ -509,11 +522,9 @@ else:
     # Doc trang Han (v6 doc lai tu ASCII bang rec-only) ROI doc trang Trung:
     # engine v6 dung chung khong duoc mat det (loi that: RapidOCR ghi de
     # use_det -> 'TextRecOutput' khong co boxes -> lang le sang Tesseract).
-    if os.path.exists(font):
-        oe.ocr_page(render_page(SAMPLES["ko"], font, lang="ko", font_index=1), "ko", opts, tess)
-        res = oe.ocr_page(
-            render_page(SAMPLES["zh"], font, lang="zh", font_index=2), "zh-CN", opts, tess
-        )
+    if _pick("ko") and _pick("zh"):
+        oe.ocr_page(_render("ko"), "ko", opts, tess)
+        res = oe.ocr_page(_render("zh"), "zh-CN", opts, tess)
         check(
             "doc Han roi Trung: van dung rapidocr (engine khong bi ket rec-only)",
             res.get("engine") == "rapidocr"
@@ -530,11 +541,7 @@ else:
 
         oe.ocr_rapidocr = boom
         try:
-            img = (
-                render_page(SAMPLES["zh"], font, lang="zh", font_index=2)
-                if os.path.exists(font)
-                else None
-            )
+            img = _render("zh")
             if img is not None:
                 res = oe.ocr_page(img, "zh-CN", opts, tess)
                 check(
@@ -554,7 +561,7 @@ else:
     # sang rapidocr. Phan biet RO: (a) co goi ngon ngu -> PHAI dung
     # tesseract; (b) thieu goi -> [BO QUA] kiem (a) cho ngon ngu do, nhung
     # PHAI co cau bao "chua co goi ngon ngu" cho nguoi dung (khong lang le).
-    if tess and os.path.exists(font):
+    if tess and _pick("zh") and _pick("ko"):
         try:
             _have = set(oe.tess_list_langs(tess))
         except Exception:  # noqa: BLE001
@@ -563,7 +570,7 @@ else:
         o2["ocr_engine"] = "tesseract"
         for lang, code, tl in (("ko", "ko", "kor"), ("zh", "zh-CN", "chi_sim")):
             res = oe.ocr_page(
-                render_page(SAMPLES[lang], font, lang=lang, font_index=noto_idx[lang]),
+                _render(lang),
                 code,
                 o2,
                 tess,

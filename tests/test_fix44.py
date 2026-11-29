@@ -731,7 +731,7 @@ check(
 G.App._check_mid_job_verification(vs)
 check("G2 cung URL -> khong mo lap lai", len(vs.shown) == 1)
 opened = []
-if os.environ.get("DISPLAY"):
+if os.environ.get("DISPLAY") or os.name == "nt":  # Windows co man hinh, khong co bien DISPLAY (CI wintest #1: bo qua G2)
     import tkinter as tk
 
     class _VTk(tk.Tk):

@@ -23,9 +23,36 @@ import fitz  # noqa: E402
 
 from app import pdf_translate as P  # noqa: E402
 
-WIN = os.path.expanduser("~/workspace/winfonts")
-# Font NGUON co du U+2002/U+2003/U+2010 (sach that dung font co chan co cac ky tu nay)
-SRC_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"
+if hasattr(sys.stdout, "reconfigure"):  # Windows cp1252: in tieng Viet khong UnicodeEncodeError
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+_NEED = "\u2002\u2003\u2010\u223c"
+if os.name == "nt":
+    # CI wintest #1: truoc day hardcode ~/workspace/winfonts + DejaVu -> tren Windows BO QUA 0/0.
+    # Windows: font dich = font Windows THAT cua app (%WINDIR%\Fonts).
+    WIN = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
+else:
+    WIN = os.path.expanduser("~/workspace/winfonts")
+
+
+def _src_font():
+    """Font NGUON co du U+2002/U+2003/U+2010/U+223C (sach that dung font co chan co cac ky tu nay).
+    Linux: DejaVu Serif; Windows: font he thong dau tien co du 4 ky tu (do bang fitz)."""
+    if os.name != "nt":
+        return "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"
+    for n in ("cambria.ttc", "seguisym.ttf", "segoeui.ttf", "calibri.ttf", "consola.ttf"):
+        fp = os.path.join(WIN, n)
+        if os.path.isfile(fp):
+            try:
+                f = fitz.Font(fontfile=fp)
+                if all(f.has_glyph(ord(c)) for c in _NEED):
+                    return fp
+            except Exception:  # noqa: BLE001
+                continue
+    return ""
+
+
+SRC_FONT = _src_font()
 RES = []
 
 
@@ -82,9 +109,11 @@ def windows_env():
 
 def main():
     if not os.path.isfile(os.path.join(WIN, "times.ttf")) or not os.path.isfile(SRC_FONT):
-        print("[BỎ QUA] thiếu font Windows ~/workspace/winfonts")
-        print("PASSED 0/0")
-        return 0
+        # KHONG bo qua im lang (CI wintest #1 bao "PASSED 0/0" = xanh gia): thieu font -> FAIL.
+        ok("co font Windows (times.ttf) + font nguon co U+2002/2003/2010/223C", False,
+           f"WIN={WIN} SRC_FONT={SRC_FONT!r}")
+        print("PASSED 0/1")
+        return 1
     tmp = tempfile.mkdtemp(prefix="fixs_glyph_")
     src = os.path.join(tmp, "src.pdf")
     texts = [
@@ -124,8 +153,19 @@ def main():
         # _typo_fix chi thay khi font thieu va font co ky tu thay the
         f = fitz.Font(fontfile=os.path.join(WIN, "times.ttf"))
         if hasattr(P, "_typo_fix"):
-            ok("_typo_fix: U+2002/U+2010 -> ' '/'-'", P._typo_fix(f, "a\u2002b\u2010c") == "a b-c")
-            ok("_typo_fix: U+223C -> '~'", P._typo_fix(f, "\u223c12") == "~12")
+            # Ky vong THEO FONT THAT: font co glyph -> GIU ky tu (Windows times.ttf moi co U+2002/U+2010,
+            # do that tren PC); thieu glyph -> thay ' '/'-'/'~' (corefonts 1998 / Arial thieu U+2010).
+            def _want(ch, rep):
+                return ch if f.has_glyph(ord(ch)) else rep
+
+            ok("_typo_fix: U+2002/U+2010 -> ' '/'-' khi font thieu glyph (giu khi font co)",
+               P._typo_fix(f, "a\u2002b\u2010c") == "a" + _want("\u2002", " ") + "b" + _want("\u2010", "-") + "c",
+               repr(P._typo_fix(f, "a\u2002b\u2010c")))
+            ok("_typo_fix: U+223C -> '~' khi font thieu glyph", P._typo_fix(f, "\u223c12") == _want("\u223c", "~") + "12")
+            fa = fitz.Font(fontfile=os.path.join(WIN, "arial.ttf"))
+            ok("_typo_fix (Arial thieu U+2010/U+223C): -> '-'/'~'",
+               P._typo_fix(fa, "x\u2010y\u223c1") == "x" + ("\u2010" if fa.has_glyph(0x2010) else "-") + "y"
+               + ("\u223c" if fa.has_glyph(0x223C) else "~") + "1", repr(P._typo_fix(fa, "x\u2010y\u223c1")))
             ok("_typo_fix: không đổi chữ Việt/số", P._typo_fix(f, "Liều 5 mg/kg – 2,5") == "Liều 5 mg/kg – 2,5")
             ok("_typo_fix: ký tự không có tương đương giữ nguyên (để bị giữ gốc + báo)",
                P._typo_fix(f, "肺炎") == "肺炎")

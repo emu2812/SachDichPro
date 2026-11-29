@@ -124,6 +124,11 @@ class _WinLock:
         if self._local:
             self._k32.CloseHandle(self._local)
             self._local = None
+        # CI/PC wintest #1 (do that tren PC Windows): CreateMutexW tao mutex MOI thanh cong KHONG
+        # xoa LastError; ctypes(use_last_error) nap lai ban sao rieng (183 tu vong truoc) truoc
+        # moi lan goi -> ban cu da thoat ma ban moi van thay "ALREADY_EXISTS" mai -> doi het
+        # WAIT_S roi hoi user (U16). Dat 0 truoc khi goi.
+        self._ct.set_last_error(0)
         h = self._k32.CreateMutexW(None, False, self._name)
         err = self._ct.get_last_error()
         if not h:
@@ -131,11 +136,15 @@ class _WinLock:
             _log("WARNING", "I-INST-01", f"CreateMutexW loi {err} - bo qua kiem 1 ban")
             return True
         self._local = h
-        if self._global is None:
+        primary = err != ERROR_ALREADY_EXISTS
+        # Mutex Global\ (cho Inno thay app dang chay) CHI tao khi da la ban chinh. Truoc day ban DANG
+        # CHO cung giu handle Global\ -> o phien 0 (dich vu/SSH/CI) Local == Global la CUNG 1 doi
+        # tuong -> chinh no giu mutex song -> khong bao gio thanh ban chinh (do that tren PC).
+        if primary and self._global is None:
             g = self._k32.CreateMutexW(None, False, "Global\\" + self._name)
             if g:
                 self._global = g
-        return err != ERROR_ALREADY_EXISTS
+        return primary
 
     def release(self):
         for attr in ("_local", "_global"):
@@ -269,9 +278,12 @@ class Instance:
         self._closed = True
         try:
             path = os.path.join(self.dir, INFO_NAME)
+            # Doc + DONG file roi moi xoa: Windows khong cho xoa file dang mo (WinError 32)
+            # -> truoc day instance.json khong bao gio bi xoa khi dong app tren Windows.
             with open(path, encoding="utf-8") as fh:
-                if json.load(fh).get("pid") == os.getpid():
-                    os.remove(path)
+                mine = json.load(fh).get("pid") == os.getpid()
+            if mine:
+                os.remove(path)
         except BaseException:  # noqa: BLE001
             pass
         try:
@@ -285,7 +297,10 @@ class Instance:
 def _accepting(inst):
     """Co nen nhan tin 'hien cua so / them file' khong (khong raise)."""
     try:
-        if _state.get("closing"):
+        if _state.get("closing") or getattr(inst, "_closed", False):
+            # Ban chinh da close() (dang thoat): Windows - accept() dang cho van co the nhan 1
+            # ket noi sau khi dong Listener -> tu choi de ban moi KHONG bi "da chuyen" vao app
+            # sap tat (mat file user vua mo).
             return False
         if _state.get("ready"):
             return True

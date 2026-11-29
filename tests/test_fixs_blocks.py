@@ -21,6 +21,9 @@ import sys
 import tempfile
 from collections import Counter
 
+if hasattr(sys.stdout, "reconfigure"):  # Windows cp1252: in tieng Viet khong UnicodeEncodeError
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 import fitz  # noqa: E402
