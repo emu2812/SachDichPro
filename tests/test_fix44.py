@@ -439,6 +439,29 @@ with _isolate.tempdir() as d:
         except AllProvidersBlocked:
             check("T4 moi doan deu loi -> raise nhu cu (GUI tam dung/xac minh)", True)
 
+    # TRIAGE3 (CI wintest #5 e2e, tai hien tren VM): doan LOI giu ban goc tam thoi
+    # nhung expand_abbr_first_use chay tren CA trang -> chen giai nghia tieng Viet vao
+    # doan tieng Anh CHUA DICH ("Low in HIV (vi-rút ...) infection"). Doan giu goc
+    # phai GIONG HET ban goc; doan dich xong van duoc mo rong viet tat lan dau.
+    def para_b(p, src, dst, glossary=None, specialty="general"):
+        if p.startswith("Low"):
+            raise AllProvidersBlocked("E-NET-03 thu", blocked=["google"])
+        return "Bệnh nhân nhiễm HIV cần xét nghiệm CD4." if "HIV" in p else "Đã dịch: " + p
+
+    with patch.object(tr, "translate_paragraph", side_effect=para_b):
+        src_b = "Low in HIV infection\n\nPatients with HIV need a CD4 test.\n\nLow in CVID"
+        out_b = tr.translate_text(src_b, "en", "vi", None, "medical")
+        parts = out_b.split("\n\n")
+        check("T4b doan loi giu NGUYEN VAN ban goc (khong chen giai nghia viet tat)",
+              parts[0] == "Low in HIV infection" and parts[2] == "Low in CVID", repr(out_b))
+        check("T4b doan dich xong van mo rong viet tat lan dau (HIV (...))",
+              parts[1].startswith("Bệnh nhân nhiễm HIV (") and tr.last_failed_paragraphs == 2,
+              repr(parts[1]))
+    with patch.object(tr, "translate_paragraph", side_effect=lambda p, *a, **k: "Có HIV và HIV."):
+        out_c = tr.translate_text("HIV one\n\nHIV two", "en", "vi", None, "medical")
+        check("T4b khong loi: van chi mo rong LAN DAU tren ca trang (nhu cu)",
+              out_c.count("HIV (") == 1, repr(out_c))
+
 
 # ------------------------------------------------------------------ Q1 offline gate
 check(

@@ -795,6 +795,34 @@ else:
         str(_res_vr2["warnings"]),
     )
 
+# ------------------------------------------------------------------ TRIAGE3 dong bi sot ca dong
+# CI wintest #5 (Server 2025, Times 200 dpi mo nang, fr): luot CHINH (nhi phan/nhanh,
+# quyet dinh bo cuc) bo sot NGUYEN 1 doan 3 dong (co lieu "500 mg") - cac view phu (xam /
+# mo hinh tot) DOC DUOC nhung bo phieu chi sua tu da co -> doan bien mat, KHONG to vang
+# (bench silent 1). Tai hien tren VM bang dung anh JPEG cua CI. Dong bi sot phai duoc
+# lay lai tu view phu VA to vang toan bo (de nguoi dung kiem), khong them dong rac.
+import app.ocr_engine as _OE3  # noqa: E402
+from app.ocr_engine import ocr_page as _ocr_page3  # noqa: E402
+
+_fx3 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "ocr_missing_para_fr_blur200.jpg")
+if "fra" not in _OE3._installed_tess_langs():
+    print("[SKIP] T3-ML: may khong co tessdata 'fra' (KHONG tinh la dat)")
+else:
+    from PIL import Image as _Img3
+
+    _set3 = dict(_N3_CFG.DEFAULT_SETTINGS, ocr_engine="tesseract")
+    _r3 = _ocr_page3(_Img3.open(_fx3).convert("RGB"), "fr", _set3)
+    _t3 = _r3["text"]
+    _low3 = " ".join(str(w) for w in (_r3.get("low_conf_words") or []))
+    check("T3-ML doan bi luot chinh bo sot duoc lay lai (amoxicilline 500 mg)",
+          "amoxicilline" in _t3 and "500 mg" in _t3, _t3[-400:])
+    check("T3-ML dong lay lai duoc TO VANG (khong im lang)",
+          "amoxicilline" in _low3 or "500" in _low3, _low3[:300])
+    check("T3-ML thu tu doc giu dung (doan 3 nam giua doan 2 va doan 4)",
+          0 < _t3.find("12,5 mg") < _t3.find("amoxicilline") < _t3.find("130/80"), _t3[:200])
+    check("T3-ML khong them dong rac / lap lai doan (moi doan dung 1 lan)",
+          _t3.count("amoxicilline") == 1 and _t3.count("métoprolol") == 1, _t3)
+
 print()
 print(f"TONG: {len(passed)} pass, {len(failed)} fail")
 if failed:

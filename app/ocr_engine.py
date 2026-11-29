@@ -1087,6 +1087,80 @@ INK_GAP_MIN_MEAN_CONF = 60.0
 INK_GAP_MIN_WORD_CONF = 30.0
 
 
+MISSING_LINE_MIN_MEAN_CONF = 60.0  # nhu INK_GAP_MIN_MEAN_CONF: duoi muc nay coi la rac
+MISSING_LINE_MIN_WORDS = 2
+
+
+def recover_missing_lines(words, views, flag_conf=CROSSCHECK_FLAG_CONF):
+    """TRIAGE3 (CI wintest #5, fr Times 200 dpi mo nang): luot CHINH (quyet dinh bo cuc)
+    bo sot NGUYEN 1 doan, cac view phu (xam / mo hinh tot) doc duoc - bo phieu chi sua tu
+    DA CO nen doan bien mat im lang. Dong cua view phu KHONG chong (doc lan ngang) len tu
+    nao cua luot chinh -> them vao, MOI tu to vang (conf <= flag_conf). Chan rac: >= 2 tu
+    co chu/so, tin cay TB >= MISSING_LINE_MIN_MEAN_CONF, cao 0.5-2x dong chuan; view uu
+    tien theo thu tu truyen vao; 2 view cung 1 dong -> lay 1. Khoa dong: chen ngay SAU
+    dong luot chinh gan nhat phia tren (giu thu tu doc). Tra (words, so dong them)."""
+    if not words or not views:
+        return words, 0
+
+    def _lines(ws):
+        d = {}
+        for w in ws:
+            d.setdefault(w["key"], []).append(w)
+        out = []
+        for k, lw in d.items():
+            bb = (min(w["bbox"][0] for w in lw), min(w["bbox"][1] for w in lw),
+                  max(w["bbox"][2] for w in lw), max(w["bbox"][3] for w in lw))
+            out.append((k, bb, lw))
+        return out
+
+    prim = _lines(words)
+    hs = sorted(bb[3] - bb[1] for _k, bb, _lw in prim if bb[3] > bb[1])
+    if not hs:
+        return words, 0
+    lh = hs[len(hs) // 2]
+
+    def _hits(bb, boxes):
+        for b in boxes:
+            ov_y = min(bb[3], b[3]) - max(bb[1], b[1])
+            ov_x = min(bb[2], b[2]) - max(bb[0], b[0])
+            if ov_y > 0.3 * min(bb[3] - bb[1], b[3] - b[1]) and ov_x > 0:
+                return True
+        return False
+
+    taken = [w["bbox"] for w in words]
+    added_n = 0
+    extra = []
+    for vws in views:
+        for _k, bb, lw in sorted(_lines(vws), key=lambda t: t[1][1]):
+            real = [w for w in lw if any(c.isalnum() for c in str(w.get("text", "")))]
+            if len(real) < MISSING_LINE_MIN_WORDS:
+                continue
+            h = bb[3] - bb[1]
+            if not (0.5 * lh <= h <= 2.0 * lh):
+                continue
+            cs = [float(w["conf"]) for w in real if float(w["conf"]) >= 0]
+            if not cs or sum(cs) / len(cs) < MISSING_LINE_MIN_MEAN_CONF:
+                continue
+            if any(_hits(w["bbox"], taken) for w in lw):
+                continue
+            above = [p for p in prim if p[1][3] <= bb[1] + 0.3 * h]
+            base = max(above, key=lambda p: (p[1][3], p[1][1]))[0] if above else (0, 0, 0)
+            key = tuple(base) + (900 + added_n,)
+            for w in sorted(lw, key=lambda w: w["bbox"][0]):
+                nw = dict(w)
+                nw["key"] = key
+                nw["conf"] = min(flag_conf, max(float(w["conf"]), 1.0))
+                nw["crosscheck"] = ("(dong bi sot)", str(w.get("text", "")))
+                nw["ink_gap"] = True
+                extra.append(nw)
+                taken.append(w["bbox"])
+            added_n += 1
+    if not added_n:
+        return words, 0
+    log_event("INFO", "E-OCR-02", f"Lay lai {added_n} dong luot chinh bo sot (to vang)")
+    return list(words) + extra, added_n
+
+
 def _recover_ink_gaps(img, gray, words, tess_lang, best_dir, flag_conf=CROSSCHECK_FLAG_CONF):
     """Doc lai cac vung muc bi bo sot (find_ink_gaps) va chen tu doc duoc
     vao dung dong, LUON to vang. Doc lai khong ra chu -> to vang tu ke
@@ -2279,6 +2353,12 @@ def ocr_tesseract(img, tess_lang, psm=3, tesseract_cmd=None, rtl=False, crossche
                     resolve_tone_votes(img, words, gray)
                 except Exception as e:  # noqa: BLE001
                     log_event("WARNING", "E-OCR-02", f"Phan xu dau thanh loi: {e}")
+        # TRIAGE3: luot chinh bo sot NGUYEN DONG (view phu doc duoc) -> lay lai + to vang.
+        if views:
+            try:
+                words, _n_ml = recover_missing_lines(words, [v for v, _ in views])
+            except Exception as e:  # noqa: BLE001
+                log_event("WARNING", "E-OCR-02", f"Kiem tra dong bi sot loi: {e}")
         # Chu bi bo sot ca tu (khong co gi de to vang): tim muc khong thuoc
         # tu nao trong dong, doc lai va chen vao (to vang) - xem find_ink_gaps.
         try:

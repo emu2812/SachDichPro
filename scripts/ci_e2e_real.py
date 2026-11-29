@@ -158,7 +158,22 @@ def offline_engines(d):
     return dict(oe) if isinstance(oe, dict) else None
 
 
-def judge(d, mode, vi_cov, expect_engine=None):
+GOOGLE_BLOCKED = re.compile(r"Google tạm chặn|E-NET-01|unreachable|ProxyError|HTTP 429|google\.com/sorry", re.I)
+
+
+def google_blocked(d):
+    """TRIAGE3: runner CI bi Google chan (429/sorry) hoac khong toi duoc - giong buoc [8]."""
+    errs = (d.get("stats") or {}).get("errors") or []
+    return any(GOOGLE_BLOCKED.search(str(e)) for e in errs)
+
+
+def real_offline_engines(d):
+    """Engine offline THAT (bo 'none' = chi thuat ngu/bang tu, khong nap mo hinh)."""
+    oe = offline_engines(d) or {}
+    return {k: v for k, v in oe.items() if k and k != "none" and v}
+
+
+def judge(d, mode, vi_cov, expect_engine=None, require_model=False):
     fails = []
     if not d.get("ok"):
         return [f"exe loi: {d.get('error')}"]
@@ -193,6 +208,25 @@ def judge(d, mode, vi_cov, expect_engine=None):
     need = 100.0 if mode != "offline" else 1.0
     if vi_cov is not None and mode != "offline":
         need = min(need, vi_cov)
+    blocked = mode != "offline" and google_blocked(d)
+    d["_google_blocked"] = blocked
+    if blocked:
+        # TRIAGE3: Google chan runner (khong nguoi tick xac minh) - 100% KHONG the dat dung
+        # thiet ke: che do (2) dich offline phan dich duoc, doan bo kiem offline loai giu
+        # NGUYEN ban goc + dem + tu dich lai khi Google tro lai. Kiem CHAT thay the:
+        need = 1.0
+        if not real_offline_engines(d) and require_model:
+            fails.append("Google bi chan nhung KHONG doan nao dich bang mo hinh offline that "
+                         f"(engine {offline_engines(d)}) - mo hinh khong nap duoc?")
+        if cov < 100:
+            pages_err = [p for p in d.get("pages") or [] if p.get("failed_paras")]
+            if not pages_err or not all(p.get("translate_error") for p in pages_err):
+                fails.append("doan chua dich khong duoc danh dau loi/tu dich lai (translate_error)")
+            if "tự động dịch lại" not in str(rep.get("next_action") or ""):
+                fails.append(f"bao cao khong hua tu dich lai: next_action={rep.get('next_action')!r}")
+    if mode == "offline" and require_model and not real_offline_engines(d):
+        fails.append(f"che do offline: khong doan nao dich bang mo hinh that (engine {offline_engines(d)}) "
+                     "- mo hinh o <thu muc exe>\\offline_models khong nap duoc")
     if cov < need:
         fails.append(f"coverage {cov}% < {need}%")
     if cov < 100 and unt == 0:
@@ -235,6 +269,8 @@ def main():
     ap.add_argument("--vi-baseline", default="")
     ap.add_argument("--rounds", type=int, default=1, help="so lan chay moi PDF x che do (tuan tu)")
     ap.add_argument("--cpu-limit", type=int, default=0, help="ghim exe vao K CPU logic (0 = khong)")
+    ap.add_argument("--require-offline-model", action="store_true",
+                    help="TRIAGE3: offline / Google-bi-chan phai co doan dich bang mo hinh that")
     ap.add_argument(
         "--expect-offline-engine",
         default="",
@@ -264,11 +300,13 @@ def main():
                     sigs.append((rnd, None))
                     continue
                 sigs.append((rnd, signature(d)))
-                fails = judge(d, mode, base.get(name), a.expect_offline_engine or None)
+                fails = judge(d, mode, base.get(name), a.expect_offline_engine or None,
+                              a.require_offline_model)
                 rep = d.get("report") or {}
                 st = d.get("stats") or {}
+                gb = " GOOGLE-CHAN-RUNNER (dung thiet ke, kiem thay the)" if d.get("_google_blocked") else ""
                 print(
-                    f"[{'FAIL' if fails else 'OK'}] {tag}: coverage {rep.get('coverage_pct')}% "
+                    f"[{'FAIL' if fails else 'OK'}{gb}] {tag}: coverage {rep.get('coverage_pct')}% "
                     f"chua dich {rep.get('untranslated_paragraphs')} conf {rep.get('avg_ocr_conf')} "
                     f"provider cuoi {d.get('last_provider')} offline {st.get('offline')} "
                     f"engine offline {offline_engines(d)} "

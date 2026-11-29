@@ -32,6 +32,30 @@ ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 W = os.path.abspath(os.environ.get("WT_SCAN", os.path.join(os.environ.get("WINTEST_OUT", "wintest_out"), "scan")))
 
 
+def _zh_kept_by_design(n, js, fr):
+    """TRIAGE3 (CI wintest #5: syn_cjk_zh 0 khoi dich -> LOI). Che do Chi offline + may
+    KHONG co bo dich zh->vi (M2M100 tai theo yeu cau, CI khong tai): app PHAI giu nguyen
+    MOI dong + E-OFF-01 (huong dan tai bo dich). Chi chap nhan khi DU 5 dieu kien;
+    thieu 1 -> van LOI. Tra chuoi ly do (chap nhan) hoac "" (khong)."""
+    if not n.startswith("syn_cjk_zh"):
+        return ""
+    off = js.get("offline_to_vi") or {}
+    if off.get("zh") is not False:
+        return ""  # co bo dich zh->vi ma van 0 khoi dich = HONG that
+    if set(fr) != {"loi_dich"}:
+        return ""
+    pc = (js.get("page_coverage") or {}).get("1") or {}
+    kept, total = pc.get("kept"), pc.get("total")
+    lines = [x for x in (pc.get("kept_lines") or []) if str(x).strip()]
+    if not total or kept != total or len(lines) != total:
+        return ""
+    if not any(ch >= "\u4e00" and ch <= "\u9fff" for x in lines for ch in str(x)):
+        return ""  # OCR phai doc ra chu Han that
+    if not any("E-OFF-01" in str(w) for w in js.get("warnings") or []):
+        return ""
+    return f"khong co bo dich offline zh->vi: giu nguyen {kept}/{total} dong (OCR doc ra chu Han) + E-OFF-01"
+
+
 def run(cmd, env, cpus=None, log=None, timeout=3600):
     t0 = time.time()
     peak = 0
@@ -124,6 +148,10 @@ def main():
                 fr = js.get("failure_reasons") or {}
                 if not js.get("translated_blocks") or any("ocr" in k for k in fr):
                     fail = f"0 khoi dich / OCR loi: translated={js.get('translated_blocks')} failure_reasons={fr}"
+                    ok_by_design = _zh_kept_by_design(n, js, fr)
+                    if ok_by_design:
+                        print(f"DUNG THIET KE {arm}/{n}: {ok_by_design}", flush=True)
+                        fail = None
             except ValueError:
                 fail = "khong doc duoc JSON ket qua"
             if fail and rc == 0:

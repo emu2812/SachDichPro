@@ -207,6 +207,22 @@ def bundle(dest, sources=None):
 
 
 # ------------------------------------------------------------------ run (Windows, debug loader)
+def debug_event_type():
+    """DEBUG_EVENT dung bo cuc x64 (TRIAGE3, CI wintest #5: llama_clean_run chet
+    'OverflowError' o CloseHandle): code/pid/tid (12 byte) + 4 byte PAD de union
+    (co con tro HANDLE) nam o offset 16 can 8. Ban cu thieu pad -> doc hFile lech 4
+    byte = rac 64-bit. sizeof phai = 176 (x64) / union 160."""
+    import ctypes
+
+    class DE(ctypes.Structure):
+        # c_uint32 (khong W.DWORD): DWORD Windows = 32 bit; tren Linux wintypes.DWORD
+        # = c_ulong 64 bit -> bo test kiem bo cuc tren moi OS dung kieu co dinh.
+        _fields_ = [("code", ctypes.c_uint32), ("pid", ctypes.c_uint32), ("tid", ctypes.c_uint32),
+                    ("pad", ctypes.c_uint32), ("u", ctypes.c_ubyte * 160)]
+
+    return DE
+
+
 def _run_debug(exe, args, cwd, env):
     """Chay exe duoi debugger, tra (exit_code, stdout, [duong dan DLL da nap])."""
     import ctypes
@@ -228,9 +244,7 @@ def _run_debug(exe, args, cwd, env):
     class PI(ctypes.Structure):
         _fields_ = [("hp", W.HANDLE), ("ht", W.HANDLE), ("pid", W.DWORD), ("tid", W.DWORD)]
 
-    class DE(ctypes.Structure):  # DEBUG_EVENT x64: code, pid, tid, pad, union(160)
-        _fields_ = [("code", W.DWORD), ("pid", W.DWORD), ("tid", W.DWORD),
-                    ("u", ctypes.c_ubyte * 168)]
+    DE = debug_event_type()
 
     class SA(ctypes.Structure):
         _fields_ = [("n", W.DWORD), ("sd", ctypes.c_void_p), ("inh", W.BOOL)]
@@ -252,6 +266,8 @@ def _run_debug(exe, args, cwd, env):
                             ctypes.create_unicode_buffer(envb), cwd, ctypes.byref(si), ctypes.byref(pi))
     if not ok:
         raise OSError(ctypes.get_last_error(), "CreateProcessW loi")
+    k32.CloseHandle.argtypes = [W.HANDLE]
+    k32.CloseHandle.restype = W.BOOL
     k32.CloseHandle(wr)
     k32.GetFinalPathNameByHandleW.argtypes = [W.HANDLE, W.LPWSTR, W.DWORD, W.DWORD]
     loaded, code, first_bp = [], None, True

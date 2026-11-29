@@ -43,6 +43,11 @@ for i, pg in enumerate(d):
     pg.get_pixmap(dpi=100).save(out.replace(".pdf", f"_p{i+1}.png"))
 keys = ["translated_blocks", "skipped_blocks", "failure_reasons", "warnings", "status",
         "layout", "inpainted_lines", "page_coverage"]
-print(json.dumps({"sec": round(dt, 1), "peak_rss_mb": round(getattr(psutil.Process().memory_info(), "peak_wset", 0) / 2**20), "peak_child_rss_mb": None,
+# TRIAGE3: ghi cap dich offline co tren may cho NGON NGU NGUON cua trang (zh can M2M100,
+# tai theo yeu cau - CI khong tai) -> run_scan biet 0 khoi dich la DUNG THIET KE (E-OFF-01).
+from app import offline_mt as _om  # noqa: E402
+
+_offline_ok = {lg: bool(_om.is_available(lg, "vi")) for lg in ("en", "zh")}
+print(json.dumps({"sec": round(dt, 1), "offline_to_vi": _offline_ok, "peak_rss_mb": round(getattr(psutil.Process().memory_info(), "peak_wset", 0) / 2**20), "peak_child_rss_mb": None,
                   "pages": len(d), **{k: rep.get(k) for k in keys}, "captured": captured},
                  ensure_ascii=False, indent=1, default=str))

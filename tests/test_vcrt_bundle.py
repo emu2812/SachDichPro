@@ -215,6 +215,18 @@ if os.path.isdir(WF):
           "vcrt_bundle.py bundle --dest llama" in t and "llama_clean_machine" in t and "llama_clean_run" in t)
 else:
     print(f"[BO QUA] W: khong co {WF}")
+# TRIAGE3 (CI wintest #5 llama_clean_run: OverflowError o CloseHandle - union
+# DEBUG_EVENT lech 4 byte -> hFile rac). Bo cuc x64 kiem duoc tren MOI OS.
+import ctypes as _ct  # noqa: E402
+
+_DE = V.debug_event_type()
+if _ct.sizeof(_ct.c_void_p) == 8:
+    check("D1 DEBUG_EVENT x64: union o offset 16 (co pad sau tid)", _DE.u.offset == 16, _DE.u.offset)
+    check("D2 DEBUG_EVENT x64: sizeof = 176", _ct.sizeof(_DE) == 176, _ct.sizeof(_DE))
+_src = open(os.path.join(ROOT, "scripts", "vcrt_bundle.py"), encoding="utf-8").read()
+check("D3 _run_debug khai bao CloseHandle.argtypes = [HANDLE] truoc khi dong handle",
+      "k32.CloseHandle.argtypes = [W.HANDLE]" in _src
+      and _src.find("k32.CloseHandle.argtypes") < _src.find("k32.CloseHandle(wr)"))
 N = open(os.path.join(ROOT, "THIRD_PARTY_NOTICES.md"), encoding="utf-8").read()
 check("W4 THIRD_PARTY_NOTICES co muc Microsoft Visual C++ Runtime (3 file, Distributable Code)",
       "Microsoft Visual C++ Runtime" in N and all(n in N for n in V.VCRT) and "Distributable Code" in N)

@@ -4060,12 +4060,27 @@ class Translator:
             self.last_verification_url = vurl
         if self.last_failure is not None and self.last_failed_paragraphs >= n_tried:
             raise self.last_failure
-        out = "\n\n".join(results)
-        if specialty == "medical":
-            out = expand_abbr_first_use(out)
-        elif specialty == "logistics":
-            out = expand_logistics_abbr_first_use(out)
-        return out
+        if specialty in ("medical", "logistics"):
+            # TRIAGE3 (CI wintest #5): mo rong viet tat lan dau CHI tren doan DA DICH.
+            # Doan giu ban goc (loi dich / chi so / ten nguoi) phai GIONG HET ban goc -
+            # truoc day bi chen giai nghia tieng Viet vao doan tieng Anh chua dich.
+            # Doan giu goc -> ky tu rieng (vung Unicode rieng, khong phai chu/so ->
+            # khong khop \b viet tat, khong tinh vao ti le chu hoa), mo rong, tra lai.
+            kept = {}
+            masked = []
+            for i, (para, res) in enumerate(zip(paragraphs, results)):
+                if res is para or res == para:
+                    key = "\ue000" + "".join(chr(0xE010 + int(c)) for c in str(i)) + "\ue001"
+                    kept[key] = res
+                    masked.append(key)
+                else:
+                    masked.append(res)
+            out = "\n\n".join(masked)
+            out = expand_abbr_first_use(out) if specialty == "medical" else expand_logistics_abbr_first_use(out)
+            for key, res in kept.items():
+                out = out.replace(key, res, 1)
+            return out
+        return "\n\n".join(results)
 
     def translate_word(self, word, src, dst):
         """Tra nhanh 1 tu (dung cho che do doc sach / tu vung)."""
