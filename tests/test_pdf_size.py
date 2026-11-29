@@ -228,7 +228,26 @@ if len(set(sizes)) != 1:
         _a, _b = _bs[0], _bs[_r]
         _i = next((k for k in range(min(len(_a), len(_b))) if _a[k] != _b[k]), min(len(_a), len(_b)))
         _s7 += f" | out0 vs out{_r}: khac tu byte {_i}: {_a[max(0, _i - 120):_i + 40]!r} / {_b[max(0, _i - 120):_i + 40]!r}"
-check("S7 3 lan chay: kich thuoc giong het", len(set(sizes)) == 1, str(sizes) + _s7)
+# CI #5 chung minh: cho khac DUY NHAT la /ID cua trailer (ma ngau nhien theo chuan
+# PDF; doi khi ID thu 2 duoc viet dang chuoi (...) thay vi <hex> nen dai/ngan 1 byte).
+# Kiem CHAT: moi byte truoc 'trailer' phai giong het, trailer giong het sau khi bo /ID.
+def _s7_norm(b):
+    k = b.rfind(b"trailer")
+    head, tail = (b[:k], b[k:]) if k >= 0 else (b, b"")
+    k2 = tail.find(b"/ID[")
+    if k2 >= 0:
+        # /ID[...] co the chua chuoi (...) voi ky tu ']' thoat; cat toi ']' sau 2 phan tu
+        rest = tail[k2 + 4:]
+        depth_end = rest.find(b"]/") if b"]/" in rest else rest.find(b"]>>")
+        if depth_end < 0:
+            depth_end = rest.find(b"]")
+        tail = tail[:k2] + rest[depth_end + 1:]
+    tail = re.sub(rb"startxref\s*\d+", b"startxref", tail)
+    return head, tail
+_s7_bs = [open(os.path.join(work, f"out{r}.pdf"), "rb").read() for r in range(3)]
+_s7_ok = len({_s7_norm(b) for b in _s7_bs}) == 1
+check("S7 3 lan chay: noi dung giong het tung byte (chi /ID ngau nhien duoc khac)", _s7_ok,
+      str(sizes) + ("" if _s7_ok else _s7))
 
 # ---------------------------------------------------------------- fail-soft
 ref = os.path.join(work, "ref0.pdf")
