@@ -1264,7 +1264,10 @@ if _has_gui:
             _pump(a, lambda: False, 0.3)
             tag = f"[{lg} x{scale:g}]"
             bad = _clip_report(a, a.tab_translate)
-            check(f"1366x768 {tag}: tab Dich khong cat chu / khong tran mep", not bad, "; ".join(bad[:4]))
+            # TRIAGE2: ghi kich thuoc cua so/man hinh THAT (runner Windows 1024x768 ep cua so
+            # hep hon 1366 -> loi gia; chi la thong tin, KHONG noi long dieu kien).
+            _geo = f" [cua so {a.winfo_width()}x{a.winfo_height()}, man hinh {a.winfo_screenwidth()}x{a.winfo_screenheight()}]"
+            check(f"1366x768 {tag}: tab Dich khong cat chu / khong tran mep", not bad, "; ".join(bad[:4]) + _geo)
             cv = a._scroll_canvas
             vis_bottom = cv.winfo_rooty() + cv.winfo_height()
             g_bottom = a.btn_open_google.winfo_rooty() + a.btn_open_google.winfo_height()

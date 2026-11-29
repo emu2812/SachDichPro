@@ -671,11 +671,27 @@ else:
     _gi = os.path.join(_repo, ".gitignore")
     _gtxt = open(_gi, encoding="utf-8").read() if os.path.isfile(_gi) else ""
     _gguf, _llama = [], []
-    for _dp, _dn, _fn in os.walk(_repo):
-        if ".git" in _dn:
-            _dn.remove(".git")
-        _llama += [os.path.join(_dp, d) for d in _dn if d == "llama" and _dp == _repo]
-        _gguf += [os.path.join(_dp, f) for f in _fn if f.lower().endswith(".gguf")]
+    # TRIAGE2: kiem file DA COMMIT (git ls-files), khong kiem thu muc lam viec - CI
+    # tu tai llama-server vao <repo>/llama (fetch_llama_server.py + vcrt_bundle.py
+    # cho test OCR Ky nhat) va .gitignore loai no; truoc day I1 do nham thu muc do.
+    _tracked = None
+    if os.path.isdir(os.path.join(_repo, ".git")):
+        import subprocess as _sp
+
+        try:
+            _tracked = _sp.run(["git", "-C", _repo, "ls-files", "-z"], capture_output=True,
+                               check=True, timeout=60).stdout.decode("utf-8", "replace").split("\0")
+        except (OSError, _sp.SubprocessError):
+            _tracked = None
+    if _tracked is not None:
+        _llama = [f for f in _tracked if f.startswith("llama/")]
+        _gguf = [f for f in _tracked if f.lower().endswith(".gguf")]
+    else:
+        for _dp, _dn, _fn in os.walk(_repo):
+            if ".git" in _dn:
+                _dn.remove(".git")
+            _llama += [os.path.join(_dp, d) for d in _dn if d == "llama" and _dp == _repo]
+            _gguf += [os.path.join(_dp, f) for f in _fn if f.lower().endswith(".gguf")]
     check("I1 cay public khong co thu muc llama/", not _llama, str(_llama[:3]))
     check("I2 cay public khong co file *.gguf", not _gguf, str(_gguf[:3]))
     check("I3 .gitignore cua repo co dong llama/", "llama/" in _gtxt.splitlines(), _gi)

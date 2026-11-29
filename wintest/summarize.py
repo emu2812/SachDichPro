@@ -29,7 +29,12 @@ def main():
     for r in rows:
         tail = (r.get("log_tail") or "").strip().splitlines()
         last = tail[-1][:160].replace("|", "/") if tail else ""
-        lines.append(f"| {r.get('stage')} | {r.get('rc')}{' TIMEOUT' if r.get('timed_out') else ''} | {r.get('sec')} | "
+        # TRIAGE2: real_chain_* ket thuc som vi app CHO Google (dung thiet ke) -> hien SKIP ro rang
+        skip = next((ln.split(":")[0].strip() for ln in tail if ln.startswith("SKIP-google-")), "")
+        if skip:
+            last = skip + " - " + last
+        lines.append(f"| {r.get('stage')} | {r.get('rc')}{' ' + skip if skip else ''}"
+                     f"{' TIMEOUT' if r.get('timed_out') else ''} | {r.get('sec')} | "
                      f"{r.get('peak_rss_mb')} | {r.get('affinity_cpus') or '-'} | {last} |")
     md = "\n".join(lines) + "\n"
     open(os.path.join(root, "SUMMARY.md"), "w", encoding="utf-8").write(md)

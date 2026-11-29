@@ -218,7 +218,17 @@ for rnd in range(3):
         f"S6[{rnd}] khong con file tam .sachdich-subset-*",
         not glob.glob(os.path.join(work, ".sachdich-subset-*")),
     )
-check("S7 3 lan chay: kich thuoc giong het", len(set(sizes)) == 1, str(sizes))
+# TRIAGE2: CI #3 lech 1 byte [100461, 100460, 100461] du pixel + chu MOI trang giong
+# het (S3). Tren VM/PC chi /ID (ngau nhien, do dai co dinh) khac. Khi lech: ghi CHO
+# KHAC DAU TIEN (offset + ngu canh) de biet doi tuong nao thay doi - khong noi long.
+_s7 = ""
+if len(set(sizes)) != 1:
+    _bs = [open(os.path.join(work, f"out{r}.pdf"), "rb").read() for r in range(3)]
+    for _r in (1, 2):
+        _a, _b = _bs[0], _bs[_r]
+        _i = next((k for k in range(min(len(_a), len(_b))) if _a[k] != _b[k]), min(len(_a), len(_b)))
+        _s7 += f" | out0 vs out{_r}: khac tu byte {_i}: {_a[max(0, _i - 120):_i + 40]!r} / {_b[max(0, _i - 120):_i + 40]!r}"
+check("S7 3 lan chay: kich thuoc giong het", len(set(sizes)) == 1, str(sizes) + _s7)
 
 # ---------------------------------------------------------------- fail-soft
 ref = os.path.join(work, "ref0.pdf")

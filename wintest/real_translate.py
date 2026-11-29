@@ -79,6 +79,51 @@ if arm not in ("chain", "offline"):
 if arm == "offline":
     config.apply_translate_mode(st, "offline_only")
 tr = T.Translator(st, tm=T.TranslationMemory(os.path.join(_home, "tm.db")))
+
+# TRIAGE2: chuoi mac dinh = "Chi dich online" -> Google chan IP runner (429 / trang
+# xac minh) thi app TAM DUNG CHO Google / cho nguoi tick xac minh (dung thiet ke,
+# khong bao gio tu dich offline). Runner khong co nguoi -> truoc day cho toi khi
+# run_stage giet sau 1500 s (rc=15). Nay: bat dung trang thai app phat ra
+# ("waiting" cua OnlinePolicy / cua so xac minh hien), cho WT_WAIT_GRACE giay
+# (mac dinh 20) roi bam "Dung" nhu nguoi dung -> ket thuc som, ghi ro SKIP.
+import threading  # noqa: E402
+
+_wait_ev = {"first": None, "kind": None, "info": None, "events": []}
+_GRACE = float(os.environ.get("WT_WAIT_GRACE", "20"))
+
+
+def _mark_wait(kind, info):
+    _wait_ev["events"].append({"t": round(time.time(), 1), "kind": kind, "info": str(info)[:300]})
+    if _wait_ev["first"] is None:
+        _wait_ev["first"] = time.time()
+        _wait_ev["kind"] = kind
+        _wait_ev["info"] = str(info)[:300]
+
+        def _stop_later():
+            time.sleep(_GRACE)
+            try:
+                tr.online_policy.stop()
+            except Exception:  # noqa: BLE001
+                pass
+
+        threading.Thread(target=_stop_later, daemon=True).start()
+
+
+def _on_status(info):
+    if isinstance(info, dict) and info.get("state") == "waiting":
+        _mark_wait("google-wait", {k: info.get(k) for k in ("reason", "policy", "text")})
+
+
+tr.on_online_status = _on_status
+_orig_verify = tr._on_browser_verifying
+
+
+def _verify(url, _o=_orig_verify):
+    _mark_wait("google-verify", url)
+    return _o(url)
+
+
+tr._on_browser_verifying = _verify
 name = os.path.splitext(os.path.basename(pdf))[0]
 out = os.path.join(outd, f"{name}.{arm}.pdf")
 t0 = time.time()
@@ -132,13 +177,29 @@ res = {
     "report": {k: rep.get(k) for k in rep if k != "pages_detail"},
     "src_protected_tokens": len(set(src_tok)), "lost_tokens": lost,
     "out_vietnamese_marks": vi_chars, "out_text_head": out_text[:1500],
+    "google_wait": _wait_ev,
 }
+# SKIP chi khi app THAT SU vao trang thai cho Google/xac minh (bang chung trong
+# google_wait.events) va khong dich offline doan nao (dung luat "Chi online").
+_skip = None
+if arm == "chain" and _wait_ev["first"] is not None:
+    _off = (calls.get("_argos_translate") or {}).get("ok", 0)
+    _skip = ("SKIP-google-verify (dung thiet ke)" if _wait_ev["kind"] == "google-verify"
+             else "SKIP-google-wait (dung thiet ke)")
+    if _off:
+        _skip = None
+        err = (err or "") + f" | LOI: che do Chi online nhung da dich offline {_off} doan"
+        res["error"] = err
+res["skip"] = _skip
 json.dump(res, open(os.path.join(outd, f"{name}.{arm}.json"), "w", encoding="utf-8"),
           ensure_ascii=False, indent=1, default=str)
 if os.path.exists(out):
     for i, pg in enumerate(fitz.open(out)):
         pg.get_pixmap(dpi=110).save(os.path.join(outd, f"{name}.{arm}_p{i + 1}.png"))
-print(json.dumps({k: res[k] for k in ("arm", "sec", "error", "calls", "last_provider", "lost_tokens",
+if _skip:
+    print(f"{_skip}: app tam dung cho Google sau {round(_wait_ev['first'] - t0, 1)} s "
+          f"({_wait_ev['kind']}: {_wait_ev['info']}); da bam Dung sau {_GRACE:g} s - may CI khong co nguoi tick")
+print(json.dumps({k: res[k] for k in ("arm", "sec", "error", "skip", "calls", "last_provider", "lost_tokens",
                                       "src_protected_tokens", "out_vietnamese_marks")}, ensure_ascii=False, default=str))
 print("report:", json.dumps(res["report"], ensure_ascii=False, default=str)[:1500])
-sys.exit(0 if (err is None and res["out_pdf"]) else 1)
+sys.exit(0 if (_skip or (err is None and res["out_pdf"])) else 1)

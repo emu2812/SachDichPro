@@ -5466,7 +5466,19 @@ class App(_BASE_TK):
             _MIN_CH = 12
             label = "full"
             avail_px = rw - fixed - margin - b_w["full"] - (_padx(btn) if btn is not None else 0)
-            if btn is not None and (avail_px - c_over) // per < _MIN_CH:
+            # TRIAGE2: o chon phai HIEN DU chu dang chon (nguoi dung can biet app
+            # mo Google o dau) - uu tien hon nhan dai cua nut. Nhan day du khong
+            # con cho cho chu cua o chon (do bang PIXEL font cua o chon) -> nut
+            # dung nhan ngan "Mo Google Dich" (cung lenh). Truoc day chi doi nhan
+            # khi o chon < 12 ky tu -> cua so hep (CI 1024 px, fr 125%) o chon
+            # con 27 ky tu, cat "Navigateur par defaut (Microsoft Edge)".
+            try:
+                need_px = max(cf.measure(str(v)) for v in self.tk.splitlist(c.cget("values"))) + per
+            except (tk.TclError, ValueError):
+                need_px = 0
+            if btn is not None and (
+                (avail_px - c_over) // per < _MIN_CH or avail_px - c_over < need_px
+            ):
                 label = "short"
                 avail_px = rw - fixed - margin - b_w["short"] - _padx(btn)
             new = max(6, min(want, (avail_px - c_over) // per))
