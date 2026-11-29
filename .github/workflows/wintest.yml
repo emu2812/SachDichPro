@@ -1,0 +1,405 @@
+# wintest - DO TREN WINDOWS THAT, TACH KHOI PHAT HANH (fix45, user 2026-11-24 16:47
+# "Ban phai test tren Windows chu").
+# - Chay khi push nhanh `wintest` (hoac bam Run workflow). Workflow phat hanh
+#   build-windows.yml CHI chay tren main -> nhanh nay KHONG BAO GIO dang Release.
+# - 2 may: windows-latest (Server 2025) va windows-2022. Day la Windows SERVER,
+#   KHONG phai Windows 10 tren may van phong cu (CPU 2 nhan 4 luong, ~8 GB RAM)
+#   - nhung buoc do thoi gian chay lai voi --affinity 2 (ghim 2 CPU logic) de
+#   gan may that.
+# - 2026-11-28 19:49: CAT buoc [1] (toan bo suite) -> wintest_matrix.yml. THEM [12b]: artifact
+#   release-candidate-<os> = SachDichPro-Setup.exe(+.sha256) + SachDichPro-Windows-portable.zip(+.sha256),
+#   giu 30 ngay, de cong may that / Windows Sandbox tai dung ban do truoc khi push main.
+# - Moi buoc la 1 "stage" (wintest/run_stage.py): log tho + rc + giay + RAM dinh
+#   cay tien trinh + thong tin may -> wintest_out/<stage>/. Buoc nao hong van chay
+#   tiep cac buoc sau (continue-on-error); buoc cuoi tong hop SUMMARY.md va to do
+#   job neu co stage that bai. Toan bo wintest_out/ (PNG, JSON, log, PDF) duoc tai
+#   len artifact "wintest-<os>" ke ca khi that bai.
+# - Dich that: Google tu IP trung tam du lieu cua runner hay bi 429//sorry - ghi
+#   trung thuc nhu ket qua. MyMemory da bo hoan toan (N4, 2026-11-24).
+# - Kho PUBLIC (user 2026-11-25 06:35): Actions mien phi tren runner chuan ->
+#   giu 2 may + e2e x3. Artifact van thu gon (PNG thu nho, log zip, khong exe).
+name: Windows test (khong phat hanh)
+
+on:
+  push:
+    branches: [wintest]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wintest-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONIOENCODING: utf-8
+  PYTHONUTF8: "1"
+  WINTEST_OUT: wintest_out
+
+jobs:
+  wintest:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Lay source
+        uses: actions/checkout@v4
+
+      - name: Cai Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Giai ma PDF thu tu .b64 + kiem SHA-256 (sai la dung ngay)
+        run: |
+          python wintest/decode_b64.py
+          if ($LASTEXITCODE -ne 0) { Write-Error "File thu giai ma sai SHA-256 - dung"; exit 1 }
+
+      - name: Thong tin may (Windows build, CPU, RAM, font, trinh duyet)
+        run: |
+          New-Item -ItemType Directory -Force -Path wintest_out | Out-Null
+          $info = [ordered]@{
+            os = (Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber, OSArchitecture)
+            cpu = (Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, NumberOfLogicalProcessors)
+            ram_gb = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 1)
+            culture = (Get-Culture).Name
+            ui_culture = (Get-UICulture).Name
+            acp = (Get-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Control\Nls\CodePage).ACP
+            fonts = @("arial.ttf","times.ttf","timesbd.ttf","timesi.ttf","cour.ttf","msyh.ttc","YuGothM.ttc","msgothic.ttc","malgun.ttf","seguisym.ttf") | ForEach-Object { @{ $_ = (Test-Path "C:\Windows\Fonts\$_") } }
+            edge = (Get-Item "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" -ErrorAction SilentlyContinue).VersionInfo.ProductVersion
+            chrome = (Get-Item "C:\Program Files\Google\Chrome\Application\chrome.exe" -ErrorAction SilentlyContinue).VersionInfo.ProductVersion
+            webview2 = (Get-ItemProperty "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" -ErrorAction SilentlyContinue).pv
+            image = "$env:ImageOS $env:ImageVersion"
+          }
+          $info | ConvertTo-Json -Depth 5 | Tee-Object -FilePath wintest_out\machine.json
+
+      - name: Cai Tesseract (choco) + tessdata fast (6 ngon ngu) + tessdata_best
+        run: |
+          choco install tesseract -y --no-progress
+          $root = @("C:\Program Files\Tesseract-OCR", "C:\Program Files (x86)\Tesseract-OCR") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $root) { Write-Error "Khong cai duoc Tesseract"; exit 1 }
+          $m = [regex]::Match((Get-Content install_tesseract.ps1 -Raw), '(?s)\$langs\s*=\s*@\((.*?)\)')
+          $langs = $m.Groups[1].Value -split ',' | ForEach-Object { $_.Trim().Trim('"').Trim("'") } | Where-Object { $_ }
+          foreach ($lang in $langs) {
+            $dest = Join-Path "$root\tessdata" "$lang.traineddata"
+            if (-not (Test-Path $dest)) { Invoke-WebRequest -Uri "https://github.com/tesseract-ocr/tessdata_fast/raw/main/$lang.traineddata" -OutFile $dest }
+          }
+          $best = Join-Path $env:RUNNER_TEMP "tessdata_best"
+          New-Item -ItemType Directory -Force -Path $best | Out-Null
+          foreach ($lang in $langs) {
+            Invoke-WebRequest -Uri "https://github.com/tesseract-ocr/tessdata_best/raw/main/$lang.traineddata" -OutFile (Join-Path $best "$lang.traineddata")
+          }
+          & "$root\tesseract.exe" --version
+          & "$root\tesseract.exe" --list-langs
+          "WT_TESSERACT=$root\tesseract.exe" >> $env:GITHUB_ENV
+          "SACHDICH_TESSDATA_BEST=$best" >> $env:GITHUB_ENV
+          "$root" >> $env:GITHUB_PATH
+
+      - name: Cai thu vien (requirements + PyInstaller + psutil)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install pyinstaller==6.22.3 psutil
+          python -m pip freeze | Out-File -Encoding utf8 wintest_out\pip_freeze.txt
+
+      - name: Cache goi dich offline en<->vi (Argos 1.9)
+        uses: actions/cache@v4
+        with:
+          path: build/argos_cache
+          key: argos-en_vi-vi_en-1_9
+
+      - name: Cache VinAI Translate v2 (CT2 int8, ghim commit HF)
+        uses: actions/cache@v4
+        with:
+          path: |
+            offline_models/vinai_en_vi
+            offline_models/vinai_vi_en
+          key: vinai-ct2-int8-82f8c91bd22e-ae7baa85da07-ct2_4.9.1-torch_2.15.0-tf_5.24.0-windows
+
+      - name: Tai mo hinh (RapidOCR CJK, dich offline en<->vi + VinAI, bo cuc DocLayout) - doi chieu SHA-256
+        run: |
+          python scripts/fetch_rapidocr_models.py; if ($LASTEXITCODE -ne 0) { exit 1 }
+          python scripts/fetch_offline_models.py; if ($LASTEXITCODE -ne 0) { exit 1 }
+          if ((Test-Path offline_models\vinai_en_vi\model.bin) -and (Test-Path offline_models\vinai_vi_en\model.bin)) {
+            python scripts/fetch_vinai.py --verify-only; if ($LASTEXITCODE -ne 0) { exit 1 }
+          } else {
+            # Giong build-windows.yml: converter (torch CPU + transformers, ghim ban) o
+            # venv RIENG - torch khong lot vao moi truong PyInstaller. Nguon HF ghim
+            # commit + SHA-256 + kich thuoc tung file; sai -> exit 1.
+            python -m venv "$env:RUNNER_TEMP\vinai_venv"
+            $V = "$env:RUNNER_TEMP\vinai_venv\Scripts\python.exe"
+            & $V -m pip install --upgrade pip
+            & $V -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.15.0; if ($LASTEXITCODE -ne 0) { exit 1 }
+            & $V -m pip install transformers==5.24.0 ctranslate2==4.9.1 sentencepiece==0.2.3 protobuf==7.36.2; if ($LASTEXITCODE -ne 0) { exit 1 }
+            & $V scripts\fetch_vinai.py --cache "$env:RUNNER_TEMP\vinai_hf" | Tee-Object wintest_out\vinai_fetch.txt; if ($LASTEXITCODE -ne 0) { exit 1 }
+            Remove-Item "$env:RUNNER_TEMP\vinai_hf" -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          Get-ChildItem offline_models -Recurse -File | Select-Object FullName, Length | Format-Table -AutoSize | Out-String | Out-File -Encoding utf8 wintest_out\offline_models_src.txt
+          python scripts/fetch_layout_model.py; if ($LASTEXITCODE -ne 0) { exit 1 }
+          # OCRV: llama-server (llama.cpp b12722) cho muc OCR "Ky nhat" - ghim SHA-256 ZIP + tung file
+          python scripts/fetch_llama_server.py; if ($LASTEXITCODE -ne 0) { exit 1 }
+          # OCRV §9.1: kem VC++ runtime (System32 runner / Python) canh llama-server.exe; thieu -> exit 1
+          python scripts/vcrt_bundle.py bundle --dest llama; if ($LASTEXITCODE -ne 0) { exit 1 }
+          Remove-Item -Force -ErrorAction SilentlyContinue layout_models\*.optimized
+
+      # ------------------------------------------------------------ 1. (CAT 2026-11-28 19:49)
+      # Toan bo bo test tu source KHONG chay o day nua: do wintest_matrix.yml (8 job song
+      # song, 1 lan, tong hop so baseline). Workflow nay chi con build EXE/Setup + do tren
+      # ban dong goi, va tai Setup.exe + ZIP len artifact "release-candidate-<os>".
+
+      # ------------------------------------------------------------ 2. build EXE + ZIP
+      - name: "[2] Dong goi EXE (giong ban phat hanh) + gom Tesseract + tessdata_best"
+        id: build
+        continue-on-error: true
+        timeout-minutes: 40
+        run: |
+          python wintest/run_stage.py build_pyinstaller -- python -m PyInstaller --clean --noconfirm SachDichPro.spec
+          if (-not (Test-Path "dist\SachDichPro\SachDichPro.exe")) { Write-Error "Khong co EXE"; exit 1 }
+          $root = Split-Path $env:WT_TESSERACT -Parent
+          Copy-Item $root "dist\SachDichPro\tesseract" -Recurse -Force
+          New-Item -ItemType Directory -Force -Path "dist\SachDichPro\tesseract\tessdata_best" | Out-Null
+          Copy-Item "$env:SACHDICH_TESSDATA_BEST\*" "dist\SachDichPro\tesseract\tessdata_best\" -Force
+          python -c "import sys; sys.path.insert(0,'.'); from app.update import check_build_payload as c; m=c('dist/SachDichPro'); print('THIEU:',m) if m else print('payload du'); sys.exit(1 if m else 0)"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Compress-Archive -Path "dist\SachDichPro\*" -DestinationPath "SachDichPro-Windows-portable.zip" -Force
+          $hash = (Get-FileHash -Algorithm SHA256 "SachDichPro-Windows-portable.zip").Hash.ToLower()
+          "$hash  SachDichPro-Windows-portable.zip" | Out-File -FilePath "SachDichPro-Windows-portable.zip.sha256" -Encoding ascii
+          $mb = [math]::Round((Get-Item SachDichPro-Windows-portable.zip).Length / 1MB, 1)
+          @{ zip_mb = $mb; sha256 = $hash } | ConvertTo-Json | Tee-Object wintest_out\build_size.json
+          # Ban "nguoi dung": giai nen vao thu muc co dau cach + ngoac + chu co dau
+          $dst = Join-Path $env:RUNNER_TEMP "Tải về\SachDichPro-Windows (5)"
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          Expand-Archive -Path SachDichPro-Windows-portable.zip -DestinationPath $dst -Force
+          "WT_EXE=$dst\SachDichPro.exe" >> $env:GITHUB_ENV
+          "WT_PKG_TESS=$dst\tesseract\tesseract.exe" >> $env:GITHUB_ENV
+
+      - name: "[3] OCR ban dong goi: cong Latin (Arial/Times/Courier) + CJK (YaHei/Yu Gothic/MS Gothic/Malgun)"
+        continue-on-error: true
+        timeout-minutes: 40
+        run: |
+          Remove-Item Env:TESSDATA_PREFIX -ErrorAction SilentlyContinue
+          Remove-Item Env:SACHDICH_TESSDATA_BEST -ErrorAction SilentlyContinue
+          python wintest/run_stage.py gate_ocr_latin -- python scripts/ci_ocr_check.py --tesseract "$env:WT_PKG_TESS" --font "C:\Windows\Fonts\arial.ttf" --font "C:\Windows\Fonts\times.ttf" --font "C:\Windows\Fonts\cour.ttf@flag" --langs en,vi,fr --max-cer 0.0
+          python wintest/run_stage.py gate_ocr_cjk -- python scripts/ci_ocr_check.py --tesseract "$env:WT_PKG_TESS" --langs zh,ja,ko --cjk-font "zh=C:\Windows\Fonts\msyh.ttc#0" --cjk-font "ja=C:\Windows\Fonts\YuGothM.ttc#0" --cjk-font "ja=C:\Windows\Fonts\msgothic.ttc#0" --cjk-font "ko=C:\Windows\Fonts\malgun.ttf"
+
+      - name: "[4] Tu kiem EXE (thu muc co dau): OCR 6 ngon ngu, dich offline KHONG MANG (H11), mo hinh bo cuc, mo GUI"
+        continue-on-error: true
+        timeout-minutes: 30
+        run: |
+          Remove-Item Env:TESSDATA_PREFIX -ErrorAction SilentlyContinue
+          Remove-Item Env:SACHDICH_TESSDATA_BEST -ErrorAction SilentlyContinue
+          $o = "wintest_out\exe_selftest"; New-Item -ItemType Directory -Force -Path $o | Out-Null
+          python wintest/run_stage.py exe_ocr_selftest -- python scripts/ci_exe_ocr_selftest.py --exe "$env:WT_EXE" --workdir "$env:RUNNER_TEMP\ocr_selftest" --case "en=C:\Windows\Fonts\arial.ttf" --case "vi=C:\Windows\Fonts\arial.ttf" --case "vi=C:\Windows\Fonts\times.ttf" --case "fr=C:\Windows\Fonts\times.ttf" --case "zh=C:\Windows\Fonts\msyh.ttc#0" --case "ja=C:\Windows\Fonts\YuGothM.ttc#0" --case "ko=C:\Windows\Fonts\malgun.ttf"
+          # H11: mang chet (proxy cong 9) -> dich offline phai chay bang mo hinh DONG GOI (_internal\offline_models), khong tai gi.
+          $env:HTTP_PROXY = "http://127.0.0.1:9"; $env:HTTPS_PROXY = "http://127.0.0.1:9"
+          $j = (Resolve-Path $o).Path + "\offline_zip_copy.json"
+          $p = Start-Process -FilePath $env:WT_EXE -ArgumentList "--offline-selftest", "`"$j`"" -PassThru -Wait
+          "exit=$($p.ExitCode)"; Get-Content $j -Raw
+          $dir = Split-Path $env:WT_EXE -Parent
+          Get-ChildItem "$dir\offline_models" -Recurse -ErrorAction SilentlyContinue | Select-Object FullName, Length | Format-Table -AutoSize | Out-String | Out-File "$o\offline_models_next_to_exe.txt"
+          Get-ChildItem "$dir\_internal\offline_models" -Recurse -ErrorAction SilentlyContinue | Select-Object FullName, Length | Format-Table -AutoSize | Out-String | Out-File "$o\offline_models_bundled.txt"
+          Remove-Item Env:HTTP_PROXY, Env:HTTPS_PROXY
+          $j2 = (Resolve-Path $o).Path + "\layout_selftest.json"
+          $p = Start-Process -FilePath $env:WT_EXE -ArgumentList "--layout-selftest", "`"$j2`"" -PassThru -Wait
+          "layout exit=$($p.ExitCode)"; Get-Content $j2 -Raw
+          # Mo GUI that: marker .sachdich_started trong 60 s + chup man hinh
+          Remove-Item "$dir\.sachdich_started" -ErrorAction SilentlyContinue
+          $t0 = Get-Date; $proc = Start-Process -FilePath $env:WT_EXE -PassThru
+          for ($i = 0; $i -lt 60; $i++) { Start-Sleep 1; if (Test-Path "$dir\.sachdich_started") { break } }
+          $startup = ((Get-Date) - $t0).TotalSeconds
+          Start-Sleep 3
+          python -c "from PIL import ImageGrab; ImageGrab.grab().save(r'$o\gui_first_start.png')"
+          Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+          @{ gui_started = (Test-Path "$dir\.sachdich_started"); startup_s = [math]::Round($startup, 1) } | ConvertTo-Json | Tee-Object "$o\gui_start.json"
+
+      - name: "[4b] D12: OCR goi kem o thu muc CO DAU khi TAT ten 8.3, khong tesseract nao khac (loi that may user)"
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          python wintest/run_stage.py d12_nonascii_ocr -- powershell -NoProfile -ExecutionPolicy Bypass -File scripts\ci_d12_nonascii_ocr.ps1 -Dist "dist\SachDichPro" -OutDir "wintest_out\d12"
+
+      # ------------------------------------------------------------ 5. bo cuc trang co lop chu
+      - name: "[5] Bo cuc trang co lop chu A vs S vs M (5 trang, ban dich dai 1.3x/1.6x) - PNG"
+        continue-on-error: true
+        timeout-minutes: 60
+        run: |
+          python wintest/run_stage.py digital_layout --timeout 3300 -- python wintest/digital/run_digital.py --arms A,S,M,M0 --factors 1.3,1.6 --out wintest_out/digital_layout
+
+      # ------------------------------------------------------------ 6. nha cung cap that + cua so Google
+      - name: "[6] Google THAT tu IP runner (/m) - ghi 429 trung thuc (MyMemory da bo, N4)"
+        continue-on-error: true
+        timeout-minutes: 10
+        run: python wintest/run_stage.py providers_probe -- python wintest/providers_probe.py wintest_out/providers_probe/providers.json
+
+      - name: "[7] Cua so Google: Edge that (CDP, 100 dieu huong, mat mang 60 s, thoat app, noi lai, user dong) + Chrome + WebView2 worker"
+        continue-on-error: true
+        timeout-minutes: 40
+        run: |
+          python wintest/run_stage.py google_edge_cdp -- python scripts/ci_edge_cdp.py --timeout 60
+          python wintest/run_stage.py google_window_edge -- python scripts/ci_google_window.py --browser edge --navs 100 --offline-seconds 60 --session-net-test
+          python wintest/run_stage.py google_window_chrome -- python scripts/ci_google_window.py --browser chrome --navs 100 --offline-seconds 30
+          python wintest/run_stage.py webview2_worker -- python scripts/ci_worker_smoke.py "$env:WT_EXE" --skip-diagnostic --translate-timeout 30
+          # GWIN (C2): cua so Google rieng cua app CON SONG sau khi thoat app, gan lai dung PID khi mo lai, user dong -> mo lai + bao 1 lan.
+          python wintest/run_stage.py gwin_persist -- python scripts/ci_gwin_persist.py "$env:WT_EXE"
+
+      - name: "[8] Dich THAT (khong bo dich gia) - bia tong hop 1.pdf, real_book, trang ruot y khoa: chuoi mac dinh / offline (MyMemory da bo, N4)"
+        continue-on-error: true
+        timeout-minutes: 90
+        run: |
+          python scripts/make_e2e_pages.py wintest_out/real_pages
+          # Bia TONG HOP cung bo cuc bia that (repo public khong chua sach co ban quyen).
+          python wintest/make_synthetic_cover.py wintest_out/real_pages/synthetic_cover_1.pdf
+          # Trang ruot y khoa co lieu thuoc / mmHg / ma ICD-10, font Windows that.
+          python wintest/make_medical_page.py wintest_out/real_pages/medical_dose_300.pdf
+          $pdfs = @("wintest_out\real_pages\synthetic_cover_1.pdf", "tests\real\real_book.pdf", "wintest_out\real_pages\interior_300.pdf", "wintest_out\real_pages\medical_dose_300.pdf")
+          foreach ($arm in @("offline", "chain")) {
+            foreach ($f in $pdfs) {
+              $n = [IO.Path]::GetFileNameWithoutExtension($f)
+              python wintest/run_stage.py "real_$($arm)_$n" --affinity 2 --timeout 1500 -- python wintest/real_translate.py $arm $f wintest_out/real_translate
+            }
+          }
+
+      # ------------------------------------------------------------ 9. dau-cuoi EXE x3
+      - name: "[9] Dau-cuoi EXE that x3 lan (2 CPU) o thu muc co dau cach/ngoac/chu co dau: bia tong hop + 4 trang, 3 che do"
+        continue-on-error: true
+        timeout-minutes: 200
+        run: |
+          Remove-Item Env:TESSDATA_PREFIX -ErrorAction SilentlyContinue
+          Remove-Item Env:SACHDICH_TESSDATA_BEST -ErrorAction SilentlyContinue
+          python scripts/make_e2e_pages.py ci_e2e_pages
+          python wintest/make_synthetic_cover.py ci_e2e_pages/1.pdf
+          python wintest/run_stage.py e2e_x3_2cpu --timeout 10800 -- python scripts/ci_e2e_real.py "$env:WT_EXE" ci_e2e_pages/1.pdf ci_e2e_pages/cover_300.pdf ci_e2e_pages/interior_300.pdf ci_e2e_pages/cover_200.pdf ci_e2e_pages/interior_200.pdf --out-dir wintest_out/e2e_x3_2cpu/json --modes normal,stale,offline --rounds 3 --cpu-limit 2
+
+      # ------------------------------------------------------------ 10. trang scan: ours vs hybrid
+      - name: "[10] Trang scan (font Windows): ours vs + mo hinh bo cuc - dong da dich, rac tren anh, vung bao ve, thu tu doc, giay/trang, RAM (2 CPU)"
+        continue-on-error: true
+        timeout-minutes: 120
+        run: python wintest/run_stage.py scan_layout --timeout 7000 -- python wintest/scan/run_scan.py --cpus 2 --arms ours,hybrid
+
+      # ------------------------------------------------------------ 11. bench OCR
+      - name: "[11] Bench OCR sach (font Windows Times/Arial + CJK Windows): fast vs fast+best, loi im lang - 2 CPU"
+        continue-on-error: true
+        timeout-minutes: 150
+        run: |
+          $best = "$(Split-Path $env:WT_PKG_TESS -Parent)\tessdata_best"
+          Remove-Item Env:TESSDATA_PREFIX -ErrorAction SilentlyContinue
+          $env:SACHDICH_BENCH_FONTS = "en=C:\Windows\Fonts\times.ttf;vi=C:\Windows\Fonts\times.ttf;fr=C:\Windows\Fonts\times.ttf;zh=C:\Windows\Fonts\msyh.ttc#0;ja=C:\Windows\Fonts\YuGothM.ttc#0;ko=C:\Windows\Fonts\malgun.ttf"
+          New-Item -ItemType Directory -Force -Path wintest_out\bench | Out-Null
+          python wintest/run_stage.py bench_book_latin_times --affinity 2 --timeout 4000 -- python scripts/ocr_benchmark.py --tesseract "$env:WT_PKG_TESS" --best-dir $best --langs en,vi,fr --configs tess_fast,tess_fast+best --out wintest_out/bench/book_latin_times.jsonl --save-images wintest_out/bench/img_times
+          $env:SACHDICH_BENCH_FONTS = "en=C:\Windows\Fonts\arial.ttf;vi=C:\Windows\Fonts\arial.ttf;fr=C:\Windows\Fonts\arial.ttf"
+          python wintest/run_stage.py bench_book_latin_arial --affinity 2 --timeout 4000 -- python scripts/ocr_benchmark.py --tesseract "$env:WT_PKG_TESS" --best-dir $best --langs en,vi,fr --configs tess_fast,tess_fast+best --out wintest_out/bench/book_latin_arial.jsonl
+          $env:SACHDICH_BENCH_FONTS = "zh=C:\Windows\Fonts\msyh.ttc#0;ja=C:\Windows\Fonts\YuGothM.ttc#0;ko=C:\Windows\Fonts\malgun.ttf"
+          python wintest/run_stage.py bench_book_cjk --affinity 2 --timeout 3000 -- python scripts/ocr_benchmark.py --tesseract "$env:WT_PKG_TESS" --best-dir $best --langs zh,ja,ko --configs cjk_rapidocr --out wintest_out/bench/book_cjk.jsonl
+          $env:SACHDICH_TESSDATA_BEST = $best
+          foreach ($f in @("times.ttf", "arial.ttf")) {
+            python wintest/run_stage.py "bench_degraded_$($f.Replace('.ttf',''))" --affinity 2 --timeout 2400 -- python scripts/ocr_benchmark_degraded.py --tesseract "$env:WT_PKG_TESS" --font "C:\Windows\Fonts\$f" --langs en,vi,fr -v
+          }
+
+      # ------------------------------------------------------------ 12. file cai + nang cap
+      - name: "[11b] OCR Ky nhat THAT: llama-server.exe trong goi + LightOnOCR-3 1B (tai bang bo tai cua app), uu tien BELOW_NORMAL, Job Object, app chet -> server chet - 2 CPU"
+        continue-on-error: true
+        timeout-minutes: 90
+        run: |
+          New-Item -ItemType Directory -Force -Path wintest_out\ocr_vlm | Out-Null
+          $llama = Join-Path (Split-Path $env:WT_EXE -Parent) "_internal\llama"
+          python scripts/fetch_llama_server.py --verify --dest $llama; if ($LASTEXITCODE -ne 0) { exit 1 }
+          # May sach: DLL ngoai Windows deu trong goi + ban sao co lap (PATH chi = thu muc tam) nap VC++ TU goi
+          python wintest/run_stage.py llama_clean_machine --timeout 600 -- python scripts/vcrt_bundle.py check --dir $llama --require-vcrt
+          python wintest/run_stage.py llama_clean_run --timeout 600 -- python scripts/vcrt_bundle.py run --dir $llama --expect 12722
+          python wintest/run_stage.py ocr_vlm_smoke --affinity 2 --timeout 5000 -- python scripts/ci_ocr_vlm_smoke.py --llama $llama --out wintest_out/ocr_vlm/smoke.json --data "$env:RUNNER_TEMP\vlm_smoke"
+
+      - name: "[12] File cai Setup.exe (Inno Setup) + kiem tra cai/nang cap/go giu du lieu + dich offline o ban DA CAI (H11)"
+        continue-on-error: true
+        timeout-minutes: 40
+        run: |
+          python wintest/run_stage.py installer_build -- powershell -NoProfile -ExecutionPolicy Bypass -File scripts\ci_build_installer.ps1
+          python wintest/run_stage.py installer_smoke -- powershell -NoProfile -ExecutionPolicy Bypass -File scripts\ci_installer_smoke.ps1 -Setup SachDichPro-Setup.exe
+          # H11: cai RIENG 1 ban vao thu muc co dau cach/chu co dau, tu kiem dich
+          # offline KHONG MANG o ban DA CAI (smoke o tren da go + /PURGEDATA).
+          New-Item -ItemType Directory -Force -Path wintest_out\installed | Out-Null
+          $dir = Join-Path $env:RUNNER_TEMP "Cài đặt thử (H11)\SachDichPro"
+          $log = (Join-Path (Resolve-Path wintest_out\installed).Path "setup_h11.log")
+          $p = Start-Process -FilePath (Resolve-Path SachDichPro-Setup.exe).Path -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", "/CURRENTUSER", "/DIR=`"$dir`"", "/LOG=`"$log`"") -PassThru -Wait
+          "setup_exit=$($p.ExitCode)" | Tee-Object wintest_out\installed\setup_exit.txt
+          $exe = Join-Path $dir "SachDichPro.exe"
+          if (Test-Path $exe) {
+            Get-ChildItem $dir -Directory | Select-Object Name | Out-File wintest_out\installed\top_dirs.txt
+            foreach ($d in @("offline_models", "_internal\offline_models", "_internal\layout_models")) {
+              "== $d"; Get-ChildItem (Join-Path $dir $d) -Recurse -File -ErrorAction SilentlyContinue | Select-Object FullName, Length | Format-Table -AutoSize | Out-String -Width 400
+            } | Out-File wintest_out\installed\model_dirs.txt
+            $j = (Resolve-Path wintest_out\installed).Path + "\offline_installed.json"
+            $env:HTTP_PROXY = "http://127.0.0.1:9"; $env:HTTPS_PROXY = "http://127.0.0.1:9"
+            python wintest/run_stage.py installed_offline_selftest --timeout 600 -- "$exe" --offline-selftest "$j"
+            Remove-Item Env:HTTP_PROXY, Env:HTTPS_PROXY -ErrorAction SilentlyContinue
+            $un = Join-Path $dir "unins000.exe"
+            if (Test-Path $un) { Start-Process -FilePath $un -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/PURGEDATA=1") -Wait }
+            for ($i = 0; $i -lt 60 -and (Test-Path $un); $i++) { Start-Sleep 2 }
+          } else { "Khong thay $exe sau khi cai" | Tee-Object wintest_out\installed\note.txt }
+
+      - name: "[12b] Tai len Setup.exe + ZIP di dong (ban ung vien) - cong may that + Windows Sandbox tai DUNG file nay truoc khi push main"
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-candidate-${{ matrix.os }}
+          path: |
+            SachDichPro-Setup.exe
+            SachDichPro-Setup.exe.sha256
+            SachDichPro-Windows-portable.zip
+            SachDichPro-Windows-portable.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+      - name: "[13] H8: updater cu v1.6.5 + v1.6.6 PHAI tu choi v1.6.7, Setup nhap du lieu ZIP cu"
+        continue-on-error: true
+        timeout-minutes: 60
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # H8: v1.6.7 phat hanh ZIP ten MOI (SachDichPro-Windows-portable.zip). Do CA HAI ban
+          # ZIP da phat hanh: updater cu (v1.6.5 xoa .old; v1.6.6 carry-over) PHAI tu choi,
+          # thu muc cai giong het tung byte; Setup /IMPORTFROM thu muc ZIP cu giu du lieu.
+          New-Item -ItemType Directory -Force -Path wintest_out\upgrade | Out-Null
+          gh release list --limit 10 | Tee-Object wintest_out\upgrade\releases.txt
+          $setup = if (Test-Path SachDichPro-Setup.exe) { @("--new-setup", "SachDichPro-Setup.exe") } else { @() }
+          foreach ($tag in @("v1.6.5", "v1.6.6")) {
+            $o = "wintest_out\upgrade\$tag"
+            New-Item -ItemType Directory -Force -Path $o | Out-Null
+            $dl = Join-Path $env:RUNNER_TEMP "old_$tag"
+            $src = Join-Path $env:RUNNER_TEMP "old_src_$tag"
+            gh release download $tag --pattern "SachDichPro-Windows.zip" --dir $dl --clobber
+            if ($LASTEXITCODE -ne 0) { "gh release download $tag that bai" | Tee-Object "$o\note.txt"; continue }
+            git fetch --depth 1 origin "refs/tags/$($tag):refs/tags/$tag"
+            git worktree add --force --detach $src $tag
+            if (Test-Path wintest\upgrade_probe.py) {
+              python wintest/run_stage.py "upgrade_probe_$tag" --timeout 1500 -- python wintest/upgrade_probe.py --old-zip "$dl\SachDichPro-Windows.zip" --old-src $src --new-zip SachDichPro-Windows-portable.zip --new-sha SachDichPro-Windows-portable.zip.sha256 @setup --out $o
+            } else { "wintest/upgrade_probe.py chua co trong nhanh" | Tee-Object "$o\note.txt" }
+            git worktree remove --force $src
+          }
+
+      # ------------------------------------------------------------ tong hop
+      - name: Tong hop (SUMMARY.md) - do neu co stage that bai
+        if: always()
+        run: python wintest/summarize.py wintest_out
+
+      - name: Thu gon ket qua (PNG thu nho, log zip, bo exe/Setup/ZIP)
+        if: always()
+        run: python wintest/slim_artifacts.py wintest_out --max-side 1600 --max-total-mb 400
+
+      - name: Tai len toan bo ket qua (PNG/JSON/log/PDF)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wintest-${{ matrix.os }}
+          path: |
+            wintest_out/
+            ${{ runner.temp }}/installer_smoke/
+          if-no-files-found: warn
+          retention-days: 14

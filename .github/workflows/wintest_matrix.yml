@@ -1,0 +1,257 @@
+# wintest_matrix - TOAN BO bo test tu source tren Windows that, CHIA 8 JOB SONG SONG
+# (user 2026-11-28 19:05: gom viec, song song toi da; cong toan bo ~20-30 phut thay vi
+# ~2 gio tuan tu o buoc [1] cua wintest.yml). wintest.yml GIU NGUYEN (build/EXE/e2e...).
+# - Danh sach nhom CO DINH ngay duoi (env SUITE_GROUPS), sinh bang ci_split_suites.py
+#   (ngoai repo) tu thoi gian do that G2 r11_full + T5; can theo giay (LPT), suite
+#   nang/GUI/OCR Ky nhat tach rieng.
+# - Job "split" kiem MOI tests/test_*.py thuoc DUNG 1 nhom (test moi chua xep -> DO).
+# - Moi job chay tuan tu nhom cua minh qua wintest/run_stage.py (log tho + rc + giay),
+#   in "suite rc :: PASSED x/y", tai log len artifact wintest-matrix-<nhom>.
+# - Job "tong-hop" (needs: tat ca) gom bang, DO neu bat ky suite do / thieu log / suite
+#   GUI chay thieu phan GUI (tong nho hon moc: i18n 50, apply_ui 405, fix45_ui 520).
+# - GUI: runner Windows co desktop that (giong wintest.yml buoc [1]) -> khong Xvfb.
+name: Windows test - ma tran suite (khong phat hanh)
+
+on:
+  push:
+    branches: [wintest]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wintest-matrix-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONIOENCODING: utf-8
+  PYTHONUTF8: "1"
+  WINTEST_OUT: wintest_out
+
+jobs:
+  split:
+    name: Kiem chia nhom (moi test dung 1 nhom)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.chk.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Moi tests/test_*.py thuoc dung 1 nhom
+        id: chk
+        env:
+          SUITE_GROUPS: '[{"name": "g1_realworld", "suites": "real_world"}, {"name": "g2_gui_fix45", "suites": "fix45_ui"}, {"name": "g3_gui_apply", "suites": "apply_project_vocab apply_ui asset_parts audit_fixes d11_iscc_version e2e epub_toc_i18n fixc fixm_kept h11_model_layout i18n local_time_msgs no_size_tradeoff ocr_real office offline_mt online_only page_range pdf_outline pdf_password realfix_b realfix_g rtl scan_coverage update_private vi_backoff_lock win_portability"}, {"name": "g4_ocr_vlm", "suites": "apply_packaging audit_round3 digital_port final_g3a final_s1 fix45_p3c fixk_ocr fixl_ocr google_browser handoff m2m_fake_server ocr_vi_marks ocr_vlm pdf_password_batch perf rule_s_attack save_location"}, {"name": "g5_static", "suites": "fixs_blocks fixs_glyph toc_pages apply_export auto_resume b2_upgrade_robust do_no_harm final_s2b fixb layout longpath mem_leak_short model_mirror offline_m2m offline_quality p5_speed pause_switch_mode realfix_f sleep_wake t5_attention undo_edit warn_static"}, {"name": "g6", "suites": "fixr_yellow fixs_r3c audit3 final_r2 final_s2 final_s4 fixq_yellow google_batch h8_asset_rename layout_hybrid libre_tripwire n3_upgrade_gui ocr_crosscheck ocr_degraded providers repo_hygiene single_instance upgrade_stall"}, {"name": "g7", "suites": "office_objects office_real_fixtures apply_errors banner_compact e7_report export_layout fix44 fix45 fixjp_office fixjp_ui headers_footers ocr_cjk offline_mt_download pdf_size prov_h6h9 qa_sheet translate_mode uic vcrt_bundle vi_translator_port"}, {"name": "g8", "suites": "crash_guard d12_nonascii_path disk_budget final_s3 final_s5 fix45_p3 fixjp_ocr gwin_persist heavy_defaults installer layout_report_i18n logic mem_native mode3_simple model_store n3_online_policy ocr_ctc_dup pause_resume vi_ported"}]'
+          SUITE_EXCLUDED: "test_fixjp2_units test_fixkp_gui test_fixkp_units test_private_start3 test_private_units"
+        run: |
+          python3 - <<'EOF'
+          import glob, json, os, sys
+          groups = json.loads(os.environ["SUITE_GROUPS"])
+          excluded = set(os.environ["SUITE_EXCLUDED"].split())
+          seen = {}
+          for g in groups:
+              for s in g["suites"].split():
+                  seen.setdefault("test_" + s, []).append(g["name"])
+          files = sorted(os.path.basename(p)[:-3] for p in glob.glob("tests/test_*.py"))
+          bad = 0
+          for f in files:
+              n = len(seen.get(f, []))
+              if n != 1:
+                  why = "da GO nhung lai xuat hien" if f in excluded else ("CHUA XEP NHOM" if n == 0 else f"o {n} nhom {seen[f]}")
+                  print(f"::error::{f}: {why}"); bad = 1
+          for s in seen:
+              if s not in files:
+                  print(f"::error::{s}: co trong nhom nhung khong con file tests/{s}.py"); bad = 1
+          print(f"{len(files)} file test, {len(seen)} suite trong {len(groups)} nhom")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write("matrix=" + json.dumps({"include": groups}) + "\n")
+          sys.exit(bad)
+          EOF
+
+  suites:
+    name: suite ${{ matrix.name }}
+    needs: split
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.split.outputs.matrix) }}
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Lay source
+        uses: actions/checkout@v4
+
+      - name: Cai Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Giai ma PDF thu tu .b64 + kiem SHA-256 (sai la dung ngay)
+        run: |
+          python wintest/decode_b64.py
+          if ($LASTEXITCODE -ne 0) { Write-Error "File thu giai ma sai SHA-256 - dung"; exit 1 }
+
+      - name: Cai Tesseract (choco) + tessdata fast (6 ngon ngu) + tessdata_best
+        run: |
+          choco install tesseract -y --no-progress
+          $root = @("C:\Program Files\Tesseract-OCR", "C:\Program Files (x86)\Tesseract-OCR") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $root) { Write-Error "Khong cai duoc Tesseract"; exit 1 }
+          $m = [regex]::Match((Get-Content install_tesseract.ps1 -Raw), '(?s)\$langs\s*=\s*@\((.*?)\)')
+          $langs = $m.Groups[1].Value -split ',' | ForEach-Object { $_.Trim().Trim('"').Trim("'") } | Where-Object { $_ }
+          foreach ($lang in $langs) {
+            $dest = Join-Path "$root\tessdata" "$lang.traineddata"
+            if (-not (Test-Path $dest)) { Invoke-WebRequest -Uri "https://github.com/tesseract-ocr/tessdata_fast/raw/main/$lang.traineddata" -OutFile $dest }
+          }
+          $best = Join-Path $env:RUNNER_TEMP "tessdata_best"
+          New-Item -ItemType Directory -Force -Path $best | Out-Null
+          foreach ($lang in $langs) {
+            Invoke-WebRequest -Uri "https://github.com/tesseract-ocr/tessdata_best/raw/main/$lang.traineddata" -OutFile (Join-Path $best "$lang.traineddata")
+          }
+          & "$root\tesseract.exe" --version
+          & "$root\tesseract.exe" --list-langs
+          "WT_TESSERACT=$root\tesseract.exe" >> $env:GITHUB_ENV
+          "SACHDICH_TESSDATA_BEST=$best" >> $env:GITHUB_ENV
+          "$root" >> $env:GITHUB_PATH
+
+      - name: Cai thu vien (requirements + PyInstaller + psutil)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install pyinstaller==6.22.3 psutil
+
+      - name: Cache goi dich offline en<->vi (Argos 1.9)
+        uses: actions/cache@v4
+        with:
+          path: build/argos_cache
+          key: argos-en_vi-vi_en-1_9
+
+      - name: Cache VinAI Translate v2 (CT2 int8, ghim commit HF)
+        uses: actions/cache@v4
+        with:
+          path: |
+            offline_models/vinai_en_vi
+            offline_models/vinai_vi_en
+          key: vinai-ct2-int8-82f8c91bd22e-ae7baa85da07-ct2_4.9.1-torch_2.15.0-tf_5.24.0-windows
+
+      - name: Tai mo hinh (RapidOCR CJK, dich offline en<->vi + VinAI, bo cuc DocLayout) - doi chieu SHA-256
+        run: |
+          python scripts/fetch_rapidocr_models.py; if ($LASTEXITCODE -ne 0) { exit 1 }
+          python scripts/fetch_offline_models.py; if ($LASTEXITCODE -ne 0) { exit 1 }
+          if ((Test-Path offline_models\vinai_en_vi\model.bin) -and (Test-Path offline_models\vinai_vi_en\model.bin)) {
+            python scripts/fetch_vinai.py --verify-only; if ($LASTEXITCODE -ne 0) { exit 1 }
+          } else {
+            python -m venv "$env:RUNNER_TEMP\vinai_venv"
+            $V = "$env:RUNNER_TEMP\vinai_venv\Scripts\python.exe"
+            & $V -m pip install --upgrade pip
+            & $V -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.15.0; if ($LASTEXITCODE -ne 0) { exit 1 }
+            & $V -m pip install transformers==5.24.0 ctranslate2==4.9.1 sentencepiece==0.2.3 protobuf==7.36.2; if ($LASTEXITCODE -ne 0) { exit 1 }
+            & $V scripts\fetch_vinai.py --cache "$env:RUNNER_TEMP\vinai_hf"; if ($LASTEXITCODE -ne 0) { exit 1 }
+            Remove-Item "$env:RUNNER_TEMP\vinai_hf" -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          python scripts/fetch_layout_model.py; if ($LASTEXITCODE -ne 0) { exit 1 }
+          python scripts/fetch_llama_server.py; if ($LASTEXITCODE -ne 0) { exit 1 }
+          python scripts/vcrt_bundle.py bundle --dest llama; if ($LASTEXITCODE -ne 0) { exit 1 }
+          Remove-Item -Force -ErrorAction SilentlyContinue layout_models\*.optimized
+
+      - name: "Chay nhom ${{ matrix.name }} tuan tu (GUI tren desktop that, khong Xvfb)"
+        env:
+          SACHDICH_REQUIRE_OFFLINE: "1"
+          OMP_THREAD_LIMIT: "2"
+          SUITES: ${{ matrix.suites }}
+          GROUP: ${{ matrix.name }}
+        run: |
+          New-Item -ItemType Directory -Force -Path wintest_out | Out-Null
+          $tsv = "wintest_out\group_$env:GROUP.tsv"
+          "suite`trc`tgiay`tket_qua" | Out-File -Encoding utf8 $tsv
+          $bad = 0
+          foreach ($n in ($env:SUITES -split ' ' | Where-Object { $_ })) {
+            $t0 = Get-Date
+            python wintest/run_stage.py "suite_test_$n" --timeout 2400 -- python "tests\test_$n.py"
+            $rc = $LASTEXITCODE
+            $sec = [math]::Round(((Get-Date) - $t0).TotalSeconds)
+            $log = "wintest_out\suite_test_$n\stage.log"
+            $res = ""
+            if (Test-Path $log) { $res = (Select-String -Path $log -Pattern 'PASSED [0-9]+/[0-9]+|PASSED ALL|TONG|TOTAL' -Encoding utf8 | Select-Object -Last 1).Line }
+            if ($rc -ne 0) { $bad = 1 }
+            Write-Host "test_$n rc=$rc ${sec}s :: $res"
+            "test_$n`t$rc`t$sec`t$res" | Out-File -Append -Encoding utf8 $tsv
+          }
+          Get-Content $tsv
+          exit $bad
+
+      - name: Tai log nhom len artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wintest-matrix-${{ matrix.name }}
+          path: wintest_out/
+          if-no-files-found: warn
+          retention-days: 14
+
+  tong-hop:
+    name: Tong hop - DO neu bat ky suite do
+    needs: [split, suites]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Tai artifact moi nhom
+        uses: actions/download-artifact@v4
+        with:
+          pattern: wintest-matrix-*
+          path: all
+      - name: Bang tong + kiem
+        env:
+          MATRIX: ${{ needs.split.outputs.matrix }}
+          SPLIT_RESULT: ${{ needs.split.result }}
+          BASELINE: '{"test_apply_errors": 41, "test_apply_export": 150, "test_apply_packaging": 57, "test_apply_project_vocab": 30, "test_apply_ui": 409, "test_asset_parts": 43, "test_audit3": 114, "test_auto_resume": 95, "test_b2_upgrade_robust": 22, "test_banner_compact": 25, "test_crash_guard": 92, "test_d11_iscc_version": 15, "test_d12_nonascii_path": 31, "test_digital_port": 35, "test_disk_budget": 22, "test_e2e": 8, "test_e7_report": 118, "test_epub_toc_i18n": 61, "test_export_layout": 78, "test_final_g3a": 73, "test_final_r2": 28, "test_final_s1": 34, "test_final_s2": 34, "test_final_s2b": 44, "test_final_s3": 36, "test_final_s4": 52, "test_final_s5": 25, "test_fix44": 89, "test_fix45": 116, "test_fix45_p3": 38, "test_fix45_p3c": 25, "test_fix45_ui": 520, "test_fixb": 67, "test_fixc": 115, "test_fixjp_ocr": 57, "test_fixjp_office": 47, "test_fixjp_ui": 57, "test_fixk_ocr": 6986, "test_fixl_ocr": 4586, "test_fixm_kept": 102, "test_google_batch": 26, "test_google_browser": 81, "test_gwin_persist": 60, "test_h8_asset_rename": 42, "test_handoff": 57, "test_headers_footers": 10, "test_heavy_defaults": 43, "test_i18n": 50, "test_layout": 65, "test_layout_hybrid": 33, "test_layout_report_i18n": 36, "test_libre_tripwire": 29, "test_local_time_msgs": 17, "test_logic": 75, "test_longpath": 40, "test_mem_leak_short": 5, "test_mem_native": 6, "test_mode3_simple": 104, "test_model_mirror": 26, "test_n3_online_policy": 43, "test_no_size_tradeoff": 32, "test_ocr_cjk": 106, "test_ocr_ctc_dup": 17, "test_ocr_degraded": 33, "test_ocr_real": 6, "test_ocr_vlm": 202, "test_office": 70, "test_offline_m2m": 84, "test_offline_mt": 56, "test_offline_mt_download": 103, "test_offline_quality": 169, "test_online_only": 53, "test_p5_speed": 87, "test_page_range": 103, "test_pause_resume": 124, "test_pause_switch_mode": 247, "test_pdf_outline": 43, "test_pdf_password": 52, "test_pdf_password_batch": 79, "test_pdf_size": 35, "test_perf": 41, "test_prov_h6h9": 101, "test_providers": 73, "test_qa_sheet": 16, "test_real_world": 14, "test_realfix_b": 66, "test_realfix_f": 48, "test_realfix_g": 100, "test_rtl": 10, "test_rule_s_attack": 14355, "test_save_location": 73, "test_scan_coverage": 28, "test_single_instance": 39, "test_sleep_wake": 24, "test_t5_attention": 78, "test_translate_mode": 53, "test_uic": 66, "test_undo_edit": 42, "test_update_private": 20, "test_upgrade_stall": 24, "test_vcrt_bundle": 22, "test_vi_backoff_lock": 100, "test_vi_ported": 6, "test_vi_translator_port": 75, "test_warn_static": 1651, "test_win_portability": 184}'
+        run: |
+          python3 - <<'EOF'
+          import glob, json, os, re, sys
+          if os.environ.get("SPLIT_RESULT") != "success" or not os.environ.get("MATRIX"):
+              print("::error::job split khong xanh - chia nhom sai"); sys.exit(1)
+          groups = json.loads(os.environ["MATRIX"])["include"]
+          # Baseline = tong PASSED cua G2 r11_full (VM, xvfb). Tong nho hon -> DO
+          # (vd suite GUI chay khong man hinh van rc=0 nhung bo qua phan GUI).
+          BASE = json.loads(os.environ["BASELINE"])
+          def total(log):
+              n = [int(b) for a, b in re.findall(r"PASSED (\d+)/(\d+)", log)]
+              n += [int(a) for a in re.findall(r"TONG[^:\n]*: (\d+) pass", log)]
+              n += [int(b) for a, b in re.findall(r"TONG: (\d+)/(\d+)", log)]
+              return max(n) if n else None
+          rows, bad = [], 0
+          for g in groups:
+              for s in g["suites"].split():
+                  name = "test_" + s
+                  base = BASE.get(name)
+                  hits = glob.glob(f"all/wintest-matrix-{g['name']}/suite_{name}/stage.json")
+                  if not hits:
+                      rows.append((g["name"], name, "THIEU", "", "", base, "DO: khong co log")); bad = 1; continue
+                  st = json.load(open(hits[0], encoding="utf-8"))
+                  log = open(hits[0][:-10] + "stage.log", encoding="utf-8", errors="replace").read()
+                  res = ([l for l in log.splitlines() if re.search(r"PASSED [0-9]+/[0-9]+|PASSED ALL|TONG|TOTAL", l)] or [""])[-1].strip()
+                  tot = total(log)
+                  verdict = "XANH"
+                  if st.get("rc") != 0 or st.get("timed_out"):
+                      verdict = "DO: rc=%s%s" % (st.get("rc"), " timeout" if st.get("timed_out") else "")
+                  elif base is not None and (tot is None or tot < base):
+                      verdict = f"DO: tong {tot} < baseline {base} (bo qua phan test/GUI?)"
+                  elif base is None:
+                      verdict = "XANH (chua co baseline)"
+                  if verdict.startswith("DO"):
+                      bad = 1
+                  rows.append((g["name"], name, st.get("rc"), round(st.get("sec", 0) or 0), tot, base, verdict + " — " + res[:90].replace("|", "/")))
+          md = ["| nhom | suite | rc | giay | tong | baseline r11 | ket luan |", "|---|---|---|---|---|---|---|"]
+          md += ["| " + " | ".join(str(x) for x in r) + " |" for r in rows]
+          red = [r for r in rows if str(r[6]).startswith("DO")]
+          md.insert(0, f"**{len(rows) - len(red)}/{len(rows)} suite xanh**  \n")
+          txt = "\n".join(md)
+          print(txt)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+              fh.write(txt + "\n")
+          for r in red:
+              print(f"::error::{r[1]} ({r[0]}): {r[6]}")
+          sys.exit(bad)
+          EOF
