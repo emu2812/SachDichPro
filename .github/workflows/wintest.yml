@@ -23,6 +23,10 @@ name: Windows test (khong phat hanh)
 on:
   # user 2026-11-29 16:26: bot luot chay - chi chay khi bam Run workflow (khong tu chay moi lan push)
   workflow_dispatch:
+  # nut Run workflow chi hien khi file co tren main; tam thoi: chi chay khi CHINH file nay thay doi tren nhanh wintest (push code khong kich hoat)
+  push:
+    branches: [wintest]
+    paths: ['.github/workflows/wintest.yml']
 
 permissions:
   contents: read
