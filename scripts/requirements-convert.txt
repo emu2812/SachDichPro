@@ -1,0 +1,9 @@
+# Moi truong chuyen doi VinAI -> CTranslate2 int8 (CHI chay tren runner publish-models).
+# Ghim dung ban da cho ra model.bin trung tung byte gia tri ghim (do 2026-11-24).
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.15.0+cpu
+transformers==5.24.0
+ctranslate2==4.9.1
+sentencepiece==0.2.3
+protobuf==7.36.2
+requests

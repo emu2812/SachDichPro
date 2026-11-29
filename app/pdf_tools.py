@@ -1,0 +1,175 @@
+"""Doc PDF: trich text lop chu that + render trang scan thanh anh.
+
+Dung PyMuPDF (fitz) neu co - nhanh, render dep, ho tro CJK.
+Fallback pypdf neu khong co fitz (chi trich text, khong render).
+"""
+
+import os
+
+from .lazy_mod import available as _available
+from .lazy_mod import lazy_module
+from .lazy_mod import missing as _missing
+
+
+# PERF (v1.6.7): PyMuPDF nap TRE (lan doc PDF dau) - khong con lam cham luc mo
+# app (~0,4 s tren VM). "Khong co / import loi" kiem bang _missing(fitz),
+# cung nghia voi ``fitz is None`` cu (-> pypdf).
+def _load_fitz():
+    try:
+        import pymupdf as _fitz  # PyMuPDF (ten moi, khong canh bao deprecated)
+    except ImportError:
+        import fitz as _fitz  # PyMuPDF (ten cu, van dung duoc)
+    return _fitz
+
+
+fitz = lazy_module("pymupdf" if _available("pymupdf") else "fitz", _load_fitz)
+
+try:
+    from pypdf import PdfReader
+except ImportError:
+    try:
+        from PyPDF2 import PdfReader
+    except ImportError:
+        PdfReader = None
+
+
+class PDFError(Exception):
+    pass
+
+
+def pdf_info(path):
+    if not _missing(fitz):
+        doc = fitz.open(path)
+        try:
+            if doc.needs_pass:
+                raise PDFError("PDF bi khoa bang mat khau - hay mo khoa truoc khi dich")
+            # PDF ma hoa: doc.metadata la None -> .get() se crash.
+            meta = doc.metadata or {}
+            info = {
+                "pages": len(doc),
+                "title": meta.get("title") or os.path.basename(path),
+                "author": meta.get("author") or "",
+            }
+            return info
+        finally:
+            doc.close()
+    if PdfReader is not None:
+        r = PdfReader(path)
+        meta = r.metadata
+        return {
+            "pages": len(r.pages),
+            "title": (meta.title if meta else None) or os.path.basename(path),
+            "author": (meta.author if meta else "") or "",
+        }
+    raise PDFError("Can cai PyMuPDF: pip install PyMuPDF")
+
+
+def pdf_page_count(path):
+    return pdf_info(path)["pages"]
+
+
+def pdf_page_text(path, page_no):
+    """Trich text lop chu that cua 1 trang (0-based). Tra ve '' neu la trang scan."""
+    if not _missing(fitz):
+        doc = fitz.open(path)
+        try:
+            return doc[page_no].get_text("text")
+        finally:
+            doc.close()
+    if PdfReader is not None:
+        r = PdfReader(path)
+        return r.pages[page_no].extract_text() or ""
+    raise PDFError("Can cai PyMuPDF: pip install PyMuPDF")
+
+
+def pdf_page_is_scanned(path, page_no, min_chars=40):
+    """Trang scan = co rat it (hoac khong co) text lop chu."""
+    try:
+        return len(pdf_page_text(path, page_no).strip()) < min_chars
+    except Exception:
+        return True
+
+
+def pdf_page_scan_coverage(path, page_no):
+    """Ty le dien tich trang bi anh phu (0.0-1.0). Trang scan that co
+    anh phu gan kin trang; trang text chi co hinh minh hoa nho thi
+    ty le thap. Dung chung voi decide_page_ocr() (app/ocr_engine.py)."""
+    if not _missing(fitz):
+        doc = fitz.open(path)
+        try:
+            page = doc[page_no]
+            rect = page.rect
+            page_area = max(rect.width * rect.height, 1.0)
+            covered = 0.0
+            for info in page.get_image_info(xrefs=True):
+                bbox = info.get("bbox")
+                if not bbox:
+                    continue
+                x0, y0, x1, y1 = bbox
+                covered += max(x1 - x0, 0.0) * max(y1 - y0, 0.0)
+            return min(covered / page_area, 1.0)
+        finally:
+            doc.close()
+    return 0.0
+
+
+def pdf_page_has_scan_image(path, page_no, min_coverage=0.5):
+    """Trang co anh scan phu kin trang khong - de phan biet trang scan
+    that voi trang text ngan (vd: trang chi co 1 cong thuc, hoac chi
+    co hinh minh hoa nho). Nguong mac dinh: anh phu >= 50% trang."""
+    try:
+        return pdf_page_scan_coverage(path, page_no) >= min_coverage
+    except Exception:
+        return False
+
+
+def pdf_page_is_blank(path, page_no):
+    """Trang trang that su: khong co chu, khong co anh, khong co net ve
+    (vd: trang trang mat sau chuong - rat hay gap trong sach in).
+
+    Trang nhu vay khong co gi de doc hay dich: KHONG chay OCR (OCR se ra
+    0 chu + canh bao 'do tin cay 0%' gia, lam ca file bi bao 'con phan
+    chua dich' du da dich xong - loi CI run #27, v1.6.6) va tinh la da
+    xong. Chi can co 1 anh hoac 1 net ve (chu ve bang duong cong) la
+    KHONG coi la trang trang -> van OCR nhu cu, OCR hong van bao loi.
+    Loi doc file -> False (an toan: cu xu ly nhu trang thuong)."""
+    if _missing(fitz):
+        return False
+    try:
+        doc = fitz.open(path)
+    except Exception:
+        return False
+    try:
+        page = doc[page_no]
+        if page.get_text("text").strip():
+            return False
+        if page.get_images(full=False):
+            return False
+        if page.get_drawings():
+            return False
+        return True
+    except Exception:
+        return False
+    finally:
+        doc.close()
+
+
+def pdf_render_page(path, page_no, dpi=300):
+    """Render 1 trang thanh anh PIL (de OCR)."""
+    if _missing(fitz):
+        raise PDFError("Can cai PyMuPDF de render trang scan: pip install PyMuPDF")
+    import io
+
+    from PIL import Image
+
+    doc = fitz.open(path)
+    try:
+        page = doc[page_no]
+        pix = page.get_pixmap(dpi=dpi)
+        return Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGB")
+    finally:
+        doc.close()
+
+
+def pdf_page_count_text_chars(path, page_no):
+    return len(pdf_page_text(path, page_no).strip())

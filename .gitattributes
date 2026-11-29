@@ -1,0 +1,3 @@
+# Giu nguyen byte goc (CRLF) cua file ngon ngu Inno Setup ban quyen nguoi dich;
+# git show --check (CI) khong coi CR cuoi dong la khoang trang thua.
+installer/Languages/* -text whitespace=cr-at-eol
