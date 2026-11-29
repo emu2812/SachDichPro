@@ -2,7 +2,7 @@
 # "Ban phai test tren Windows chu").
 # - Chay khi push nhanh `wintest` (hoac bam Run workflow). Workflow phat hanh
 #   build-windows.yml CHI chay tren main -> nhanh nay KHONG BAO GIO dang Release.
-# - 2 may: windows-latest (Server 2025) va windows-2022. Day la Windows SERVER,
+# - 1 may: windows-latest (Server 2025). User 2026-11-29 16:24: bo windows-2022. Day la Windows SERVER,
 #   KHONG phai Windows 10 tren may van phong cu (CPU 2 nhan 4 luong, ~8 GB RAM)
 #   - nhung buoc do thoi gian chay lai voi --affinity 2 (ghim 2 CPU logic) de
 #   gan may that.
@@ -21,8 +21,7 @@
 name: Windows test (khong phat hanh)
 
 on:
-  push:
-    branches: [wintest]
+  # user 2026-11-29 16:26: bot luot chay - chi chay khi bam Run workflow (khong tu chay moi lan push)
   workflow_dispatch:
 
 permissions:
@@ -42,7 +41,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, windows-2022]
+        os: [windows-latest]   # user 2026-11-29 16:24: chi chay ban Windows moi nhat
     runs-on: ${{ matrix.os }}
     timeout-minutes: 360
     defaults:
