@@ -135,8 +135,19 @@ function Restore-SystemTesseract {
     }
 }
 
-function Test-InstalledExe([string]$dir, [string]$tag, [string]$expectBase) {
-    $exe = Join-Path $dir "SachDichPro.exe"
+# TRIAGE4 (wintest #6): chep bo model offline da cache o goc repo vao thu
+# muc model cua nguoi dung (<BASE_DIR>\offline_models). Xem ghi chu o
+# Test-InstalledExe.
+function Copy-OfflineModels([string]$destBase) {
+    $src = Join-Path (Split-Path $PSScriptRoot -Parent) "offline_models"
+    if (-not (Test-Path $src)) { Fail "Thieu $src - chay scripts/fetch_offline_models.py truoc khi smoke test" }
+    $dst = Join-Path $destBase "offline_models"
+    New-Item -ItemType Directory -Force -Path $dst | Out-Null
+    Copy-Item -Recurse -Force (Join-Path $src "*") $dst
+    Write-Host "Da chep model offline $src -> $dst"
+}
+
+function Test-InstalledExe([string]$dir, [string]$tag, [string]$expectBase) {    $exe = Join-Path $dir "SachDichPro.exe"
     $paths = Get-Paths $exe $tag
     if ($paths.version -ne $Version) { Fail "[$tag] exe bao version $($paths.version), can $Version" }
     if ([System.IO.Path]::GetFullPath($paths.base_dir).TrimEnd('\') -ne [System.IO.Path]::GetFullPath($expectBase).TrimEnd('\')) {
@@ -146,6 +157,15 @@ function Test-InstalledExe([string]$dir, [string]$tag, [string]$expectBase) {
         Fail "[$tag] khong dung Tesseract goi kem trong thu muc cai (tim thay: '$($paths.tesseract)')"
     }
     Ok "[$tag] du lieu o $($paths.base_dir); Tesseract goi kem $($paths.tesseract)"
+    # TRIAGE4 (wintest #6): N5 - mo hinh dich offline la download-on-demand,
+    # Setup KHONG dong goi offline_models (.iss Excludes) nen exe vua cai that
+    # su KHONG co model -> --offline-selftest dung la ok=false (khong phai
+    # loi dong goi). De kiem THAT dich offline o ban da cai, gia lap nguoi
+    # dung da tai model trong app: chep bo model da cache o goc repo vao thu
+    # muc model cua nguoi dung (<BASE_DIR>\offline_models = user_models_dir)
+    # TRUOC khi selftest. (.iss giu thu muc nay khi nang cap, chi xoa khi go
+    # kem /PURGEDATA=1 - dung nhu du lieu nguoi dung.)
+    Copy-OfflineModels $expectBase
     $out = Join-Path $work "offline_$tag.json"
     Remove-Item $out -Force -ErrorAction SilentlyContinue
     $p = Start-Process -FilePath $exe -ArgumentList "--offline-selftest", "`"$out`"" -PassThru -Wait

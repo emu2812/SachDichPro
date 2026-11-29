@@ -325,6 +325,32 @@ def _run_debug(exe, args, cwd, env):
     return code, b"".join(chunks).decode("utf-8", "replace"), loaded
 
 
+def _canon(p):
+    """Duong dan chuan de so sanh hai ben. TRIAGE4 (wintest #6): duong dan DLL
+    nap lay tu GetFinalPathNameByHandleW la dang CHUAN (ten dai day du, giai
+    junction/lien ket) trong khi duong dan thu muc co lap di tu TEMP /
+    tempfile.mkdtemp co the viet khac (ten 8.3 vd RUNNER~1, junction, tien to
+    \\\\?\\) - cung chi mot file nhung startswith so sanh tho that bai va
+    danh dau [NGOAI] ca DLL dung trong thu muc. realpath (tren Windows dung
+    chinh GetFinalPathNameByHandleW) + cat tien to + normcase cho ca hai ben."""
+    p = os.path.realpath(p)
+    for pre in ("\\\\?\\", "\\??\\"):
+        if p.startswith(pre):
+            p = p[len(pre):]
+            break
+    return os.path.normcase(p)
+
+
+def _where(pl, isol, srl):
+    """Phan loai duong dan DLL DA CHUAN HOA: trong thu muc llama dang chay,
+    trong Windows, hay ngoai ca hai. (pl/isol/srl deu qua _canon.)"""
+    if pl.startswith(isol + os.sep):
+        return "THU MUC LLAMA"
+    if pl.startswith(srl + os.sep):
+        return "Windows"
+    return "NGOAI"
+
+
 def run_check(d, expect=None):
     if not sys.platform.startswith("win"):
         print("[FAIL] 'run' chi chay tren Windows", file=sys.stderr)
@@ -336,15 +362,15 @@ def run_check(d, expect=None):
         shutil.copytree(d, iso)
         env = {"PATH": iso, "SystemRoot": sr, "TEMP": tmp, "TMP": tmp}
         code, out, loaded = _run_debug(os.path.join(iso, "llama-server.exe"), ["--version"], iso, env)
-        isol = os.path.normcase(os.path.abspath(iso))
-        srl = os.path.normcase(os.path.abspath(sr))
+        isol = _canon(iso)
+        srl = _canon(sr)
+        print(f"  iso={iso!r} isol={isol!r}")
         print(f"  exit={code}  output: {out.strip()[:300]!r}")
         print(f"  {len(loaded)} DLL nap:")
         bad, vc_from = [], {}
         for p in loaded:
-            pl = os.path.normcase(os.path.abspath(p))
-            where = "THU MUC LLAMA" if pl.startswith(isol + os.sep) else (
-                "Windows" if pl.startswith(srl + os.sep) else "NGOAI")
+            pl = _canon(p)
+            where = _where(pl, isol, srl)
             print(f"    [{where}] {p}")
             base = os.path.basename(pl)
             if base in VCRT:

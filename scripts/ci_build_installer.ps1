@@ -117,8 +117,24 @@ if (-not (Test-Path $Output)) { throw "ISCC khong tao $Output" }
 $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $Output).Path)
 if ($bytes.Length -lt 50MB) { throw "$Output nho bat thuong ($($bytes.Length) byte) - thieu payload?" }
 if ($bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { throw "$Output khong phai file PE (thieu MZ)" }
-$bytes = $null
-$hash = (Get-FileHash -Algorithm SHA256 $Output).Hash.ToLower()
+# TRIAGE4 (wintest #6): Get-FileHash KHONG NHAN RA trong phien powershell 5.1
+# cua buoc nay (CommandNotFoundException) du cung lenh chay duoc duoi pwsh 7
+# (buoc [2]) va cac cmdlet Utility khac chay duoc duoi 5.1 o buoc [4b]/smoke.
+# Co che da biet: pwsh 7 -> python (run_stage.py) -> powershell 5.1 thua huong
+# PSModulePath cua pwsh 7, 5.1 nap nham ban Microsoft.PowerShell.Utility 7.0.0.0
+# (powershellfaqs: "PowerShell 7 PSModulePath breaks Windows PowerShell 5.1").
+# Tinh SHA-256 bang .NET (khong phu thuoc bat ky cmdlet nao) + ghi chan doan
+# de lan chay sau chung minh/co bac co che nay.
+$sha = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $hash = ([System.BitConverter]::ToString($sha.ComputeHash($bytes))).Replace("-", "").ToLower()
+} finally {
+    $sha.Dispose()
+    $bytes = $null
+}
+$gfh = Get-Command Get-FileHash -ErrorAction SilentlyContinue
+$diag = "PSModulePath=$env:PSModulePath; Get-FileHash=$($gfh.Source)"
+Write-Host "Chan doan TRIAGE4: $diag"
 "$hash  $Output" | Out-File -FilePath "$Output.sha256" -Encoding ascii
 $size = (Get-Item $Output).Length
 Write-Host ("Setup: {0} ({1:N0} byte = {2:N2} MB), SHA-256 {3}" -f $Output, $size, ($size / 1MB), $hash)

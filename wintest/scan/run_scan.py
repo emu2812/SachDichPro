@@ -56,6 +56,21 @@ def _zh_kept_by_design(n, js, fr):
     return f"khong co bo dich offline zh->vi: giu nguyen {kept}/{total} dong (OCR doc ra chu Han) + E-OFF-01"
 
 
+def _child_tree(pp):
+    """Cay tien trinh con de do RAM dinh. Tien trinh con co the chet giua luc
+    liet ke va luc doc: psutil children() TU NEM NoSuchProcess (TRIAGE4,
+    wintest #6: pid 6084 chet giua chung lam do ca stage scan_layout du 10/14
+    ca da chay xong) -> coi nhu cay rong, KHONG crash ca stage. Giong
+    wintest/run_stage.py::_tree."""
+    try:
+        return [pp] + pp.children(recursive=True)
+    except psutil.Error:
+        try:
+            return [pp] if pp.is_running() else []
+        except psutil.Error:
+            return []
+
+
 def run(cmd, env, cpus=None, log=None, timeout=3600):
     t0 = time.time()
     peak = 0
@@ -69,7 +84,7 @@ def run(cmd, env, cpus=None, log=None, timeout=3600):
         th.start()
         while p.poll() is None:
             rss = 0
-            for c in [pp] + (pp.children(recursive=True) if pp.is_running() else []):
+            for c in _child_tree(pp):
                 try:
                     if cpus and c.cpu_affinity() != cpus:
                         c.cpu_affinity(cpus)

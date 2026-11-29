@@ -48,6 +48,25 @@ def _tree(p):
         return [p]
 
 
+def _child_env(cmd, aff):
+    """Moi truong cho tien trinh con. TRIAGE4 (wintest #6): buoc workflow chay
+    duoi pwsh 7 -> python -> powershell 5.1 thua huong PSModulePath cua pwsh 7
+    (thu muc Modules cua PS7 dung truoc) -> 5.1 co the nap nham ban
+    Microsoft.PowerShell.Utility 7.0.0.0 va mot so cmdlet (vd Get-FileHash o
+    installer_build) khong con nhan ra. Xoa bien nay khoi moi truong con khi
+    chay powershell de 5.1 tu dung duong dan mac dinh cua no (khong anh huong
+    pwsh/python)."""
+    env = dict(os.environ)
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    if aff:
+        # Tesseract/OpenMP/onnxruntime: so luong khop so nhan duoc ghim.
+        env["OMP_THREAD_LIMIT"] = str(aff)
+        env["OMP_NUM_THREADS"] = str(aff)
+    if cmd and os.path.basename(cmd[0]).lower() in ("powershell", "powershell.exe"):
+        env.pop("PSModulePath", None)
+    return env
+
+
 def main():
     argv = sys.argv[1:]
     if "--" not in argv or not argv:
@@ -64,13 +83,8 @@ def main():
         timeout = float(opts[opts.index("--timeout") + 1])
     d = os.path.join(OUT_ROOT, name)
     os.makedirs(d, exist_ok=True)
-    env = dict(os.environ)
-    env.setdefault("PYTHONIOENCODING", "utf-8")
+    env = _child_env(cmd, aff)
     env["WINTEST_STAGE_DIR"] = os.path.abspath(d)
-    if aff:
-        # Tesseract/OpenMP/onnxruntime: so luong khop so nhan duoc ghim.
-        env["OMP_THREAD_LIMIT"] = str(aff)
-        env["OMP_NUM_THREADS"] = str(aff)
     t0 = time.time()
     peak = 0
     cpus = list(range(min(aff, psutil.cpu_count()))) if aff else None

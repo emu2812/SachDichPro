@@ -196,6 +196,15 @@ def judge(d, mode, vi_cov, expect_engine=None, require_model=False):
     rep = d.get("report") or {}
     cov = float(rep.get("coverage_pct") or 0)
     unt = int(rep.get("untranslated_paragraphs") or 0)
+    # TRIAGE4 (wintest #6, 1.pdf): coverage la ti le KY TU (quality.py: trans
+    # len / orig len), KHONG phai ti le khoi da dich. Ban dich tieng Viet co
+    # the NGAN HON goc tieng Anh (1.pdf: 139/149 ky tu = 93.3%) du moi khoi da
+    # dich xong (stats.translated=5, untranslated=0, failed_paras=None).
+    # -> coverage < 100 KHONG co nghia la co khoi chua dich. Chi khi that su
+    # co khoi loi/chua dich moi doi danh dau loi + hua tu dich lai.
+    n_tr = int((d.get("stats") or {}).get("translated") or 0)
+    n_failed = sum(int(p.get("failed_paras") or 0) for p in d.get("pages") or [])
+    has_failure = unt > 0 or n_failed > 0
     for p in d.get("pages") or []:
         if p.get("ocr_degraded"):
             fails.append(
@@ -218,7 +227,7 @@ def judge(d, mode, vi_cov, expect_engine=None, require_model=False):
         if not real_offline_engines(d) and require_model:
             fails.append("Google bi chan nhung KHONG doan nao dich bang mo hinh offline that "
                          f"(engine {offline_engines(d)}) - mo hinh khong nap duoc?")
-        if cov < 100:
+        if cov < 100 and has_failure:
             pages_err = [p for p in d.get("pages") or [] if p.get("failed_paras")]
             if not pages_err or not all(p.get("translate_error") for p in pages_err):
                 fails.append("doan chua dich khong duoc danh dau loi/tu dich lai (translate_error)")
@@ -229,8 +238,17 @@ def judge(d, mode, vi_cov, expect_engine=None, require_model=False):
                      "- mo hinh o <thu muc exe>\\offline_models khong nap duoc")
     if cov < need:
         fails.append(f"coverage {cov}% < {need}%")
-    if cov < 100 and unt == 0:
-        fails.append(f"bao cao mau thuan: coverage {cov}% nhung 'doan chua dich' = 0")
+    # TRIAGE4: "mau thuan" cu (coverage < 100 ma chua-dich = 0) sai tien de nhu
+    # tren: ban dich ngan hon van cho coverage < 100 du moi khoi da dich xong.
+    # Chi con la mau thuan THAT khi KHONG khoi nao duoc dem la da dich, khong
+    # khoi loi nao, ma trang van co chu goc (vd khoi bi mat khoi so sach ma
+    # khong dem vao dau) - truong hop nay giu nguyen bao loi. Khoi bi mat
+    # rieng le trong khi cac khoi khac dich xong van duoc bat bang
+    # untranslated/failed_paras + canh bao net chu chua doc (ocr_ink_unread).
+    if cov < 100 and unt == 0 and n_failed == 0 and n_tr == 0:
+        if any((p.get("orig") or "").strip() for p in d.get("pages") or []):
+            fails.append(f"bao cao mau thuan: coverage {cov}% nhung khong co khoi nao duoc dem la da dich "
+                         f"(translated=0) ma trang van co chu goc")
     texts = d.get("report_text") or {}
     m = UNACCENTED_VI.findall(texts.get("vi", ""))
     if m:

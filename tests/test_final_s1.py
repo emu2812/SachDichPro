@@ -334,6 +334,75 @@ class OfflineEngineRecorded(unittest.TestCase):
         d3 = dict(base, stats={"offline": 3})  # exe cu: khong ghi engine
         self.assertTrue(CIE.judge(d3, "offline", None, "vinai"))
 
+    def _judge_1pdf(self, **over):
+        """JSON that (wintest #6, run 46264075885): 1.pdf, 5/5 khoi dich offline
+        VinAI, Google bi chan 429, coverage 93.3% (ban dich 139 ky tu / goc
+        149 ky tu), khong khoi chua dich, khong khoi loi, next_action rong."""
+        d = {"ok": True, "browser_disabled": True, "mode_offline_guard": False,
+             "stats": {"cache_hit": 0, "translated": 5, "fallback": 5, "offline": 5,
+                       "offline_engines": {"vinai": 5},
+                       "errors": ["google [E-NET-01]: Google tạm chặn — tự thử lại lúc 13:25"]},
+             "report": {"coverage_pct": 93.3, "untranslated_paragraphs": 0,
+                        "next_action": ""},
+             "pages": [{"page_no": 0, "ocr_conf": 71.4, "failed_paras": None,
+                        "translate_error": None, "offline": 5,
+                        "orig": "HARLOW AND VENN'S PRINCIPLES OF\n\nCLINICAL\n\nIMMUNOLOGY,",
+                        "trans": "NGUYÊN TẮC HARLOW VÀ VENN\n\nLÂM SÀNG\n\nMIỄN DỊCH,"}],
+             "report_text": {"vi": "", "en": "", "fr": ""}}
+        d.update(over)
+        return d
+
+    def test_ci_judge_t4_1a_shorter_translation_is_not_a_failure(self):
+        # TRIAGE4: ban dich ngan hon (93.3%) du moi khoi da dich xong -> KHONG
+        # duoc bao "mau thuan", khong doi translate_error/next_action.
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+        import ci_e2e_real as CIE
+        for mode in ("normal", "stale"):
+            self.assertEqual(CIE.judge(self._judge_1pdf(), mode, None, "vinai", True), [],
+                             f"mode={mode}")
+
+    def test_ci_judge_t4_1b_real_failure_still_caught(self):
+        # Cung hinh dang nhung CO 1 khoi loi that -> van phai bat: thieu
+        # next_action hua tu dich lai, thieu translate_error.
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+        import ci_e2e_real as CIE
+        d = self._judge_1pdf()
+        d["stats"] = dict(d["stats"], translated=15, offline=15,
+                          offline_engines={"vinai": 13, "none": 2})
+        d["report"] = {"coverage_pct": 99.9, "untranslated_paragraphs": 1, "next_action": ""}
+        d["pages"] = [{"page_no": 0, "failed_paras": 1, "translate_error": True,
+                       "offline": 15, "orig": "x" * 200, "trans": "y" * 199}]
+        fails = CIE.judge(d, "normal", None, "vinai", True)
+        self.assertTrue(any("tu dich lai" in f for f in fails), fails)
+        d2 = self._judge_1pdf()
+        d2["stats"] = dict(d2["stats"], translated=15, offline=15,
+                           offline_engines={"vinai": 13, "none": 2})
+        d2["report"] = {"coverage_pct": 99.9, "untranslated_paragraphs": 1,
+                        "next_action": "tự động dịch lại các đoạn lỗi khi dịch vụ hoạt động trở lại."}
+        d2["pages"] = [{"page_no": 0, "failed_paras": 1, "translate_error": None,
+                        "offline": 15, "orig": "x" * 200, "trans": "y" * 199}]
+        fails2 = CIE.judge(d2, "normal", None, "vinai", True)
+        self.assertTrue(any("translate_error" in f for f in fails2), fails2)
+
+    def test_ci_judge_t4_1c_total_drop_still_caught_blank_page_not(self):
+        # Khong khoi nao duoc dem da dich ma trang van co chu goc -> mau thuan
+        # that, van bao loi. Trang trong (khong co chu goc) -> khong bao.
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+        import ci_e2e_real as CIE
+        d = self._judge_1pdf()
+        d["mode_offline_guard"] = True
+        d["stats"] = dict(d["stats"], translated=0, fallback=0, offline=0,
+                          offline_engines={}, errors=[])
+        d["report"] = {"coverage_pct": 0, "untranslated_paragraphs": 0, "next_action": ""}
+        d["pages"] = [{"page_no": 0, "failed_paras": None, "translate_error": None,
+                       "offline": 0, "orig": "Some English text here.", "trans": ""}]
+        fails = CIE.judge(d, "offline", None, None, False)
+        self.assertTrue(any("mau thuan" in f for f in fails), fails)
+        d["pages"] = [{"page_no": 0, "failed_paras": None, "translate_error": None,
+                       "offline": 0, "orig": "   ", "trans": ""}]
+        fails2 = CIE.judge(d, "offline", None, None, False)
+        self.assertFalse(any("mau thuan" in f for f in fails2), fails2)
+
 
 if __name__ == "__main__":
     r = unittest.main(exit=False, verbosity=2).result

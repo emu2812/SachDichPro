@@ -227,6 +227,43 @@ _src = open(os.path.join(ROOT, "scripts", "vcrt_bundle.py"), encoding="utf-8").r
 check("D3 _run_debug khai bao CloseHandle.argtypes = [HANDLE] truoc khi dong handle",
       "k32.CloseHandle.argtypes = [W.HANDLE]" in _src
       and _src.find("k32.CloseHandle.argtypes") < _src.find("k32.CloseHandle(wr)"))
+# TRIAGE4 (wintest #6): hai duong dan cung chi mot file nhung viet khac nhau
+# (ten 8.3 / junction / lien ket / tien to \\?\) phai phan loai giong nhau.
+# Dung ham THAT _canon/_where (khong mock). Mo phong dung tinh huong that:
+# thu muc chay iso di tu TEMP (co the la dang lien ket/junction), con duong
+# dan DLL nap do GetFinalPathNameByHandleW tra ve LUON la dang chuan (that).
+_tmp = tempfile.mkdtemp(prefix="t4_d4_")
+try:
+    _real = os.path.join(_tmp, "llama")
+    os.mkdir(_real)
+    _dll = os.path.join(_real, "vcruntime140.dll")
+    open(_dll, "wb").write(b"fake-dll")
+    _link = os.path.join(_tmp, "link_llama")
+    os.symlink(_real, _link)
+    _iso_link = _link                      # dang viet cua TEMP (lien ket)
+    _dll_real = _dll                       # dang viet GetFinalPathNameByHandleW tra ve
+    _old_iso = os.path.normcase(os.path.abspath(_iso_link))
+    _old_pl = os.path.normcase(os.path.abspath(_dll_real))
+    check("D4a code CU: duong dan DLL that KHONG startswith thu muc dang lien ket (tai hien loi wintest #6)",
+          not _old_pl.startswith(_old_iso + os.sep), (_old_pl, _old_iso))
+    check("D4b _canon: duong dan qua lien ket == duong dan that",
+          V._canon(os.path.join(_link, "vcruntime140.dll")) == V._canon(_dll))
+    check("D4c _where: DLL trong thu muc chay (iso dang lien ket, DLL dang that) = THU MUC LLAMA",
+          V._where(V._canon(_dll_real), V._canon(_iso_link),
+                   V._canon(os.path.join(_tmp, "windows"))) == "THU MUC LLAMA")
+    _win = os.path.join(_tmp, "windows")
+    os.mkdir(_win)
+    _sysdll = os.path.join(_win, "kernel32.dll")
+    open(_sysdll, "wb").write(b"fake-dll")
+    _outside = V._canon(os.path.join(_tmp, "nope", "x.dll"))  # ngoai ca hai thu muc
+    check("D4d _where: DLL Windows = Windows, DLL ngoai = NGOAI",
+          V._where(V._canon(_sysdll), V._canon(_iso_link), V._canon(_win)) == "Windows"
+          and V._where(_outside, V._canon(_iso_link), V._canon(_win)) == "NGOAI")
+finally:
+    import shutil
+    shutil.rmtree(_tmp, ignore_errors=True)
+
+
 N = open(os.path.join(ROOT, "THIRD_PARTY_NOTICES.md"), encoding="utf-8").read()
 check("W4 THIRD_PARTY_NOTICES co muc Microsoft Visual C++ Runtime (3 file, Distributable Code)",
       "Microsoft Visual C++ Runtime" in N and all(n in N for n in V.VCRT) and "Distributable Code" in N)
