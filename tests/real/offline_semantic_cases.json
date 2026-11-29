@@ -1,0 +1,210 @@
+{
+ "_note": "Ban dich OFFLINE THAT (M2M100/OPUS/MADLAD) do ngay 22/11/2026 - nguon: ~/workspace/offline-mt-work/{m2m_measure*.jsonl,eval_*.jsonl,pairs_pivot_*.json}; nhan BAD/GOOD do doc tay tung ban.",
+ "bad": [
+  {
+   "id": 3,
+   "origin": "m2m_measure.jsonl:3:old",
+   "src": "vi",
+   "dst": "en",
+   "src_text": "Bệnh nhân nữ 58 tuổi bị đái tháo đường típ 2 (ICD-10 E11.9) với HbA1c 8,2%. Bác sĩ kê metformin 850 mg hai lần mỗi ngày sau ăn. Huyết áp đo được là 150/95 mmHg. Tái khám sau 4 tuần để kiểm tra chức năng thận.",
+   "out": "Women's 58 patient has a 2 diabetes (ICD-10 E11.9) with HbA1c 8,2%. The doctor prescribed metformin 850 mg twice a day after eating. BP measured 150/95 mmHg. Retired after 4 weeks to test for kidney function."
+  },
+  {
+   "id": 6,
+   "origin": "m2m_measure.jsonl:6:m2m",
+   "src": "en",
+   "dst": "vi",
+   "src_text": "A 58-year-old female patient has type 2 diabetes (ICD-10 E11.9) with an HbA1c of 8.2%. The doctor prescribed metformin 850 mg twice daily after meals. Measured blood pressure was 150/95 mmHg. A follow-up visit is scheduled in 4 weeks to check kidney function.",
+   "out": "Một bệnh nhân nữ 58-year-old có loại 2 đái tháo đường (ICD-10 E11.9) với một HbA1c của 8.2%. Bác sĩ kê toa metformin 850 mg hai lần mỗi ngày sau bữa ăn. Huyết áp được đo là 150/95 mmHg. Một chuyến thăm tái khám được lên kế hoạch trong 4 tuần để kiểm tra chức năng thận."
+  },
+  {
+   "id": 8,
+   "origin": "m2m_measure.jsonl:8:m2m",
+   "src": "en",
+   "dst": "vi",
+   "src_text": "Heart failure affects over 64 million people worldwide. The left ventricle fails to pump sufficient blood to meet metabolic demands. Patients present with dyspnea, fatigue and peripheral edema. Diagnosis relies on echocardiography and BNP levels above 100 pg/mL. Treatment starts with ACE inhibitors and beta-blockers, titrated to the maximum tolerated dose. The patient takes amoxicillin 500 mg twice daily for infection. Mortality remains high despite modern therapy. Recent trials show that sacubitril-valsartan reduces death by 20 percent compared with enalapril. Dosage: start 49/51 mg twice daily, double every 2-4 weeks to 97/103 mg. Renal function (eGFR) must be checked before each titration. Serum potassium above 5.0 mmol/L requires dose reduction. ICD-10 code I50.9 covers unspecified heart failure in adults. Formula: CO = HR x SV, where CO is cardiac output in L/min.",
+   "out": "Suy tim ảnh hưởng đến hơn người 64 triệu trên toàn thế giới. Thất trái không bơm đủ máu để đáp ứng nhu cầu trao đổi chất. Bệnh nhân có khó thở, mệt mỏi và phù ngoại biên. Chẩn đoán dựa trên mức siêu âm tim và BNP trên 100 pg / ml. Điều trị bắt đầu với các chất ức chế ACE và thuốc chẹn beta, được chỉnh liều đến liều tối đa dung nạp được. Bệnh nhân dùng amoxicillin 500 mg hai lần mỗi ngày để điều trị nhiễm trùng. Tỷ lệ tử vong vẫn cao mặc dù hiện đại liệu pháp. Các thử nghiệm gần đây cho thấy sacubitril-valsartan làm giảm tử vong 20 phần trăm so với enalapril. Liều lượng: bắt đầu với 49/51 mg hai lần mỗi ngày, tăng gấp đôi mỗi 2-4 tuần đến 97/103 mg. Chức năng thận (eGFR) phải được kiểm tra trước mỗi chỉnh liều. Kali huyết thanh trên 5.0 mmol/L đòi hỏi phải giảm liều. Mã ICD-10 I50.9 bao gồm suy tim không xác định ở người lớn. Công thức: CO = HR x SV, nơi CO là cung lượng tim trong L / phút."
+  },
+  {
+   "id": 10,
+   "origin": "m2m_measure.jsonl:10:m2m",
+   "src": "fr",
+   "dst": "vi",
+   "src_text": "L'insuffisance cardiaque touche plus de 64 millions de personnes dans le monde. La dose initiale habituelle d'amoxicilline est de 500 mg trois fois par jour pendant 7 jours. Les patients dont la clairance de la créatinine est inférieure à 30 mL/min doivent recevoir 250 mg toutes les 12 heures. L'hypertension (ICD-10 I10) augmente le risque d'accident vasculaire cérébral.",
+   "out": "Thiếu suy tim ảnh hưởng đến hơn 64 triệu người trên toàn thế giới. Liều ban đầu thông thường của amoxicillin là 500 mg ba lần một ngày trong 7 ngày. Bệnh nhân có độ thanh thải creatinin dưới 30 mL/phút nên dùng 250 mg mỗi 12 giờ. Tăng huyết áp (ICD-10 I10) làm tăng nguy cơ đột quỵ."
+  },
+  {
+   "id": 17,
+   "origin": "m2m_measure.jsonl:17:old",
+   "src": "vi",
+   "dst": "fr",
+   "src_text": "Bệnh nhân nữ 58 tuổi bị đái tháo đường típ 2 (ICD-10 E11.9) với HbA1c 8,2%. Bác sĩ kê metformin 850 mg hai lần mỗi ngày sau ăn. Huyết áp đo được là 150/95 mmHg. Tái khám sau 4 tuần để kiểm tra chức năng thận.",
+   "out": "Une patiente de 58 ans a présenté un diabète de 2 (ICD-10 E11.9) avec HbA1c 8,2%. Le médecin a prescrit la metformine 850 mg deux fois par jour après avoir mangé. BP mesure 150/95 mmHg. Retraité après 4 semaines pour le test de la fonction rénale."
+  },
+  {
+   "id": 41,
+   "origin": "m2m_measure.jsonl:41:old",
+   "src": "vi",
+   "dst": "ko",
+   "src_text": "Bệnh nhân nữ 58 tuổi bị đái tháo đường típ 2 (ICD-10 E11.9) với HbA1c 8,2%. Bác sĩ kê metformin 850 mg hai lần mỗi ngày sau ăn. Huyết áp đo được là 150/95 mmHg. Tái khám sau 4 tuần để kiểm tra chức năng thận.",
+   "out": "여성의 58 환자는 2 당뇨병 (ICD-10 E11.9)이 HbA1c 8,2%입니다. 의사는 식사 후 하루에 두 번 메트포르민 850 mg을 처방합니다. BP는 150/95 mmHg를 측정했습니다. 신장 기능을 검사하기 위해 4 주 후에 은퇴했습니다."
+  },
+  {
+   "id": 62,
+   "origin": "eval_m2m418.jsonl:5",
+   "src": "ko",
+   "dst": "vi",
+   "src_text": "58세 여성 환자는 제2형 당뇨병(ICD-10 E11.9)이 있으며 HbA1c는 8.2%이다. 의사는 메트포르민 850 mg을 하루 2회 식후에 처방했다. 측정된 혈압은 150/95 mmHg였다. 신장 기능을 확인하기 위해 4주 후에 재진한다.",
+   "out": "Phụ nữ 58 tuổi mắc bệnh tiểu đường loại 2 (ICD-10 E11.9) và HbA1c là 8,2%. Bác sĩ đã kê đơn metformin 850 mg 2 lần một ngày sau bữa ăn. Áp suất máu được đo là 150/95 mmHg. Sau 4 tuần để kiểm tra chức năng thận."
+  },
+  {
+   "id": 64,
+   "origin": "eval_m2m418.jsonl:7",
+   "src": "fr",
+   "dst": "vi",
+   "src_text": "Une patiente de 58 ans présente un diabète de type 2 (ICD-10 E11.9) avec une HbA1c de 8,2 %. Le médecin prescrit de la metformine 850 mg deux fois par jour après les repas. La pression artérielle mesurée est de 150/95 mmHg. Une consultation de contrôle est prévue dans 4 semaines pour vérifier la fonction rénale.",
+   "out": "Một bệnh nhân 58 tuổi bị tiểu đường loại 2 (ICD-10 E11.9) với mức HbA1c là 8,2%. Bác sĩ kê đơn metformin 850 mg hai lần một ngày sau bữa ăn. Áp suất máu được đo là 150/95 mmHg. Một cuộc điều tra kiểm soát được lên kế hoạch trong vòng 4 tuần để kiểm tra chức năng thận."
+  }
+ ],
+ "good": [
+  {
+   "id": 0,
+   "origin": "m2m_measure.jsonl:0:m2m",
+   "src": "vi",
+   "dst": "en",
+   "src_text": "Suy tim ảnh hưởng đến hơn 64 triệu người trên thế giới. Liều khởi đầu thường dùng của amoxicillin là 500 mg, ngày uống ba lần trong 7 ngày. Bệnh nhân có độ thanh thải creatinin dưới 30 mL/phút nên dùng 250 mg mỗi 12 giờ. Tăng huyết áp (ICD-10 I10) làm tăng nguy cơ đột quỵ.",
+   "out": "Heart failure affects more than 64 million people worldwide. The usual starting dose of amoxicillin is 500 mg, taken three times a day for 7 days. Patients with creatinine clearance below 30 mL/min should take 250 mg every 12 hours. High blood pressure (ICD-10 I10) increases the risk of stroke."
+  },
+  {
+   "id": 12,
+   "origin": "m2m_measure.jsonl:12:m2m",
+   "src": "fr",
+   "dst": "vi",
+   "src_text": "Une patiente de 58 ans présente un diabète de type 2 (ICD-10 E11.9) avec une HbA1c de 8,2 %. Le médecin prescrit de la metformine 850 mg deux fois par jour après les repas. La pression artérielle mesurée est de 150/95 mmHg. Une consultation de contrôle est prévue dans 4 semaines pour vérifier la fonction rénale.",
+   "out": "Một bệnh nhân 58 tuổi bị tiểu đường loại 2 (ICD-10 E11.9) với tỷ lệ HbA1c là 8,2%. Bác sĩ kê toa metformin 850 mg hai lần một ngày sau bữa ăn. Huyết áp được đo là 150/95 mmHg. Một cuộc kiểm tra giám sát được lên kế hoạch trong 4 tuần để kiểm tra chức năng thận."
+  },
+  {
+   "id": 14,
+   "origin": "m2m_measure.jsonl:14:m2m",
+   "src": "vi",
+   "dst": "fr",
+   "src_text": "Suy tim ảnh hưởng đến hơn 64 triệu người trên thế giới. Liều khởi đầu thường dùng của amoxicillin là 500 mg, ngày uống ba lần trong 7 ngày. Bệnh nhân có độ thanh thải creatinin dưới 30 mL/phút nên dùng 250 mg mỗi 12 giờ. Tăng huyết áp (ICD-10 I10) làm tăng nguy cơ đột quỵ.",
+   "out": "L'insuffisance cardiaque affecte plus de 64 millions de personnes dans le monde. La dose initiale habituelle d'amoxicilline est de 500 mg, administrée trois fois par jour pendant 7 jours. Les patients dont la clairance de la créatinine est inférieure à 30 mL/min doivent recevoir 250 mg toutes les 12 heures. L’hypertension artérielle (ICD-10 I10) augmente le risque d’accident vasculaire cérébral."
+  },
+  {
+   "id": 16,
+   "origin": "m2m_measure.jsonl:16:m2m",
+   "src": "vi",
+   "dst": "fr",
+   "src_text": "Bệnh nhân nữ 58 tuổi bị đái tháo đường típ 2 (ICD-10 E11.9) với HbA1c 8,2%. Bác sĩ kê metformin 850 mg hai lần mỗi ngày sau ăn. Huyết áp đo được là 150/95 mmHg. Tái khám sau 4 tuần để kiểm tra chức năng thận.",
+   "out": "Une femme de 58 ans souffrait de diabète de type 2 (ICD-10 E11.9) avec un taux de HbA1c de 8,2%. Le médecin prescrit la metformine 850 mg deux fois par jour après les repas. La pression artérielle est de 150/95 mmHg. Revenez à l'examen après 4 semaines pour vérifier la fonction rénale."
+  },
+  {
+   "id": 18,
+   "origin": "m2m_measure.jsonl:18:m2m",
+   "src": "ja",
+   "dst": "vi",
+   "src_text": "心不全は世界で6400万人以上が罹患している。アモキシシリンの通常の開始用量は500mgを1日3回、7日間である。クレアチニンクリアランスが30 mL/min未満の患者には12時間ごとに250 mgを投与する。高血圧(ICD-10 I10)は脳卒中のリスクを高める。",
+   "out": "Hơn 64 triệu người trên thế giới bị suy tim. Liều khởi đầu thông thường của amoxicillin là 500mg 3 lần một ngày trong 7 ngày. Bệnh nhân có độ thanh thải creatinin dưới 30 mL/phút được dùng 250 mg mỗi 12 giờ. Huyết áp cao (ICD-10 I10) làm tăng nguy cơ đột quỵ."
+  },
+  {
+   "id": 28,
+   "origin": "m2m_measure.jsonl:28:m2m",
+   "src": "ko",
+   "dst": "vi",
+   "src_text": "58세 여성 환자는 제2형 당뇨병(ICD-10 E11.9)이 있으며 HbA1c는 8.2%이다. 의사는 메트포르민 850 mg을 하루 2회 식후에 처방했다. 측정된 혈압은 150/95 mmHg였다. 신장 기능을 확인하기 위해 4주 후에 재진한다.",
+   "out": "Một phụ nữ 58 tuổi có bệnh tiểu đường loại 2 (ICD-10 E11.9) và HbA1c là 8,2%. Bác sĩ đã kê toa metformin 850 mg sau bữa ăn hai lần một ngày. Huyết áp được đo là 150/95 mmHg. Sau 4 tuần kiểm tra chức năng thận."
+  },
+  {
+   "id": 42,
+   "origin": "m2m_measure_after_fix.jsonl:4:m2m",
+   "src": "en",
+   "dst": "vi",
+   "src_text": "Heart failure affects more than 64 million people worldwide. The usual starting dose of amoxicillin is 500 mg three times a day for 7 days. Patients with a creatinine clearance below 30 mL/min should receive 250 mg every 12 hours. Hypertension (ICD-10 I10) increases the risk of stroke.",
+   "out": "Suy tim ảnh hưởng đến hơn 64 triệu người trên toàn thế giới. Liều khởi đầu thông thường của amoxicillin là 500 mg ba lần một ngày trong 7 ngày. Bệnh nhân có độ thanh thải creatinin dưới 30 mL/phút nên dùng 250 mg mỗi 12 giờ. Tăng huyết áp (ICD-10 I10) làm tăng nguy cơ đột quỵ."
+  },
+  {
+   "id": 44,
+   "origin": "eval_m2m12.jsonl:0",
+   "src": "ja",
+   "dst": "vi",
+   "src_text": "心不全は世界で6400万人以上が罹患している。アモキシシリンの通常の開始用量は500mgを1日3回、7日間である。クレアチニンクリアランスが30 mL/min未満の患者には12時間ごとに250 mgを投与する。高血圧(ICD-10 I10)は脳卒中のリスクを高める。",
+   "out": "Hơn 64 triệu người trên thế giới bị suy tim. Liều khởi đầu thông thường của amoxicillin là 500 mg 3 lần một ngày trong 7 ngày. Bệnh nhân có độ thanh thải creatinin dưới 30 mL/phút được dùng 250 mg mỗi 12 giờ. Huyết áp cao (ICD-10 I10) làm tăng nguy cơ đột quỵ."
+  },
+  {
+   "id": 48,
+   "origin": "eval_m2m12.jsonl:7",
+   "src": "fr",
+   "dst": "vi",
+   "src_text": "Une patiente de 58 ans présente un diabète de type 2 (ICD-10 E11.9) avec une HbA1c de 8,2 %. Le médecin prescrit de la metformine 850 mg deux fois par jour après les repas. La pression artérielle mesurée est de 150/95 mmHg. Une consultation de contrôle est prévue dans 4 semaines pour vérifier la fonction rénale.",
+   "out": "Một bệnh nhân 58 tuổi bị tiểu đường loại 2 (ICD-10 E11.9) với HbA1c là 8,2%. Bác sĩ kê toa metformin 850 mg hai lần một ngày sau bữa ăn. Huyết áp được đo là 150/95 mmHg. Một cuộc kiểm tra giám sát được lên kế hoạch trong 4 tuần để kiểm tra chức năng thận."
+  },
+  {
+   "id": 55,
+   "origin": "eval_m2m12.jsonl:15",
+   "src": "vi",
+   "dst": "fr",
+   "src_text": "Bệnh nhân nữ 58 tuổi bị đái tháo đường típ 2 (ICD-10 E11.9) với HbA1c 8,2%. Bác sĩ kê metformin 850 mg hai lần mỗi ngày sau ăn. Huyết áp đo được là 150/95 mmHg. Tái khám sau 4 tuần để kiểm tra chức năng thận.",
+   "out": "Une femme de 58 ans souffrait de diabète de type 2 (ICD-10 E11.9) avec un taux d’HbA1c de 8,2%. Le médecin prescrit la metformine 850 mg deux fois par jour après les repas. La pression artérielle est de 150/95 mmHg. Revenez à l'examen après 4 semaines pour vérifier la fonction rénale."
+  },
+  {
+   "id": 75,
+   "origin": "eval_madlad3b.jsonl:0",
+   "src": "vi",
+   "dst": "en",
+   "src_text": "Suy tim ảnh hưởng đến hơn 64 triệu người trên thế giới. Liều khởi đầu thường dùng của amoxicillin là 500 mg, ngày uống ba lần trong 7 ngày. Bệnh nhân có độ thanh thải creatinin dưới 30 mL/phút nên dùng 250 mg mỗi 12 giờ. Tăng huyết áp (ICD-10 I10) làm tăng nguy cơ đột quỵ.",
+   "out": "Heart failure affects more than 64 million people worldwide. The usual starting dose of amoxicillin is 500 mg, taken three times a day for 7 days. Patients with a creatinine clearance of less than 30 mL/min should take 250 mg every 12 hours. High blood pressure (ICD-10 I10) increases the risk of stroke."
+  },
+  {
+   "id": 84,
+   "origin": "eval_madlad3b.jsonl:9",
+   "src": "vi",
+   "dst": "ja",
+   "src_text": "Bệnh nhân nữ 58 tuổi bị đái tháo đường típ 2 (ICD-10 E11.9) với HbA1c 8,2%. Bác sĩ kê metformin 850 mg hai lần mỗi ngày sau ăn. Huyết áp đo được là 150/95 mmHg. Tái khám sau 4 tuần để kiểm tra chức năng thận.",
+   "out": "症例は２型糖尿病（ICD-10 E11.9）の５８歳女性で，ＨｂＡ１ｃは８．２％であった。医師はメトホルミン850mgを1日2回、食後に処方しました。血圧は150/95mmHgであった。4週間後に再検査し、腎機能を確認する。"
+  },
+  {
+   "id": 86,
+   "origin": "eval_madlad3b.jsonl:11",
+   "src": "fr",
+   "dst": "vi",
+   "src_text": "Une patiente de 58 ans présente un diabète de type 2 (ICD-10 E11.9) avec une HbA1c de 8,2 %. Le médecin prescrit de la metformine 850 mg deux fois par jour après les repas. La pression artérielle mesurée est de 150/95 mmHg. Une consultation de contrôle est prévue dans 4 semaines pour vérifier la fonction rénale.",
+   "out": "Một bệnh nhân 58 tuổi bị tiểu đường loại 2 (ICD-10 E11.9) với HbA1c là 8,2%. Bác sĩ kê toa metformin 850 mg hai lần một ngày sau bữa ăn. Chỉ số huyết áp đo được là 150/95 mmHg. Một cuộc thăm khám theo dõi được lên kế hoạch trong 4 tuần để kiểm tra chức năng thận."
+  },
+  {
+   "id": 95,
+   "origin": "pairs_pivot_base.json:6:fr->en",
+   "src": "fr",
+   "dst": "en",
+   "src_text": "L'insuffisance cardiaque touche plus de 64 millions de personnes dans le monde. La dose initiale habituelle d'amoxicilline est de 500 mg trois fois par jour pendant 7 jours. Les patients dont la clairance de la créatinine est inférieure à 30 mL/min doivent recevoir 250 mg toutes les 12 heures. L'hypertension (CIM-10 I10) augmente le risque d'accident vasculaire cérébral.",
+   "out": "Heart failure affects more than 64 million people worldwide. The usual starting dose of amoxicillin is 500 mg three times a day for 7 days. Patients with creatinine clearance below 30 mL/min should receive 250 mg every 12 hours. Hypertension (CIM-10 I10) increases the risk of stroke."
+  }
+ ],
+ "human_parallel": {
+  "vi": [
+   "Suy tim ảnh hưởng đến hơn 64 triệu người trên thế giới. Liều khởi đầu thường dùng của amoxicillin là 500 mg, ngày uống ba lần trong 7 ngày. Bệnh nhân có độ thanh thải creatinin dưới 30 mL/phút nên dùng 250 mg mỗi 12 giờ. Tăng huyết áp (ICD-10 I10) làm tăng nguy cơ đột quỵ.",
+   "Bệnh nhân nữ 58 tuổi bị đái tháo đường típ 2 (ICD-10 E11.9) với HbA1c 8,2%. Bác sĩ kê metformin 850 mg hai lần mỗi ngày sau ăn. Huyết áp đo được là 150/95 mmHg. Tái khám sau 4 tuần để kiểm tra chức năng thận."
+  ],
+  "ja": [
+   "心不全は世界で6400万人以上が罹患している。アモキシシリンの通常の開始用量は500mgを1日3回、7日間である。クレアチニンクリアランスが30 mL/min未満の患者には12時間ごとに250 mgを投与する。高血圧(ICD-10 I10)は脳卒中のリスクを高める。",
+   "58歳の女性患者は2型糖尿病(ICD-10 E11.9)で、HbA1cは8.2%である。医師はメトホルミン850 mgを1日2回食後に処方した。測定された血圧は150/95 mmHgであった。腎機能を確認するため4週間後に再診する。"
+  ],
+  "zh": [
+   "心力衰竭影响着全球超过6400万人。阿莫西林的常用起始剂量为500 mg，每日3次，连用7天。肌酐清除率低于30 mL/min的患者应每12小时给予250 mg。高血压(ICD-10 I10)会增加中风的风险。",
+   "58岁女性患者患有2型糖尿病(ICD-10 E11.9)，HbA1c为8.2%。医生开具二甲双胍850 mg，每日2次，饭后服用。测得血压为150/95 mmHg。4周后复诊以检查肾功能。"
+  ],
+  "ko": [
+   "심부전은 전 세계적으로 6400만 명 이상에게 영향을 미친다. 아목시실린의 통상적인 시작 용량은 500 mg을 하루 3회, 7일간 투여하는 것이다. 크레아티닌 청소율이 30 mL/min 미만인 환자에게는 12시간마다 250 mg을 투여해야 한다. 고혈압(ICD-10 I10)은 뇌졸중 위험을 높인다.",
+   "58세 여성 환자는 제2형 당뇨병(ICD-10 E11.9)이 있으며 HbA1c는 8.2%이다. 의사는 메트포르민 850 mg을 하루 2회 식후에 처방했다. 측정된 혈압은 150/95 mmHg였다. 신장 기능을 확인하기 위해 4주 후에 재진한다."
+  ],
+  "fr": [
+   "L'insuffisance cardiaque touche plus de 64 millions de personnes dans le monde. La dose initiale habituelle d'amoxicilline est de 500 mg trois fois par jour pendant 7 jours. Les patients dont la clairance de la créatinine est inférieure à 30 mL/min doivent recevoir 250 mg toutes les 12 heures. L'hypertension (ICD-10 I10) augmente le risque d'accident vasculaire cérébral.",
+   "Une patiente de 58 ans présente un diabète de type 2 (ICD-10 E11.9) avec une HbA1c de 8,2 %. Le médecin prescrit de la metformine 850 mg deux fois par jour après les repas. La pression artérielle mesurée est de 150/95 mmHg. Une consultation de contrôle est prévue dans 4 semaines pour vérifier la fonction rénale."
+  ],
+  "en": [
+   "Heart failure affects more than 64 million people worldwide. The usual starting dose of amoxicillin is 500 mg three times a day for 7 days. Patients with a creatinine clearance below 30 mL/min should receive 250 mg every 12 hours. Hypertension (ICD-10 I10) increases the risk of stroke.",
+   "A 58-year-old female patient has type 2 diabetes (ICD-10 E11.9) with an HbA1c of 8.2%. The doctor prescribed metformin 850 mg twice daily after meals. Measured blood pressure was 150/95 mmHg. A follow-up visit is scheduled in 4 weeks to check kidney function."
+  ]
+ },
+ "_note_human": "Van ban song song do nguoi viet (cung noi dung o 6 ngon ngu) - moi cap ngon ngu la 1 ban dich DUNG."
+}
