@@ -209,7 +209,9 @@ jobs:
           Copy-Item -Recurse -Force offline_models\* $mdst
           Get-ChildItem $mdst -Directory | Select-Object Name | Format-Table -AutoSize | Out-String | Out-File -Encoding utf8 "$o\offline_models_copied.txt"
           python wintest/run_stage.py exe_ocr_selftest -- python scripts/ci_exe_ocr_selftest.py --exe "$env:WT_EXE" --workdir "$env:RUNNER_TEMP\ocr_selftest" --case "en=C:\Windows\Fonts\arial.ttf" --case "vi=C:\Windows\Fonts\arial.ttf" --case "vi=C:\Windows\Fonts\times.ttf" --case "fr=C:\Windows\Fonts\times.ttf" --case "zh=C:\Windows\Fonts\msyh.ttc#0" --case "ja=C:\Windows\Fonts\YuGothM.ttc#0" --case "ko=C:\Windows\Fonts\malgun.ttf"
-          # H11: mang chet (proxy cong 9) -> dich offline phai chay bang mo hinh DONG GOI (_internal\offline_models), khong tai gi.
+          # H11: mang chet (proxy cong 9) -> dich offline phai chay bang mo hinh
+          # o <thu muc exe>\offline_models (vua chep o tren - mo phong nguoi
+          # dung da tai model; N5: model KHONG dong goi trong _internal), khong tai gi.
           $env:HTTP_PROXY = "http://127.0.0.1:9"; $env:HTTPS_PROXY = "http://127.0.0.1:9"
           $j = (Resolve-Path $o).Path + "\offline_zip_copy.json"
           $p = Start-Process -FilePath $env:WT_EXE -ArgumentList "--offline-selftest", "`"$j`"" -PassThru -Wait
@@ -352,6 +354,16 @@ jobs:
               }
             } | Out-File wintest_out\installed\model_dirs.txt
             $j = (Resolve-Path wintest_out\installed).Path + "\offline_installed.json"
+            # TRIAGE4 (wintest #6): N5 - Setup KHONG dong goi offline_models
+            # (.iss Excludes) nen ban vua cai that su KHONG co model (model_dirs
+            # chi co layout_models) -> --offline-selftest dung la ok=false.
+            # Gia lap nguoi dung da tai model trong app: chep bo model da cache
+            # o goc repo vao <thu muc cai>\offline_models (user_models_dir)
+            # TRUOC khi selftest. Ghi chu cu "mo hinh DONG GOI
+            # (_internal\offline_models)" la SAI (ban portable cung khong kem
+            # model o _internal - xem exe_selftest/offline_models_bundled.txt).
+            New-Item -ItemType Directory -Force -Path (Join-Path $dir "offline_models") | Out-Null
+            Copy-Item -Recurse -Force offline_models\* (Join-Path $dir "offline_models")
             $env:HTTP_PROXY = "http://127.0.0.1:9"; $env:HTTPS_PROXY = "http://127.0.0.1:9"
             python wintest/run_stage.py installed_offline_selftest --timeout 600 -- "$exe" --offline-selftest "$j"
             Remove-Item Env:HTTP_PROXY, Env:HTTPS_PROXY -ErrorAction SilentlyContinue
@@ -386,6 +398,13 @@ jobs:
           New-Item -ItemType Directory -Force -Path wintest_out\upgrade | Out-Null
           gh release list --limit 10 | Tee-Object wintest_out\upgrade\releases.txt
           $setup = if (Test-Path SachDichPro-Setup.exe) { @("--new-setup", "SachDichPro-Setup.exe") } else { @() }
+          # TRIAGE4 (wintest #6): kho cong khai KHONG CO release cu nao (gh
+          # release list rong, download "release not found") -> H8 KHONG THE
+          # kiem tren CI. Quyet dinh (parent, option b): kiem H8 tren may that
+          # cua user o cua ai real-PC (updater cu phai tu choi v1.6.7), KHONG
+          # dang ZIP cu len kho cong. Khi khong tai duoc ban cu nao thi SKIP
+          # (exit 0, ghi ro) chu khong de buoc do lam nhieu ket qua.
+          $foundOld = $false
           foreach ($tag in @("v1.6.5", "v1.6.6")) {
             $o = "wintest_out\upgrade\$tag"
             New-Item -ItemType Directory -Force -Path $o | Out-Null
@@ -393,6 +412,7 @@ jobs:
             $src = Join-Path $env:RUNNER_TEMP "old_src_$tag"
             gh release download $tag --pattern "SachDichPro-Windows.zip" --dir $dl --clobber
             if ($LASTEXITCODE -ne 0) { "gh release download $tag that bai" | Tee-Object "$o\note.txt"; continue }
+            $foundOld = $true
             git fetch --depth 1 origin "refs/tags/$($tag):refs/tags/$tag"
             git worktree add --force --detach $src $tag
             if (Test-Path wintest\upgrade_probe.py) {
@@ -400,6 +420,7 @@ jobs:
             } else { "wintest/upgrade_probe.py chua co trong nhanh" | Tee-Object "$o\note.txt" }
             git worktree remove --force $src
           }
+          if (-not $foundOld) { "SKIP H8: kho cong khai khong co release v1.6.5/v1.6.6 - kiem H8 tren may that cua user o cua ai real-PC (option b)" | Tee-Object wintest_out\upgrade\SKIP-H8.txt; exit 0 }
 
       # ------------------------------------------------------------ tong hop
       - name: Tong hop (SUMMARY.md) - do neu co stage that bai
