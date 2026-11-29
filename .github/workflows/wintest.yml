@@ -195,6 +195,15 @@ jobs:
           Remove-Item Env:TESSDATA_PREFIX -ErrorAction SilentlyContinue
           Remove-Item Env:SACHDICH_TESSDATA_BEST -ErrorAction SilentlyContinue
           $o = "wintest_out\exe_selftest"; New-Item -ItemType Directory -Force -Path $o | Out-Null
+          # TRIAGE3: N5 - bo dich offline TAI THEO YEU CAU (khong dong goi). Mo phong nguoi dung DA
+          # bam "Tai bo dich offline": chep goi da tai (SHA-256 da doi chieu o buoc tai) vao
+          # <thu muc exe>\offline_models = noi app tu tai ve (ban ZIP). Thu muc exe co dau
+          # ("Tai ve") -> chung minh TRIAGE1 #2 (nap mo hinh o thu muc co dau) tren Windows that.
+          # ZIP ung vien da dong goi + bam SHA TRUOC buoc nay -> khong lan vao ban phat hanh.
+          $mdst = Join-Path (Split-Path $env:WT_EXE -Parent) "offline_models"
+          New-Item -ItemType Directory -Force -Path $mdst | Out-Null
+          Copy-Item -Recurse -Force offline_models\* $mdst
+          Get-ChildItem $mdst -Directory | Select-Object Name | Format-Table -AutoSize | Out-String | Out-File -Encoding utf8 "$o\offline_models_copied.txt"
           python wintest/run_stage.py exe_ocr_selftest -- python scripts/ci_exe_ocr_selftest.py --exe "$env:WT_EXE" --workdir "$env:RUNNER_TEMP\ocr_selftest" --case "en=C:\Windows\Fonts\arial.ttf" --case "vi=C:\Windows\Fonts\arial.ttf" --case "vi=C:\Windows\Fonts\times.ttf" --case "fr=C:\Windows\Fonts\times.ttf" --case "zh=C:\Windows\Fonts\msyh.ttc#0" --case "ja=C:\Windows\Fonts\YuGothM.ttc#0" --case "ko=C:\Windows\Fonts\malgun.ttf"
           # H11: mang chet (proxy cong 9) -> dich offline phai chay bang mo hinh DONG GOI (_internal\offline_models), khong tai gi.
           $env:HTTP_PROXY = "http://127.0.0.1:9"; $env:HTTPS_PROXY = "http://127.0.0.1:9"
@@ -274,7 +283,7 @@ jobs:
           Remove-Item Env:SACHDICH_TESSDATA_BEST -ErrorAction SilentlyContinue
           python scripts/make_e2e_pages.py ci_e2e_pages
           python wintest/make_synthetic_cover.py ci_e2e_pages/1.pdf
-          python wintest/run_stage.py e2e_x3_2cpu --timeout 10800 -- python scripts/ci_e2e_real.py "$env:WT_EXE" ci_e2e_pages/1.pdf ci_e2e_pages/cover_300.pdf ci_e2e_pages/interior_300.pdf ci_e2e_pages/cover_200.pdf ci_e2e_pages/interior_200.pdf --out-dir wintest_out/e2e_x3_2cpu/json --modes normal,stale,offline --rounds 3 --cpu-limit 2
+          python wintest/run_stage.py e2e_x3_2cpu --timeout 10800 -- python scripts/ci_e2e_real.py "$env:WT_EXE" ci_e2e_pages/1.pdf ci_e2e_pages/cover_300.pdf ci_e2e_pages/interior_300.pdf ci_e2e_pages/cover_200.pdf ci_e2e_pages/interior_200.pdf --out-dir wintest_out/e2e_x3_2cpu/json --modes normal,stale,offline --rounds 3 --cpu-limit 2 --require-offline-model
 
       # ------------------------------------------------------------ 10. trang scan: ours vs hybrid
       - name: "[10] Trang scan (font Windows): ours vs + mo hinh bo cuc - dong da dich, rac tren anh, vung bao ve, thu tu doc, giay/trang, RAM (2 CPU)"
@@ -330,8 +339,13 @@ jobs:
           $exe = Join-Path $dir "SachDichPro.exe"
           if (Test-Path $exe) {
             Get-ChildItem $dir -Directory | Select-Object Name | Out-File wintest_out\installed\top_dirs.txt
-            foreach ($d in @("offline_models", "_internal\offline_models", "_internal\layout_models")) {
-              "== $d"; Get-ChildItem (Join-Path $dir $d) -Recurse -File -ErrorAction SilentlyContinue | Select-Object FullName, Length | Format-Table -AutoSize | Out-String -Width 400
+            # TRIAGE3: "foreach (...) {...} | Out-File" la LOI CU PHAP PowerShell (khong pipe duoc
+            # cau lenh foreach) -> ca buoc [12] dung ngay 1 s, chua tung tao Setup.exe (wintest #5).
+            # Boc trong scriptblock & { } -> pipe hop le.
+            & {
+              foreach ($d in @("offline_models", "_internal\offline_models", "_internal\layout_models")) {
+                "== $d"; Get-ChildItem (Join-Path $dir $d) -Recurse -File -ErrorAction SilentlyContinue | Select-Object FullName, Length | Format-Table -AutoSize | Out-String -Width 400
+              }
             } | Out-File wintest_out\installed\model_dirs.txt
             $j = (Resolve-Path wintest_out\installed).Path + "\offline_installed.json"
             $env:HTTP_PROXY = "http://127.0.0.1:9"; $env:HTTPS_PROXY = "http://127.0.0.1:9"
