@@ -1,0 +1,275 @@
+"""office_compare.py <goc> <dich> [--json out.json]
+
+So 1 file Office DA DICH voi file GOC (DOCX / XLSX / PPTX) - FIXP SachDich Pro 1.6.7.
+Chi dung python stdlib + lxml (co san trong app) -> chay duoc tren Windows, tren file
+that cua nguoi dung (cong may that).
+
+In ra:
+  1) bang dem doi tuong theo loai (anh, khung chu, hinh ve, SmartArt, bieu do, binh luan,
+     dau/chan trang, chu thich cuoi trang, bang, o gop, sheet, ghi chu...) goc vs dich;
+  2) Excel: o co CONG THUC / GIA TRI SO / DINH DANG O (style) / kieu o khac goc;
+  3) vi tri/kich thuoc doi tuong (toa do neo) khac goc;
+  4) anh khac byte (sha1);
+  5) "khung" XML ngoai vung chu khac goc (moi phan cua goi), ke ca BEN TRONG doan van:
+     thuoc tinh doan (pPr) va cac moc khong phai chu (tham chieu chu thich / binh luan,
+     lien ket, anh trong dong, truong, dau trang, ngat dong, tab, cong thuc toan...).
+Ma thoat: 0 = khong mat / khong doi gi ngoai chu; 1 = co mat hoac doi; 2 = khong doc duoc.
+"""
+import hashlib
+import json
+import re
+import sys
+import zipfile
+from collections import Counter
+
+from lxml import etree
+
+XS = "{http://www.w3.org/XML/1998/namespace}space"
+# Phan tu chua chu: noi dung chu ben trong duoc phep doi (ban dich)
+TEXT_HOLDERS = frozenset(("p", "si", "is", "text"))
+# Phan tu BEN TRONG doan van khong phai chu - phai con du (dem theo loai)
+ANCHORS = frozenset((
+    "footnoteReference", "endnoteReference", "commentReference", "commentRangeStart", "commentRangeEnd",
+    "hyperlink", "hlinkClick", "drawing", "pict", "object", "fldChar", "instrText", "fldSimple", "fld",
+    "bookmarkStart", "bookmarkEnd", "br", "tab", "sym", "oMath", "oMathPara", "AlternateContent",
+    "footnoteRef", "endnoteRef", "separator", "continuationSeparator", "ptab", "noBreakHyphen",
+))
+GEO = frozenset(("extent", "posOffset", "off", "ext", "chOff", "chExt", "col", "colOff", "row", "rowOff",
+                 "effectExtent", "anchor", "inline", "from", "to"))
+# loai doi tuong -> ten the (local name) duoc dem
+KINDS = [
+    ("Ảnh (pic)", ("pic",)),
+    ("Khung chữ (txbx/txBody)", ("txbx", "txBody", "textbox")),
+    ("Hình vẽ (wsp/sp)", ("wsp", "sp")),
+    ("Nhóm hình (grpSp/wgp)", ("grpSp", "wgp")),
+    ("SmartArt (relIds)", ("relIds",)),
+    ("Biểu đồ (chart)", ("chart",)),
+    ("Bình luận (comment/cm)", ("comment", "cm", "threadedComment")),
+    ("Chú thích cuối trang (footnote)", ("footnote",)),
+    ("Chú thích cuối sách (endnote)", ("endnote",)),
+    ("Bảng (tbl)", ("tbl",)),
+    ("Ô gộp (mergeCell)", ("mergeCell",)),
+    ("Sheet", ("sheet",)),
+    ("Định dạng có điều kiện", ("conditionalFormatting",)),
+    ("Kiểm tra dữ liệu", ("dataValidation",)),
+    ("Tên định nghĩa", ("definedName",)),
+    ("Liên kết (hyperlink)", ("hyperlink", "hlinkClick")),
+    ("Công thức toán (oMath)", ("oMath",)),
+    ("Dấu trang (bookmark)", ("bookmarkStart",)),
+    ("Trường (fldChar/fldSimple)", ("fldChar", "fldSimple")),
+    ("Tham chiếu chú thích", ("footnoteReference", "endnoteReference")),
+    ("Đoạn văn (p)", ("p",)),
+]
+
+
+# MINORFIX-C (A3/A4): chu duoc DICH nam ngoai don vi chu - van so phan KHONG phai chu:
+#  - thuoc tinh chu thay the (descr/title cua docPr / cNvPr) + loi nhac / bao loi kiem tra du lieu: chi so CO/KHONG;
+#  - dau/chan trang Excel (oddHeader...): so MA & (thu tu ma vung/dinh dang y het + tap ma truong &P/&N/&D...).
+TR_ATTRS = {"docPr": frozenset(("descr", "title")), "cNvPr": frozenset(("descr", "title")),
+            "dataValidation": frozenset(("promptTitle", "prompt", "errorTitle", "error"))}
+HF_TAGS = frozenset(("oddHeader", "oddFooter", "evenHeader", "evenFooter", "firstHeader", "firstFooter"))
+HF_CODE_RE = re.compile(r'&&|&"[^"]*"|&K(?:[0-9A-Fa-f]{6}|\d\d[+-]\d{3})|&\d+|&[PN](?:[+-]\d+)?|&[A-Za-z]|&')
+
+
+def _hf_sig(s):
+    codes = [m.group(0) for m in HF_CODE_RE.finditer(s or "")]
+    field = [c for c in codes if len(c) >= 2 and c[1] in "PNDTFAZG" and (len(c) == 2 or c[1] in "PN")]
+    other = [c for c in codes if c != "&&" and c not in field]
+    return "HF" + repr((other, sorted(field)))
+
+
+def _attrs(el):
+    tr = TR_ATTRS.get(_ln(el.tag), ())
+    return tuple(sorted((k, ("<T>" if (v or "").strip() else v) if k in tr else v)
+                        for k, v in el.attrib.items() if k != XS))
+
+
+def _hlink_run_empty(h):
+    """a:hlinkClick trong a:rPr cua 1 a:r ma run do KHONG con chu."""
+    rpr = h.getparent()
+    r = rpr.getparent() if rpr is not None else None
+    if r is None or _ln(r.tag) != "r" or _ln(rpr.tag) != "rPr":
+        return False
+    return not "".join(t.text or "" for t in r if _ln(t.tag) == "t").strip()
+
+
+def _ln(tag):
+    return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
+
+
+def _parse(data):
+    return etree.fromstring(data, parser=etree.XMLParser(resolve_entities=False, huge_tree=True))
+
+
+def _skel(root):
+    out = []
+
+    def inner(el):
+        """Ben trong 1 phan tu chua chu: moc khong phai chu + thuoc tinh doan (pPr) phai giu."""
+        anc, ppr, empty_links = Counter(), b"", 0
+        for d in el.iter():
+            ln = _ln(d.tag)
+            if ln in ANCHORS:
+                anc[ln] += 1
+                if ln == "hyperlink" and not "".join(d.itertext()).strip():
+                    empty_links += 1  # lien ket mat chu = mat lien ket
+                elif ln == "hlinkClick" and _hlink_run_empty(d):
+                    empty_links += 1  # MINORFIX-C: run lien ket DrawingML (PPTX/XLSX) bi xoa chu = mat lien ket
+            elif ln == "pPr" and d.getparent() is el:
+                ppr = etree.tostring(d, method="c14n")
+        return tuple(sorted(anc.items())), ppr, empty_links
+
+    def walk(el, depth):
+        if not isinstance(el.tag, str):
+            return
+        ln = _ln(el.tag)
+        attrs = _attrs(el)
+        if ln in TEXT_HOLDERS:
+            out.append((depth, el.tag, attrs, "TEXT", inner(el)))
+            return
+        txt = (el.text or "").strip() if ln != "t" else ""
+        if ln in HF_TAGS:
+            txt = _hf_sig(el.text or "")
+        out.append((depth, el.tag, attrs, txt))
+        for ch in el:
+            walk(ch, depth + 1)
+
+    walk(root, 0)
+    return out
+
+
+def _cells(root):
+    """Excel: {o: (kieu t, style s, cong thuc, gia tri neu KHONG phai chuoi)}."""
+    out = {}
+    for c in root.iter():
+        if _ln(c.tag) != "c":
+            continue
+        t = c.get("t", "n")
+        f = v = None
+        for ch in c:
+            if _ln(ch.tag) == "f":
+                f = (etree.tostring(ch, method="c14n")).decode("utf-8", "replace")
+            elif _ln(ch.tag) == "v" and t not in ("s", "inlineStr", "str"):
+                v = ch.text
+        out[c.get("r")] = (t, c.get("s"), f, v)
+    return out
+
+
+def analyse(path):
+    info = {"counts": Counter(), "geo": [], "media": {}, "skel": {}, "cells": {}, "parts": []}
+    with zipfile.ZipFile(path) as z:
+        for n in z.namelist():
+            if n.endswith("/"):
+                continue
+            info["parts"].append(n)
+            data = z.read(n)
+            low = n.lower()
+            if "/media/" in low or low.endswith((".png", ".jpg", ".jpeg", ".emf", ".wmf", ".gif", ".bin")):
+                info["media"][n] = hashlib.sha1(data).hexdigest()
+            if not low.endswith((".xml", ".rels", ".vml")):
+                continue
+            try:
+                root = _parse(data)
+            except Exception:  # noqa: BLE001
+                info["skel"][n] = ("UNPARSABLE", hashlib.sha1(data).hexdigest())
+                continue
+            sk = _skel(root)
+            if low.endswith(".rels") or n == "[Content_Types].xml":
+                sk = sorted(sk, key=repr)
+            info["skel"][n] = sk
+            if low.startswith("docprops/"):
+                continue
+            if re.match(r"(word/(header|footer)\d*\.xml)$", low):
+                info["counts"]["Đầu/chân trang Word (part)"] += 1
+            if low.startswith("ppt/notesslides/"):
+                info["counts"]["Ghi chú thuyết trình (part)"] += 1
+            for el in root.iter():
+                ln = _ln(el.tag)
+                if not ln:
+                    continue
+                if ln == "hyperlink" and "".join(el.itertext()).strip():
+                    info["counts"]["Liên kết CÓ CHỮ"] += 1
+                for label, tags in KINDS:
+                    if ln in tags:
+                        info["counts"][label] += 1
+                if ln in ("oddHeader", "oddFooter", "evenHeader", "evenFooter", "firstHeader", "firstFooter"):
+                    info["counts"]["Đầu/chân trang Excel"] += 1
+                if ln in GEO:
+                    info["geo"].append((n, ln, tuple(sorted(el.attrib.items())), (el.text or "").strip()))
+            if low.startswith("xl/worksheets/") and low.endswith(".xml"):
+                info["cells"][n] = _cells(root)
+    return info
+
+
+def compare(src, dst):
+    a, b = analyse(src), analyse(dst)
+    res = {"src": src, "dst": dst, "counts": [], "lost_parts": [], "extra_parts": [], "media_changed": [],
+           "geo_changed": False, "skeleton_diff": [], "cells": {"formula": [], "value": [], "style": [], "type": [],
+                                                                 "missing": []}}
+    for k in sorted(set(a["counts"]) | set(b["counts"])):
+        res["counts"].append({"kind": k, "src": a["counts"].get(k, 0), "dst": b["counts"].get(k, 0)})
+    res["lost_parts"] = sorted(set(a["parts"]) - set(b["parts"]))
+    res["extra_parts"] = sorted(set(b["parts"]) - set(a["parts"]))
+    res["media_changed"] = sorted(n for n, h in a["media"].items() if b["media"].get(n) != h)
+    res["geo_changed"] = Counter(a["geo"]) != Counter(b["geo"])
+    for n, sk in a["skel"].items():
+        if n.lower().startswith("docprops/") or n not in b["skel"]:
+            continue
+        if sk != b["skel"][n]:
+            res["skeleton_diff"].append(n)
+    for n, ca in a["cells"].items():
+        cb = b["cells"].get(n, {})
+        for r, (t, s, f, v) in ca.items():
+            if r not in cb:
+                res["cells"]["missing"].append(f"{n}!{r}")
+                continue
+            t2, s2, f2, v2 = cb[r]
+            if f != f2:
+                res["cells"]["formula"].append(f"{n}!{r}")
+            if v != v2:
+                res["cells"]["value"].append(f"{n}!{r}")
+            if s != s2:
+                res["cells"]["style"].append(f"{n}!{r}")
+            if t != t2:
+                res["cells"]["type"].append(f"{n}!{r}")
+    bad_counts = [c for c in res["counts"] if c["src"] != c["dst"] and c["kind"] != "Đoạn văn (p)"]
+    res["ok"] = not (bad_counts or res["lost_parts"] or res["media_changed"] or res["geo_changed"]
+                     or res["skeleton_diff"] or any(res["cells"].values())
+                     or any(c["src"] != c["dst"] for c in res["counts"] if c["kind"] == "Đoạn văn (p)"))
+    return res
+
+
+def main(argv):
+    if len(argv) < 3:
+        print(__doc__)
+        return 2
+    try:
+        res = compare(argv[1], argv[2])
+    except Exception as e:  # noqa: BLE001
+        print(f"KHONG DOC DUOC: {e}")
+        return 2
+    print(f"{'Loai doi tuong':<36} {'goc':>6} {'dich':>6}  ")
+    for c in res["counts"]:
+        mark = "" if c["src"] == c["dst"] else "  <-- KHAC"
+        print(f"{c['kind']:<36} {c['src']:>6} {c['dst']:>6}{mark}")
+    for k, lab in (("lost_parts", "Phan bi MAT"), ("extra_parts", "Phan THEM (thong tin)"),
+                   ("media_changed", "Anh khac byte"), ("skeleton_diff", "Khung XML khac goc")):
+        print(f"{lab}: {len(res[k])} {res[k][:10]}")
+    print(f"Vi tri/kich thuoc doi tuong khac goc: {'CO' if res['geo_changed'] else 'khong'}")
+    for k, lab in (("formula", "cong thuc"), ("value", "gia tri so"), ("style", "dinh dang o"),
+                   ("type", "kieu o"), ("missing", "o bi mat")):
+        v = res["cells"][k]
+        print(f"Excel - o khac {lab}: {len(v)} {v[:10]}")
+    print("KET QUA:", "GIU DU (0 mat / 0 doi ngoai chu)" if res["ok"] else "CO MAT HOAC DOI")
+    if "--json" in argv:
+        with open(argv[argv.index("--json") + 1], "w", encoding="utf-8") as fh:
+            json.dump(res, fh, ensure_ascii=False, indent=1)
+    return 0 if res["ok"] else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+    sys.exit(main(sys.argv))

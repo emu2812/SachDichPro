@@ -1,0 +1,8 @@
+# wintest/ = script do tren Windows (khong nam trong ban phat hanh).
+extend = "../pyproject.toml"
+extend-exclude = ["digital/arm_A", "digital/arm_S"]
+
+[lint.per-file-ignores]
+# scan/* chep tu bo do fix45 (script do dang "1 dong nhieu lenh"); giu nguyen
+# de so sanh voi ket qua Linux, chi bo qua quy tac trinh bay.
+"scan/*.py" = ["E702", "E701", "E402", "E741"]

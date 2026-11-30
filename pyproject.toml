@@ -1,0 +1,68 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sachdich-pro"
+version = "1.6.7"
+description = "Dich sach moi ngon ngu, OCR cuc chuan, giu nguyen bo cuc - Mien phi 100%"
+requires-python = ">=3.10"
+dependencies = [
+    "PyMuPDF>=1.24",
+    "pytesseract>=0.3.13",
+    "Pillow>=10.0",
+    "deep-translator>=1.11",
+    "python-docx>=1.1",
+    "openpyxl>=3.1",
+    "python-pptx>=1.0",
+    "reportlab>=4.0",
+    "requests>=2.31",
+    "numpy>=1.26",
+    "langdetect>=1.0.9",
+    "arabic-reshaper>=3.0",
+    "python-bidi>=0.6",
+    # v1.6.6 (Buoc 5a): 5 dep nay co trong requirements.txt nhung thieu
+    # o day - `pip install .` se cai thieu. Pin == khop requirements.txt
+    # de dung dung ban da kiem chung (A-28).
+    "lxml==6.1.3",
+    "tkinterdnd2==0.7.0",
+    "pywebview==6.2.1",
+    "bottle==0.13.4",
+    "proxy_tools==0.1.0",
+    # v1.6.6: OCR Trung/Nhat/Han (RapidOCR + onnxruntime), pin khop requirements.txt.
+    "rapidocr==3.10.0",
+    "onnxruntime==1.32.0",
+    "opencv-python-headless==5.1.0.95",
+    "pyclipper==1.4.0",
+    "shapely==2.2.0",
+    "omegaconf==2.4.0",
+    "PyYAML==6.0.4",
+    "six==1.17.0",
+    "tqdm==4.70.1",
+    "colorlog==6.12.0",
+    "flatbuffers==25.12.19",
+    "protobuf==7.36.2",
+    "packaging==26.3",
+    # v1.6.6: dich offline (ctranslate2 + sentencepiece), pin khop requirements.txt.
+    "ctranslate2==4.9.1",
+    "sentencepiece==0.2.3",
+    # v1.6.6 fix43: app/fontfix.py (PDF xuat trich xuat dung dau cach/gach noi).
+    "fonttools==4.68.0",
+]
+
+[tool.ruff]
+# Chuoi tieng Viet trong giao dien va URL dai khong tach dong duoc mot cach
+# co nghia, nen khong ep do dai dong (E501). Cac quy tac con lai phai sach 100%.
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "W"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+# Test can sys.path.insert truoc roi moi import app (E402 la co y)
+"tests/*.py" = ["E402"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app"]

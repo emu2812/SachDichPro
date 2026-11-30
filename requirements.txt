@@ -1,0 +1,52 @@
+# SachDich Pro - thu vien bat buoc (tat ca mien phi, ma nguon mo)
+# Pin bang == (A-28): moi ban build dung dung ban da kiem chung o
+# v1.6.5, khong tu dong troi len ban moi chua test. PyInstaller pin
+# rieng ==6.22.3 trong .github/workflows/build-windows.yml, build.bat
+# va build.ps1 (chi dung luc build).
+PyMuPDF==2.1
+pytesseract==0.3.13
+Pillow==13.0.0
+deep-translator==1.11.4
+python-docx==1.2.0
+openpyxl==3.1.5
+python-pptx==1.0.2
+lxml==6.1.3  # office.py import truc tiep (footnotes/comments DOCX) - truoc chi ke thua tu python-docx/python-pptx
+reportlab==5.1.0
+requests==2.34.2
+numpy==2.5.5
+langdetect==1.0.9  # tu nhan dien ngon ngu goc khi chon "Tu dong"
+arabic-reshaper==3.1.0  # noi chu tieng A Rap khi viet PDF (khong thi chu roi)
+python-bidi==0.6.12  # dao thu tu hien thi RTL (A Rap/Hebrew) khi viet PDF
+tkinterdnd2==0.7.0  # keo-tha file vao cua so (V1: co hook PyInstaller rieng)
+pywebview==6.2.1  # backend trinh duyet Google (R5 v1.6.6: dich qua WebView2, cookie xac minh o lai dung session)
+bottle==0.13.4  # dep cua pywebview (khong pin thi pip check bao thieu khi cai rieng)
+proxy_tools==0.1.0  # dep cua pywebview (nhu tren)
+# OCR tieng Trung/Nhat/Han (v1.6.6): RapidOCR = mo hinh PaddleOCR PP-OCRv6/v5
+# chuyen ONNX, chay bang onnxruntime (khong torch/paddle), mien phi, offline.
+# Mo hinh tai + doi chieu SHA-256 bang scripts/fetch_rapidocr_models.py.
+rapidocr==3.10.0
+onnxruntime==1.32.0
+opencv-python-headless==5.1.0.95  # dep cua rapidocr (co cv2 thi imageprep.deskew_angle dung Hough - da do lai gate Latin: van 0% CER)
+pyclipper==1.4.0  # dep cua rapidocr
+shapely==2.2.0  # dep cua rapidocr
+omegaconf==2.4.0  # dep cua rapidocr
+PyYAML==6.0.4  # dep cua rapidocr/omegaconf
+six==1.17.0  # dep cua rapidocr
+tqdm==4.70.1  # dep cua rapidocr
+colorlog==6.12.0  # dep cua rapidocr
+flatbuffers==25.12.19  # dep cua onnxruntime
+protobuf==7.36.2  # dep cua onnxruntime
+packaging==26.3  # dep cua onnxruntime
+# v1.6.6: DICH OFFLINE tren may (app/offline_mt.py) - mo hinh Argos/OPUS-MT
+# chay THANG bang ctranslate2 + sentencepiece (khong torch/stanza/argostranslate).
+# Goi en<->vi tai + doi chieu SHA-256 bang scripts/fetch_offline_models.py.
+ctranslate2==4.9.1  # MIT
+sentencepiece==0.2.3  # Apache-2.0
+# v1.6.6 fix43: tach glyph dung chung cua font Windows truoc khi nhung PDF
+# (khong thi moi dau cach trong PDF xuat thanh NBSP, '-' thanh soft hyphen).
+fonttools==4.68.0  # MIT
+
+# --- Tuy chon (cai them de OCR/dich manh hon, van mien phi) ---
+# easyocr>=1.7                  # engine OCR 2: tot chu viet tay, 80+ ngon ngu
+# paddleocr>=2.8                # engine OCR 3: manh nhat tieng Trung/Nhat/Han
+# (argostranslate KHONG can nua: dich offline da tich hop san - ctranslate2 o tren)

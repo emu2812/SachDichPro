@@ -1,0 +1,17 @@
+# Mo hinh lon: tai bang scripts/fetch_*.py / trong app, KHONG commit.
+offline_models/
+layout_models/
+*.optimized
+*.onnx
+# FIXC (G3c NEW-MINOR-5): llama-server + mo hinh GGUF do fetch_llama_server.py /
+# vcrt_bundle.py ghi vao goc cay khi thu build - KHONG commit (VC++ runtime dang
+# cho quyet giay phep phan phoi; GGUF lay tu release models).
+llama/
+*.gguf
+build/
+dist/
+__pycache__/
+.ruff_cache/
+wintest_out/
+cache/
+out/
