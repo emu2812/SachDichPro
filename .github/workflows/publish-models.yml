@@ -1,0 +1,128 @@
+# Phat hanh mo hinh dich offline cho SachDich Pro (N5/N6, 2026-11-24)
+# + mirror mo hinh OCR "Ky nhat" (LightOnOCR-3 1B, PaddleOCR-VL 1.6; OCRV 2026-11-26).
+# - CHI chay bang tay (workflow_dispatch): khong bao gio tu chay khi push.
+# - Chay duoc o KHO NAO cung duoc (kho rieng SachDichPro-models hoac kho chinh
+#   SachDichPro): khong ghi cung ten kho, dung ${{ github.repository }}.
+# - Tag RIENG "models-v1" (KHONG phai tag app vX.Y.Z), prerelease + make_latest
+#   false: updater cua app chi xet tag "v<so>" va /releases/latest khong bao gio
+#   tro vao day. Push tag khong kich build-windows.yml (no chi chay khi push nhanh main).
+# - Chi dung GITHUB_TOKEN mac dinh (permissions: contents: write), khong secret.
+# - Moi nguon ghim commit + SHA-256; VinAI chuyen doi CT2 int8 phai trung tung byte
+#   gia tri ghim (--strict), khong thi job do va KHONG phat hanh gi.
+name: publish-models
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag Release mo hinh (khong phai tag app)"
+        required: true
+        default: "models-v1"
+      only:
+        description: "Chi cac goi (vd vinai_en_vi,argos_en_vi) - de trong = tat ca"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-models
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      TAG: ${{ inputs.tag }}
+      ONLY: ${{ inputs.only }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Kiem tag (cam tag dang ban app vX.Y.Z)
+        run: |
+          case "$TAG" in
+            v[0-9]*|V[0-9]*) echo "::error::tag $TAG trong nhu tag app - dung models-vN"; exit 1 ;;
+            models-v[0-9]*) echo "tag $TAG hop le" ;;
+            *) echo "::error::tag phai dang models-vN"; exit 1 ;;
+          esac
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Moi truong chuyen doi ghim phien ban
+        run: |
+          python -m venv "$RUNNER_TEMP/conv"
+          "$RUNNER_TEMP/conv/bin/python" -m pip install --upgrade pip
+          "$RUNNER_TEMP/conv/bin/python" -m pip install -r scripts/requirements-convert.txt
+          "$RUNNER_TEMP/conv/bin/python" -m pip freeze | tee "$RUNNER_TEMP/pip-freeze.txt"
+
+      - name: VinAI en<->vi -> CTranslate2 int8 (ghim commit + SHA-256, --strict)
+        run: |
+          df -h .
+          "$RUNNER_TEMP/conv/bin/python" scripts/fetch_vinai.py --dest "$RUNNER_TEMP/models" --cache "$RUNNER_TEMP/hf" --strict
+          rm -rf "$RUNNER_TEMP/hf"
+
+      - name: Argos en<->vi 1.9 (OPUS-MT, ghim SHA-256)
+        run: |
+          "$RUNNER_TEMP/conv/bin/python" scripts/fetch_argos.py --dest "$RUNNER_TEMP/models" --cache "$RUNNER_TEMP/argos"
+
+      - name: Dong goi ZIP (< 2e9 B moi asset, chia phan neu lon) + models-manifest.json
+        run: |
+          python scripts/package_models.py --models-dir "$RUNNER_TEMP/models" --out dist_models --tag "$TAG" --only "$ONLY"
+          ls -l dist_models
+          cat dist_models/SHA256SUMS.txt
+          python - <<'EOF'
+          import json, os
+          m = json.load(open("dist_models/models-manifest.json", encoding="utf-8"))
+          for a in m["assets"]:
+              for p in a["parts"] or [{"name": a["asset"], "size": a["size"]}]:
+                  sz = os.path.getsize(os.path.join("dist_models", p["name"]))
+                  assert sz == p["size"] and sz < 2_000_000_000, (p["name"], sz)
+          print("manifest OK:", len(m["assets"]), "goi")
+          EOF
+
+      - name: OCR Ky nhat - mirror 4 GGUF (LightOnOCR-3 1B + PaddleOCR-VL 1.6) tu HF ghim commit, doi chieu SHA-256
+        # Nguon tai thu 2 cho app: LightOn GGUF chi co o repo HF ben thu ba. Ten +
+        # kich thuoc + SHA-256 lay tu CHINH app/ocr_vlm.MODELS; sai 1 byte -> exit 1,
+        # khong phat hanh. Moi file < 2e9 B (lon nhat 1198178944 B) -> 1 asset/file.
+        run: |
+          df -h .
+          python scripts/mirror_ocr_models.py fetch --dest dist_models --only "$ONLY"
+          ls -l dist_models/*.gguf || true
+
+      - name: Phat hanh Release (prerelease, KHONG latest)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: "SachDich Pro offline models (${{ inputs.tag }})"
+          target_commitish: ${{ github.sha }}
+          prerelease: true
+          make_latest: "false"
+          body: |
+            Offline translation models for SachDich Pro, downloaded on demand by the app.
+            Built by this workflow from pinned upstream sources (see README.md and
+            THIRD_PARTY_NOTICES.md). Verify with models-manifest.json / SHA256SUMS.txt.
+            This is NOT an app release.
+          files: |
+            dist_models/*.zip
+            dist_models/*.part*
+            dist_models/models-manifest.json
+            dist_models/SHA256SUMS.txt
+            dist_models/*.gguf
+          fail_on_unmatched_files: false
+
+      - name: Kiem release - du 4 GGUF OCR dung kich thuoc (fail_on_unmatched_files=false khong duoc che thieu)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/mirror_ocr_models.py verify-release --repo "${{ github.repository }}" --tag "$TAG" --only "$ONLY"
+
+      - name: Luu manifest lam artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: models-manifest
+          path: |
+            dist_models/models-manifest.json
+            dist_models/SHA256SUMS.txt
