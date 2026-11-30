@@ -1,0 +1,13224 @@
+"""Giao dien Windows cho SachDich Pro (Tkinter - chay ngay, khong can cai them).
+
+6 tab: Dich sach | Hieu chinh OCR | Doc sach | Quet nhanh | Tu vung | Cai dat.
+Moi tac vu nang (OCR/dich) chay o luong rieng, giao dien khong bi treo.
+"""
+
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+import webbrowser
+from tkinter import filedialog, messagebox, ttk
+from tkinter.scrolledtext import ScrolledText
+
+from . import config, i18n
+from . import update as update_mod
+from .config import LANGS, SPECIALTIES
+from .exporter import export_bilingual_pdf, export_docx, export_epub, export_txt
+from .imageprep import load_image
+from .ocr_engine import available_engines, decide_page_ocr, ocr_page, scan_ocr_dpi_path
+from .pdf_tools import (
+    pdf_page_count,
+    pdf_page_has_scan_image,
+    pdf_page_is_blank,
+    pdf_page_paragraphs,
+    pdf_page_text,
+    pdf_render_page,
+)
+from .project import load_project, new_project, save_project
+from .quality import check_paragraph, format_report, quality_report
+from .translator import ProviderCooldown, Translator, open_verification_in_browser
+from .vocab import VocabDB
+
+try:  # realfix D2: "Dung" giua luc cho Google = dung trang, KHONG phai loi dich vu
+    from .online_policy import OnlineWaitStopped as _OnlineWaitStopped
+except ImportError:  # pragma: no cover - ban cu khong co
+
+    class _OnlineWaitStopped(Exception):
+        pass
+
+try:
+    from PIL import Image, ImageTk
+except ImportError:
+    Image = None
+    ImageTk = None
+
+# Keo-tha file vao cua so (A-21 + V1): bat khi co san tkinterdnd2.
+# V1 da chung minh dong goi PyInstaller an toan: tkinterdnd2 tu ship
+# hook (tkinterdnd2/__pyinstaller/hook-tkinterdnd2.py) gom dung thu muc
+# tkdnd cua tung nen (win-x64 / linux-x64); build Linux frozen chay
+# duoc + CI smoke test chan publish neu ban dong goi hong. Neu khong co
+# lib thi app chay nhu cu, chi mat keo-tha trong cua so - tha file len
+# icon exe (sys.argv) van chay. Handler _on_drop_files duoc test rieng.
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+
+    _BASE_TK = TkinterDnD.Tk
+except Exception:
+    DND_FILES = None
+    TkinterDnD = None
+    _BASE_TK = tk.Tk
+
+
+# ------------------------------------------------------------------ theme
+# Giao dien hien dai chi bang stdlib: ttk theme "clam" + bang mau tu chon
+# (khong them thu vien pip nao de build PyInstaller an toan, mien phi).
+# Font Segoe UI tren Windows, DejaVu Sans tren Linux (may Windows nao
+# cung co Segoe UI; Linux khong co thi DejaVu Sans la fallback an toan,
+# van hien du dau tieng Viet/Phap).
+_FONT = "Segoe UI" if sys.platform.startswith("win") else "DejaVu Sans"
+_MONO = "Consolas" if sys.platform.startswith("win") else "DejaVu Sans Mono"
+
+
+# final3 (coordinator 23:01): nguoi dung cuoi KHONG thay ma ky thuat (HTTP 429,
+# E-NET-05...) o thanh trang thai / dong tien do / the bao - ma chi nam trong
+# nhat ky. Loc ngay tai widget (an toan tu cau truc: moi duong ghi chu deu qua
+# day, ke ca chuoi translator/backend gui len).
+_TECH_CODE_RES = (
+    re.compile(r"\s*\((?:HTTP\s*)?\d{3}\)"),           # "(HTTP 429)", "(429)"
+    re.compile(r"\s*\[?\(?\bE-[A-Z]+-\d+\b\)?\]?:?"),  # "E-NET-05", "[E-TR-04]"
+    re.compile(r"\s*\bHTTP\s*\d{3}\b"),
+    re.compile(r"(?<![\d.,:])\b429\b(?![\d.,:])"),
+)
+USER_CODE_RE = re.compile(r"HTTP \d{3}|E-[A-Z]+-\d+|429")
+# Tien to provider ky thuat ma backend gan vao cau bao, vd "google [E-NET-01]: ..."
+# (o dau chuoi hoac sau ky hieu ⚠/✓/ⓘ/;) -> bo khi hien cho nguoi dung.
+_PROV_PREFIX_RE = re.compile(
+    r"(?i)(^|[⚠✓ⓘ•;]\s*)(?:google|libre(?:translate)?|argos|offline_mt|offline|online)"
+    r"\s*(?:\[[^\]]*\])?\s*:\s+"
+)
+
+
+def _translate_mode_of(obj):
+    """Che do dich hien tai cua App (hoac doi tuong gia trong test/probe):
+    doc settings cua App truoc, neu khong co thi doc settings cua translator
+    (cung 1 dict o App that). Khong bao gio nem loi vi thieu settings."""
+    s = getattr(obj, "settings", None)
+    tr = getattr(obj, "translator", None)
+    if s is None:
+        s = getattr(tr, "settings", None) or {}
+    return config.translate_mode_of(s)
+
+
+def _user_visible(text):
+    """Bo ma ky thuat + tien to provider khoi chu hien cho nguoi dung (giu
+    nguyen phan con lai). Ban day du van vao nhat ky/bao cao."""
+    if not text or not isinstance(text, str):
+        return text
+    if not USER_CODE_RE.search(text) and not _PROV_PREFIX_RE.search(text):
+        return text
+    out = _PROV_PREFIX_RE.sub(r"\1", text)
+    for rx in _TECH_CODE_RES:
+        out = rx.sub("", out)
+    out = re.sub(r"\(\s*\)", "", out)
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    out = re.sub(r"\s+([,;:.])", r"\1", out)
+    # giu dau ":" cuoi (vd "⚠ Google tạm chặn:" tren the N3), chi bo rac o 2 dau
+    return out.strip(" -—").lstrip(":").strip() or text
+
+
+def _fmt_local_hhmm(ts):
+    """Gio HH:MM theo mui gio CUA MAY (khong bao gio UTC). ts = epoch giay,
+    datetime (co/khong tz) hoac chuoi ISO. Tra None neu khong doc duoc."""
+    import datetime as _dt
+
+    try:
+        if isinstance(ts, _dt.datetime):
+            d = ts if ts.tzinfo else ts.astimezone()  # naive = gio may
+        elif isinstance(ts, str) and not ts.replace(".", "", 1).isdigit():
+            d = _dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            d = d if d.tzinfo else d.astimezone()
+        else:
+            d = _dt.datetime.fromtimestamp(float(ts), _dt.timezone.utc)
+        return d.astimezone().strftime("%H:%M")  # astimezone() = mui gio may
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _ts_epoch(ts):
+    import datetime as _dt
+
+    try:
+        if isinstance(ts, _dt.datetime):
+            return (ts if ts.tzinfo else ts.astimezone()).timestamp()
+        if isinstance(ts, str) and not ts.replace(".", "", 1).isdigit():
+            d = _dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            return (d if d.tzinfo else d.astimezone()).timestamp()
+        return float(ts)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _upgrade_count(v):
+    """So doan tu ket qua backend N3: int, list (cac doan/viec), dict
+    ({n|count|upgraded|blocks: ...}) hoac None -> int >= 0."""
+    if v is None or isinstance(v, bool):
+        return 0
+    if isinstance(v, dict):
+        for k in ("n", "count", "upgraded", "blocks", "offline_blocks"):
+            if k in v:
+                return _upgrade_count(v[k])
+        return 0
+    if isinstance(v, (list, tuple, set)):
+        return len(v)
+    try:
+        return max(0, int(v))
+    except (TypeError, ValueError):
+        return 0
+
+
+class _UserLabel(ttk.Label):
+    """ttk.Label loc ma ky thuat khoi 'text' (thanh trang thai, dong tien do,
+    the bao N3)."""
+
+    def configure(self, cnf=None, **kw):
+        if "text" in kw:
+            kw["text"] = _user_visible(kw["text"])
+        return super().configure(cnf, **kw)
+
+    config = configure
+
+
+# MIGRATION N4 (user 22:03): khoa cai dat cu cua dich vu da bo - chi de xoa.
+_LEGACY_EMAIL_KEY = "mymemory_email"
+
+
+def _ui_font(size=10, bold=False):
+    return (_FONT, size, "bold" if bold else "normal")
+
+
+def _mono_font(size=10, bold=False):
+    return (_MONO, size, "bold" if bold else "normal")
+
+
+_LIGHT = {
+    "bg": "#EDF1F7",  # nen cua so
+    "surface": "#FFFFFF",  # nen khung/the
+    "text": "#1E293B",
+    "muted": "#64748B",
+    "accent": "#2563EB",
+    "accent_hover": "#1D4ED8",
+    "accent_fg": "#FFFFFF",
+    "border": "#CBD5E1",
+    "input_bg": "#FFFFFF",
+    "input_fg": "#1E293B",
+    "sel_bg": "#DBEAFE",
+    "sel_fg": "#1E3A8A",
+    "tree_alt": "#F1F5F9",
+    "log_bg": "#FFFFFF",
+    "log_fg": "#334155",
+    "danger_bg": "#FEE2E2",
+    "danger_fg": "#B91C1C",
+    "danger_hover": "#FECACA",
+    "progress": "#2563EB",
+}
+
+_DARK = {
+    "bg": "#1E293B",
+    "surface": "#273449",
+    "text": "#F1F5F9",
+    "muted": "#94A3B8",
+    "accent": "#3B82F6",
+    "accent_hover": "#2563EB",
+    "accent_fg": "#FFFFFF",
+    "border": "#475569",
+    "input_bg": "#1E293B",
+    "input_fg": "#F1F5F9",
+    "sel_bg": "#1E40AF",
+    "sel_fg": "#DBEAFE",
+    "tree_alt": "#2B3B52",
+    "log_bg": "#111827",
+    "log_fg": "#E5E7EB",
+    "danger_bg": "#7F1D1D",
+    "danger_fg": "#FCA5A5",
+    "danger_hover": "#991B1B",
+    "progress": "#3B82F6",
+}
+
+
+# ------------------------------------------------------------------ trang thai file
+# Trang thai tung file trong hang doi (A-15, hoc VI-Translate: badge mau
+# theo trang thai file; SachDich mo rong them phan biet loi OCR / loi
+# dich / canh bao). Moi trang thai 1 mau nen + 1 mau chu, khac nhau ro
+# ca o che do sang lan toi.
+FILE_STATUS_PENDING = "pending"  # cho
+FILE_STATUS_OCR = "ocr"  # dang OCR
+FILE_STATUS_TRANSLATING = "translating"  # dang dich
+FILE_STATUS_DONE = "done"  # xong
+FILE_STATUS_OCR_ERROR = "ocr_error"  # loi OCR
+FILE_STATUS_TRANSLATE_ERROR = "translate_error"  # loi dich
+FILE_STATUS_WARNING = "warning"  # canh bao (xong nhung co canh bao)
+FILE_STATUS_SKIPPED = "skipped"  # da bo qua (file dich da co, khong ghi de - A-21)
+# final2: user bam Tam dung giua dot (khong thuoc 8 trang thai ket qua A-15).
+FILE_STATUS_PAUSED = "paused"
+# N3 (user 22:00): Google khong dung duoc giua chung -> dot dang CHO Google
+# (mac dinh) thay vi lang le chuyen sang dich offline.
+FILE_STATUS_WAIT_ONLINE = "wait_online"
+# FIXF-P (G3e-M5): PDF can mat khau ma khong ai tra loi (tu dich tiep khi vang
+# nguoi / het han hop) -> bo RIENG file nay, giu trong danh sach, bao cuoi dot.
+FILE_STATUS_NEED_PASSWORD = "need_password"
+# FIXF-P (G3e-M5): hop mat khau tu dong sau (giay) neu khong ai tra loi.
+PW_PROMPT_TIMEOUT_S = 300.0
+
+
+class JobStopped(Exception):
+    """User bam Dung trong luc dot dang TAM DUNG: thoat khoi doan dang cho
+    ma khong goi dich vu (KHONG ke thua RuntimeError de translate_text
+    khong nuot no nhu loi 1 doan)."""
+
+FILE_STATUSES = (
+    FILE_STATUS_PENDING,
+    FILE_STATUS_OCR,
+    FILE_STATUS_TRANSLATING,
+    FILE_STATUS_DONE,
+    FILE_STATUS_OCR_ERROR,
+    FILE_STATUS_TRANSLATE_ERROR,
+    FILE_STATUS_WARNING,
+    FILE_STATUS_SKIPPED,
+)
+
+# (mau sang, mau toi) cho tung trang thai: (nen, chu).
+_FILE_STATUS_COLORS = {
+    "pending": (("#E2E8F0", "#475569"), ("#334155", "#CBD5E1")),
+    "ocr": (("#DBEAFE", "#1E40AF"), ("#1E3A8A", "#BFDBFE")),
+    "translating": (("#DDD6FE", "#5B21B6"), ("#4C1D95", "#DDD6FE")),
+    "done": (("#DCFCE7", "#166534"), ("#14532D", "#BBF7D0")),
+    "ocr_error": (("#FEE2E2", "#991B1B"), ("#7F1D1D", "#FECACA")),
+    "translate_error": (("#FFEDD5", "#9A3412"), ("#7C2D12", "#FED7AA")),
+    "warning": (("#FEF9C3", "#854D0E"), ("#713F12", "#FEF08A")),
+    # Bo qua: xam nhat hon "cho" (de phan biet bang ca mau lan chu).
+    "skipped": (("#F1F5F9", "#64748B"), ("#1E293B", "#94A3B8")),
+    # Tam dung: vang hoi phach (khac "canh bao" vang chanh).
+    "paused": (("#FFEDD5", "#C2410C"), ("#431407", "#FDBA74")),
+    # Cho online: xanh da troi nhat (dang cho, khong phai loi).
+    "wait_online": (("#E0F2FE", "#0369A1"), ("#0C4A6E", "#BAE6FD")),
+    # FIXF-P: can mat khau - tim nhat (can user, khong phai loi dich).
+    "need_password": (("#F3E8FF", "#6B21A8"), ("#3B0764", "#E9D5FF")),
+}
+
+
+def file_status_style(status, dark=False):
+    """(mau nen, mau chu) cho 1 trang thai; trang thai la -> mau pending."""
+    pair = _FILE_STATUS_COLORS.get(status) or _FILE_STATUS_COLORS["pending"]
+    return pair[1] if dark else pair[0]
+
+
+def _offline_count(translator):
+    """So doan da tra ve ban dich OFFLINE (giong pdf_translate.offline_count;
+    viet lai o day de GUI khong phai nap PyMuPDF luc khoi dong)."""
+    n = getattr(translator, "offline_count", 0) or 0
+    fb = getattr(translator, "fallback", None)
+    if fb is not None and fb is not translator:
+        n += getattr(fb, "offline_count", 0) or 0
+    return n if isinstance(n, int) else 0
+
+
+def _review_count(translator):
+    """realfix D2 (F/P-F2): so doan ONLINE bi gan co "cần kiểm tra" vi ky hieu
+    y khoa (< > ≤ ≥ ± ° %) lech so voi ban goc (giong translator.review_count)."""
+    n = getattr(translator, "review_count", 0) or 0
+    fb = getattr(translator, "fallback", None)
+    if fb is not None and fb is not translator:
+        n += getattr(fb, "review_count", 0) or 0
+    return n if isinstance(n, int) else 0
+
+
+def _page_review_n(page):
+    try:
+        return max(0, int(page.get("needs_review") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _conf_cell(app, page):
+    """FIXH-P (G3g G-6): o "do tin cay" cua bang trang: trang khong qua OCR (lop
+    chu / Office / trang trang) -> "không cần OCR", khong bao gio "100%" gia."""
+    c = page.get("ocr_conf", 0)
+    if page.get("no_ocr") or c is None:
+        return app.t("conf_no_ocr")
+    return f"{c}%"
+
+
+def _page_mode3(page):
+    """FIXH-P (G3g G-3) / FIXM: trang/file co khoi dich OFFLINE theo che do (3)
+    "Chỉ dịch offline" (khoi do giu nguyen, khong tu nang cap N3)."""
+    return bool(page.get("offline_only_mode"))
+
+
+def _mode3_sources(pages):
+    """FIXN (G3l M-2): file (source) co it nhat 1 trang dich offline o che do (3). Khoi offline
+    DU PHONG cua (2) trong file nay KHONG tu nang cap: PendingUpgrades ghi ca file "offline_only"
+    (pdf_translate) -> app khong hua "se tu dich lai bang Google", noi ro: bam Dich lai."""
+    return {p.get("source") for p in pages if p.get("offline") and p.get("offline_only_mode") and p.get("source")}
+
+
+def _mark_offline_manual(app):
+    """FIXN (G3l M-2): dat/xoa co ``offline_manual`` cho trang offline du phong (2) nam trong file
+    co trang (3) + doi canh bao trang 'se tu dich lai bang Google' -> 'bam Dich lai'. Chi doi
+    CHU hien thi (bao cao / canh bao), khong doi gi trong duong dich / gui Google."""
+    m3 = _mode3_sources(app.pages)
+    for p in app.pages:
+        n = p.get("offline")
+        manual = bool(n) and not p.get("offline_only_mode") and p.get("source") in m3
+        if manual:
+            p["offline_manual"] = True
+        else:
+            p.pop("offline_manual", None)
+        if not n or p.get("offline_only_mode"):
+            continue
+        auto_w, man_w = app.t("warn_offline_block", n=n), app.t("warn_offline_block_manual", n=n)
+        old, new = (auto_w, man_w) if manual else (man_w, auto_w)
+        ws = p.get("warnings") or []
+        if old in ws:
+            p["warnings"] = [new if w == old else w for w in ws]
+
+
+_INFO_WARN_RES = None
+
+
+def _info_warn_res():
+    """FIXH-P (G3g G-3): mau (vi/en/fr) cua cau THONG TIN "dich offline theo che
+    do Chi dich offline" (lua chon cua user, khong phai phan chua dich) -> khong
+    lam trang/file thanh "còn phần chưa dịch"."""
+    global _INFO_WARN_RES
+    if _INFO_WARN_RES is None:
+        from . import i18n as _i18n
+
+        out = []
+        for lg in ("vi", "en", "fr"):
+            for key in ("warn_mode3_offline_block", "warn_pt_mode3_offline"):
+                tpl = _i18n.STRINGS.get(lg, {}).get(key)
+                if isinstance(tpl, str):
+                    pat = re.escape(tpl)
+                    pat = re.sub(r"\\\{(\w+)\\\}", ".+?", pat)
+                    out.append(re.compile("^(?:Trang \\d+(?: \\(scan\\))?: )?" + pat + "$", re.S))
+        _INFO_WARN_RES = out
+    return _INFO_WARN_RES
+
+
+def _is_info_warning(w):
+    return isinstance(w, str) and any(r.match(w) for r in _info_warn_res())
+
+
+def _real_warnings(page):
+    return [w for w in (page.get("warnings") or []) if not _is_info_warning(w)]
+
+
+def page_status_key(page):
+    """Trang thai 1 trang, suy ra tu co loi OCR / loi dich / canh bao /
+    da dich xong. Loi dich uu tien hon loi OCR, loi uu tien hon canh bao."""
+    if page.get("translate_error"):
+        return FILE_STATUS_TRANSLATE_ERROR
+    if page.get("ocr_error"):
+        return FILE_STATUS_OCR_ERROR
+    if _real_warnings(page):
+        return FILE_STATUS_WARNING
+    if page.get("trans") or page.get("blank"):
+        return FILE_STATUS_DONE
+    if page.get("orig"):
+        return FILE_STATUS_TRANSLATING
+    return FILE_STATUS_PENDING
+
+
+def file_status_key_for_pages(pages):
+    """Trang thai tong hop cua 1 file tu cac trang cua no: trang loi nang
+    nhat quyet dinh trang thai file (loi dich > loi OCR > canh bao)."""
+    if not pages:
+        return FILE_STATUS_PENDING
+    if any(p.get("translate_error") for p in pages):
+        return FILE_STATUS_TRANSLATE_ERROR
+    if any(p.get("ocr_error") for p in pages):
+        return FILE_STATUS_OCR_ERROR
+    if any(_real_warnings(p) for p in pages):
+        return FILE_STATUS_WARNING
+    if all(p.get("trans") or p.get("blank") for p in pages):
+        return FILE_STATUS_DONE
+    if any(p.get("orig") for p in pages):
+        return FILE_STATUS_TRANSLATING
+    return FILE_STATUS_PENDING
+
+
+# Dinh dang file "Them thu muc" chap nhan (B-02): PDF, Office, anh.
+FOLDER_EXTS = (".pdf", ".docx", ".xlsx", ".pptx", ".png", ".jpg", ".jpeg", ".bmp", ".tiff", ".webp")
+
+
+def scan_folder_files(folder):
+    """Liet ke file dich/OCR duoc trong thu muc (chi tang hien tai, khong
+    de quy): PDF, Office, anh - sap xep theo ten. File khac loai bi loai."""
+    out = []
+    for name in sorted(os.listdir(folder)):
+        if name.lower().endswith(FOLDER_EXTS):
+            out.append(os.path.join(folder, name))
+    return out
+
+
+# ------------------------------------------------------------------ A-20/A-21/A-22
+# 11 stage co ten (A-22, hoc VI-Translate §6.3). verification/verified
+# hien chi dinh nghia nhan (SachDich chua co che do browser CAPTCHA);
+# pacing/waiting can hook trong translator.py (ngoai pham vi Nhom A)
+# nen hien cung chi dinh nghia nhan, chua phat su kien.
+STAGES = (
+    "preparing",
+    "ocr",
+    "layout",
+    "translating",
+    "request",
+    "pacing",
+    "verification",
+    "verified",
+    "waiting",
+    "saving",
+    "bilingual",
+)
+
+# Ten ngan provider hien trong nhan stage "request" (A-22).
+# FIXK-P (G3j F10): ma ngon ngu hop le (en, vi, zh-CN, fil...) - du lieu luu rac khong lot ra nhan
+_LANG_CODE_RE = re.compile(r"^[a-z]{2,3}(-[A-Za-z]{2,4})?$")
+
+PROVIDER_SHORT = {
+    "google": "Google",
+    "libretranslate": "LibreTranslate",
+    "argos": "Offline",
+}
+
+# Ky hieu badge tung trang thai trong hang doi (A-15/A-21).
+_STATUS_BADGE = {
+    "pending": "○",
+    "ocr": "↻",
+    "translating": "▶",
+    "done": "✓",
+    "ocr_error": "✕",
+    "translate_error": "✕",
+    "warning": "!",
+    "skipped": "–",
+    "paused": "⏸",
+    "wait_online": "◷",
+    "need_password": "◆",
+}
+
+
+def format_size(n):
+    """Dung luong file dang doc duoc: 532 B, 2.3 KB, 48.1 MB."""
+    if n is None:
+        return "—"
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024**2:
+        return f"{n / 1024:.1f} KB"
+    if n < 1024**3:
+        return f"{n / 1024**2:.1f} MB"
+    return f"{n / 1024**3:.1f} GB"
+
+
+def short_name(name, limit=44):
+    """Cat ten dai o giua, giu toi da 12 ky tu cuoi (vi 'v2', '-final'
+    nam o cuoi ten - hoc VI-Translate). Ten ngan hon limit thi giu nguyen."""
+    if len(name) <= limit:
+        return name
+    return name[: limit - 13] + "…" + name[-12:]
+
+
+def file_info(path):
+    """(so_trang, kich_thuoc_byte) cua 1 file trong hang doi: PDF doc so
+    trang that, Office/anh tinh 1 trang; file loi/khong doc duoc -> so
+    trang None (khong bao gio raise)."""
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return None, None
+    if path.lower().endswith(".pdf"):
+        try:
+            return pdf_page_count(path), size
+        except Exception:
+            return None, size
+    return 1, size
+
+
+def paths_from_argv(argv):
+    """File/thu muc keo-tha len icon exe (sys.argv[1:]): chi lay file
+    dich/OCR duoc con ton tai; thu muc mo rong nhu Them thu muc.
+    Khu trung ngay tai day (file vua truyen thang vua nam trong thu muc)."""
+    out, seen = [], set()
+    for a in argv:
+        if os.path.isdir(a):
+            try:
+                cands = scan_folder_files(a)
+            except OSError:
+                continue
+        elif os.path.isfile(a) and a.lower().endswith(FOLDER_EXTS):
+            cands = [a]
+        else:
+            continue
+        for p in cands:
+            ap = os.path.abspath(p)
+            if os.path.normcase(ap) in seen:
+                continue
+            seen.add(os.path.normcase(ap))
+            out.append(ap)
+    return out
+
+
+_DROP_TOKEN_RE = re.compile(r"\{([^{}]*)\}|(\S+)")
+
+
+def split_drop_data(data, splitlist=None):
+    """Tach payload keo-tha (tkinterdnd2 event.data) thanh danh sach duong dan.
+
+    Payload chuan la Tcl-list (ngoac nhon quanh duong dan co khoang trang),
+    nhung Tcl splitlist THAY THE dau '\\' o phan tu KHONG co ngoac nhon
+    ("C:\\Sach\\a.pdf" -> "C:Sacha.pdf", realpc2 tren Windows) -> file bi bo
+    qua im lang. Phong ngua tu cau truc: thu nhieu cach doc (ca chuoi la 1
+    duong dan / Tcl splitlist / tach tho giu nguyen '\\') va chon cach cho
+    NHIEU duong dan TON TAI nhat (hoa -> giu Tcl splitlist). Khong bao gio
+    bia duong dan: chi tra phan tu cua dung 1 cach doc."""
+    if isinstance(data, (list, tuple)):
+        return [str(a) for a in data]
+    data = data if isinstance(data, str) else str(data or "")
+    s = data.strip()
+    if not s:
+        return []
+    whole = s[1:-1] if s.startswith("{") and s.endswith("}") and s.count("{") == 1 else s
+    if os.path.exists(whole):
+        return [whole]
+    cands = []
+    if splitlist is not None:
+        try:
+            cands.append([str(a) for a in splitlist(s)])
+        except Exception:
+            pass
+    cands.append([m.group(1) if m.group(1) is not None else m.group(2)
+                  for m in _DROP_TOKEN_RE.finditer(s)])
+    best, best_n = cands[0], -1
+    for c in cands:
+        n = sum(1 for a in c if os.path.exists(a))
+        if n > best_n:
+            best, best_n = c, n
+    return best
+
+
+def _file_stat(path):
+    """(mtime_ns, size) hoac None - nhan biet file ban dich da bi user sua/xoa."""
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def open_path(path):
+    """Mo file/thu muc bang app mac dinh cua he dieu hanh."""
+    if sys.platform.startswith("win"):
+        os.startfile(path)  # noqa: S606
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", path])
+    else:
+        subprocess.Popen(["xdg-open", path])
+
+
+def lang_choices(with_auto=False, lang="vi"):
+    items = []
+    if with_auto:
+        items.append(i18n.get(lang, "auto_detect"))
+    for code in sorted(LANGS, key=lambda c: LANGS[c]["name"]):
+        items.append(f"{code} - {LANGS[code]['name']}")
+    return items
+
+
+def code_of(choice):
+    return choice.split(" - ")[0] if choice else "vi"
+
+
+# FIXJ-P (G3i I-5): ngon ngu giao dien hien tai (App dat luc mo / Luu Cai dat) -
+# _safe_err(e) khong truyen lang van ra tieu de dung ngon ngu (truoc day luon vi).
+_UI_LANG = ["vi"]
+
+
+def _err_title(code, lang):
+    """Tieu de ma loi theo ngon ngu (vi: error_codes; en/fr: warn_i18n)."""
+    try:
+        if lang in ("en", "fr"):
+            from .warn_i18n import ERROR_TITLES
+
+            tt = ERROR_TITLES.get(code)
+            if tt:
+                return tt[0] if lang == "en" else tt[1]
+        from .error_codes import ERROR_CODES
+
+        return ERROR_CODES.get(code, {}).get("title", "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+# MINORFIX-C A18b: o DAY khi ghi file. errno 28 = ENOSPC; Windows winerror 112 =
+# ERROR_DISK_FULL, 39 = ERROR_HANDLE_DISK_FULL. Xet ca chuoi __cause__/__context__
+# (lop xuat co the boc lai loi ghi file tam).
+def _google_outage_pause_left():
+    """MINORFIX-C A5(7): so giay con lai cua khoang nghi GOOGLE_OUTAGE khi bo dem da
+    HET KIEN NHAN (luc do moi doan bi tu choi ngay, tru 1 request do / khoang nghi).
+    0 = khong o khoang nghi (hoac khong doc duoc -> hanh vi cu)."""
+    try:
+        from .google_batch import GOOGLE_OUTAGE as _o
+
+        if not _o.exhausted:
+            return 0.0
+        left = float(getattr(_o, "_resume_at", 0.0)) - float(_o._clock())
+        return left if 0 < left < 3600 else 0.0
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+_DISK_FULL_ERRNO = (28,)
+_DISK_FULL_WINERR = (112, 39)
+
+
+def _is_disk_full(e):
+    seen = 0
+    while e is not None and seen < 6:
+        seen += 1
+        if isinstance(e, OSError):
+            if getattr(e, "winerror", None) in _DISK_FULL_WINERR:
+                return True
+            if getattr(e, "errno", None) in _DISK_FULL_ERRNO and getattr(e, "winerror", None) in (None, 0):
+                return True
+        e = getattr(e, "__cause__", None) or getattr(e, "__context__", None)
+    return False
+
+
+def _disk_full_text(lang, ctx=None):
+    try:
+        from .warn_i18n import ui_text
+
+        return ui_text("export_disk_full" if ctx == "export" else "disk_full", lang or "vi")
+    except Exception:  # noqa: BLE001
+        return "Ổ đĩa đã đầy - không ghi được file."
+
+
+def _safe_err_box(e, lang=None, ctx=None):
+    """FIXJ-P (G3i I-5/I-6): noi dung HOP LOI cho nguoi dung - khong bao gio cau
+    tho / khong dau / Errno / duong dan tam. Mau da biet -> cau cho nguoi dung
+    (vi/en/fr); con lai -> 'MA: tieu de' + loi khuyen (erract_<ma>) theo ngon ngu.
+    ctx="export": loi ghi file -> E-OUT-01, file xuat khong qua kiem tra -> E-OUT-04."""
+    lang = lang or _UI_LANG[0] or "vi"
+    if _is_disk_full(e):  # MINORFIX-C A18b: o day -> cau rieng (khong phai E-OUT-01)
+        return _disk_full_text(lang, ctx)
+    try:
+        from .warn_i18n import for_user, template_hit
+
+        if template_hit(str(e)):
+            return for_user(str(e), lang)
+    except Exception:  # noqa: BLE001
+        pass
+    code = None
+    if ctx == "export" and type(e).__name__ != "PdfPasswordError":
+        if isinstance(e, OSError) and not str(e).startswith("Ổ đĩa không đủ chỗ trống"):
+            code = "E-OUT-01"
+        elif isinstance(e, ValueError):
+            code = "E-OUT-04"
+    if code is None:
+        txt = _safe_err(e, lang)
+        try:
+            from .error_codes import ERROR_CODES
+
+            head = txt.split(":", 1)[0].strip()
+            if head not in ERROR_CODES:
+                return txt  # cau cho nguoi dung da co (mat khau, o day, thieu bo...)
+            code = head
+        except Exception:  # noqa: BLE001
+            return txt
+    title = _err_title(code, lang)
+    advice = ""
+    try:
+        advice = i18n.STRINGS.get(lang, {}).get("erract_" + code) or i18n.STRINGS["vi"].get("erract_" + code, "")
+    except Exception:  # noqa: BLE001
+        pass
+    head = f"{code}: {title}" if title else code
+    return f"{head}\n{advice}" if advice else head
+
+
+def _user_text(text, lang=None):
+    """FIXJ-P: chuoi ly do (khong phai ngoai le) -> cau cho nguoi dung theo ngon ngu."""
+    if not text:
+        return text
+    try:
+        from .warn_i18n import for_user
+
+        return for_user(str(text), lang or _UI_LANG[0] or "vi")
+    except Exception:  # noqa: BLE001
+        return text
+
+
+def _is_content_reject(e):
+    """FIXT: ban dich bi KIEM TRA loai (E-NUM-01 / E-PLACE-01), khong phai loi mang."""
+    try:
+        from .translator import Translator as _T
+
+        return bool(_T._is_content_reject(e))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _safe_err(e, lang=None):
+    """v1.6.6 (Buoc 4, g): thay raw exception bang 'MA: tieu de tieng
+    Viet' khi dua loi ra user (log/status/warning/hop loi) — khong bao
+    gio lo traceback, duong dan hay noi dung goc. Khong bao gio raise.
+    FIXB (FIXA MINOR-8): OcrModelMissing -> cau cho nguoi dung (nguyen nhan +
+    cach sua, khong ma/duong dan) theo ngon ngu `lang`."""
+    lang = lang or _UI_LANG[0] or "vi"
+    if _is_disk_full(e):  # MINORFIX-C A18b: o day (xuat bo cuc / Office / tu luu) -> cau rieng
+        return _disk_full_text(lang)
+    try:  # HARDEN: PdfPasswordError / o day (disk_low) mang san cau co dau, khong lo mat khau
+        from .pdf_password import PdfPasswordError
+        from .warn_i18n import for_user
+
+        if isinstance(e, PdfPasswordError) or str(e).startswith("Ổ đĩa không đủ chỗ trống"):
+            return for_user(str(e), lang or "vi")
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from .ocr_engine import OcrModelMissing
+
+        if isinstance(e, OcrModelMissing):
+            from .warn_i18n import for_user
+
+            return for_user(str(e), lang or "vi")
+    except Exception:  # noqa: BLE001
+        pass
+    if getattr(e, "user_msg", False):
+        # FIXJ-P2: loi da co cau cho nguoi dung theo mau vi/en/fr (vd dich xuat
+        # khong phai file thuong - outdest.OutputDestError).
+        try:
+            from .warn_i18n import for_user
+
+            return for_user(str(e), lang or "vi")
+        except Exception:  # noqa: BLE001
+            pass
+    if getattr(e, "offline_missing", False):
+        # FIXI-P2 (G3h H-2): (3) thieu bo offline -> cau cho nguoi dung theo ngon ngu
+        # (truoc day "E-OFF-01: <tieu de tieng Viet>" ca o en/fr, khong noi cach tai bo).
+        try:
+            from .warn_i18n import for_user
+
+            return for_user(str(e), lang or "vi")
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        from .error_codes import ERROR_CODES, classify_exception
+
+        code, _reason = classify_exception(e)
+        title = _err_title(code, lang) or ERROR_CODES.get(code, {}).get("title", "")
+        return f"{code}: {title}" if title else code
+    except Exception:
+        return "E-UNK-99"
+
+
+def _ocr_meta(page, res):
+    """fix44: ghi ngon ngu OCR da dung + so lan lop OCR nang cao bi loi vao
+    trang de bao cao chat luong noi that voi nguoi dung."""
+    page["ocr_lang"] = res.get("tess_lang") or page.get("ocr_lang")
+    page["ocr_degraded"] = int(res.get("degraded_layers") or 0)
+    if res.get("layer_error"):
+        page["ocr_layer_error"] = str(res["layer_error"])[:300]
+    # OCRV: trang bi Dung giua luc doc lai (Kỹ nhất) -> lan Tiep tuc doc lai trang nay.
+    if res.get("ocr_vlm_incomplete"):
+        page["ocr_vlm_incomplete"] = True
+    else:
+        page.pop("ocr_vlm_incomplete", None)
+    if res.get("ocr_vlm"):
+        page["ocr_vlm"] = {k: res["ocr_vlm"].get(k) for k in ("model", "rule", "replaced", "flagged")}
+
+
+def _enable_windows_dpi_awareness():
+    """fix45: may Windows dat 125%/150% -> Tk mac dinh KHONG biet DPI nen
+    Windows phong to ca cua so bang bitmap (chu mo nhoe, vung lam viec
+    logic chi con ~1093x614 tren man 1366x768). Bao Windows app tu ve
+    theo DPI (giong IDLE): chu sac net, Tk tu nhan ty le chu dung.
+    Goi TRUOC khi tao cua so Tk. Khong bao gio raise."""
+    if not sys.platform.startswith("win"):
+        return
+    try:
+        import ctypes
+
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+_AUDIT_CODE_RE = re.compile(r"\[[EW]-[A-Z]+(?:-[A-Z0-9]+)*\]\s*")  # B5: ma kiem chung trong bao cao
+
+
+class App(_BASE_TK):
+    def __init__(self):
+        _enable_windows_dpi_awareness()
+        super().__init__()
+        self.settings = config.load_settings()
+        # A-21: chi nho 3 lua chon (ui_lang, dst_lang, bilingual) - OCR
+        # CO TINH KHONG LUU: lua chon OCR chi co tac dung trong lan
+        # chay hien tai, mo lai app la ve mac dinh an toan (auto/tat).
+        # File settings.json cu co the con gia tri OCR cu -> ep ve
+        # mac dinh ngay khi khoi dong (chi trong bo nho; _persist_choices
+        # se ghi de mac dinh nay khi luu).
+        self.settings["ocr_engine"] = "auto"
+        self.settings["ocr_careful"] = False
+        self.settings["ocr_two_column"] = True
+        self._lang = self.settings.get("ui_lang", "vi") or "vi"
+        _UI_LANG[0] = self._lang  # FIXJ-P
+        self._style = ttk.Style(self)
+        try:
+            self._style.theme_use("clam")
+        except tk.TclError:
+            pass
+        self._setup_style_defaults()
+        self._base_title = f"{config.APP_NAME} v{config.VERSION} - {self.t('app_title_suffix')}"
+        self.title(self._base_title)
+        # fix45: man hinh 1366x768 (laptop pho thong) - cua so 1260x920 cu
+        # cao hon man hinh, mep duoi (thanh trang thai) bi cat. Kep theo
+        # kich thuoc man hinh (tru taskbar ~40px + thanh tieu de ~30px).
+        try:
+            _sw, _sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        except Exception:
+            _sw, _sh = 1920, 1080
+        # fix45 E6 (do lai): Windows 1366x768 -> vung lam viec 728 (taskbar
+        # 40); thanh tieu de ~23-29 + menu ~20-25 -> vung client toi da
+        # ~675. Truoc: _h = sh-80 = 688 + minsize 688 -> cua so 740 > 728,
+        # mep duoi nam duoi taskbar va KHONG thu nho duoc. Gio: sh-130,
+        # minsize cao toi da 560, dat sat mep tren man hinh.
+        _w = min(1260, max(800, _sw - 20))
+        _h = min(920, max(520, _sh - 130))
+        self.geometry(f"{_w}x{_h}+{max(0, (_sw - _w) // 2)}+0")
+        self.minsize(min(1000, _w), min(560, _h))
+        # A-14: cooldown ghi dia - provider bi chan 429 thi nho qua lan
+        # chay sau, khong phai cho lai tu dau moi lan mo app.
+        self.translator = Translator(self.settings, cooldown=ProviderCooldown())
+        # HARDEN G3: PDF co mat khau mo -> hoi trong hop thoai (che ky tu).
+        try:
+            from . import pdf_password
+
+            pdf_password.set_prompter(self._ask_pdf_password)
+        except Exception:  # noqa: BLE001
+            pass
+        self._hook_offline()
+        self.vocab = VocabDB()
+        self.files = []
+        self.file_statuses = {}  # duong dan file -> 1 trong 8 trang thai (A-15/A-21)
+        self.pages = []  # [{page_no, file, orig, trans, ocr_conf, reviewed, warnings}]
+        # final3: trang DANG xu ly / dang tam dung (chua vao self.pages):
+        # (duong_dan, chi_so_trang_trong_file, tong_trang_file, stage_key).
+        self._live_page = None
+        self._user_page_pick = None  # trang user tu chon trong bang (None = theo trang moi nhat)
+        self._auto_sel_iid = None  # dong app tu chon (de phan biet voi user bam)
+        self._waiting_online = None  # N3: (ly_do, retry_at) khi dang cho Google
+        self._reader_page = 0  # trang dang xem o tab Doc sach
+        self.project = None
+        self.job_thread = None
+        self.job_stop = threading.Event()
+        # final2 (user 20:56): nut Tam dung / Tiep tuc dich. Dat co -> luong
+        # dich DUNG truoc lan goi dich vu ke tiep (doan dang goi thi cho xong),
+        # khong goi dich vu nao trong luc tam dung; giu moi doan da dich.
+        self._user_pause = threading.Event()
+        self._paused_at = None  # (done, total) luc tam dung
+        self._resume_state = None  # dot tam dung luu tren dia (mo lai app van tiep tuc)
+        self._active_file = None
+        self.job_queue = queue.Queue()
+        self._start_model_migration()
+        self.tesseract_cmd = config.find_tesseract(self.settings)
+        self._photo = None
+        # A-20/A-21/A-22: trang thai hang doi + tien do.
+        self._queue_rows = {}  # duong dan -> widget tung dong hang doi
+        self._file_info = {}  # duong dan -> (mtime, size, so_trang)
+        self._file_progress = {}  # duong dan -> (da_xong, tong_so_trang)
+        self._output_paths = {}  # duong dan goc -> duong dan file dich da xuat
+        # SAVE: ban dich da GHI trong dot hien tai (de tu mo 1 lan khi ca dot
+        # xong), thu muc chon o che do "Hoi moi lan", co dang tu xuat sau Dich.
+        self._job_outputs = []
+        self._job_ask_dir = None
+        self._real_out = {}  # HARDEN G4: dst du kien -> duong dan THAT (da rut ten)
+        self._auto_export_pending = None
+        self._selected_file = None  # file dang chon trong hang doi
+        self._job_paused = False  # dot dich bi dung giua chung (nut doi thanh "Tiep tuc dich")
+        self._locked = False  # khoa dieu khien khi dang chay (A-22)
+        self._progress_indeterminate = False
+        # V1 (consolidate): user da xac minh Google 1 lan trong dot nay
+        # (E27 - xac minh xong ma Google van chan thi KHONG mo lai trinh
+        # duyet, chi bao se tu thu lai); trang thai cap nhat (pill).
+        self._verified_once = False
+        # R2 (xac minh giua dot): tam dung dot dich khi Google doi xac
+        # minh (luong nen cho o _pause_point); URL da mo hop trong dot
+        # nay (tranh mo lai); co doi dot moi (resume) sau khi xac minh.
+        self._job_pause = threading.Event()
+        self._verify_offered_url = None
+        self._verify_restart_pending = False
+        # R5 (v1.6.6, duong browser): hop thong bao nhe khi cua so
+        # webview dang doi user xac minh (chi co nut 'De sau', khong
+        # mo them trinh duyet he thong).
+        self._browser_wait_dialog = None
+        # v1.6.6 (tu dich tiep, 11:26/11:30): dot KHONG duoc ket thuc
+        # o trang thai 'xong' khi con trang chua dich do loi provider
+        # - hen gio tu chay lai (sau cooldown / het quota) thay vi
+        # doi user bam nut. action = viec se lam khi het hen: "job"
+        # (dich tiep dot) hoac "layout" (xuat lai PDF giu bo cuc).
+        self._auto_resume_after_id = None
+        self._auto_resume_at = 0.0
+        self._auto_resume_attempts = 0
+        self._auto_resume_action = None
+        self._auto_resume_failures_before = 0
+        self._pending_layout_targets = None
+        self._update_state = None
+        self._update_downloading = False
+        self._build_menu()
+        self._build_tabs()
+        self._build_statusbar()
+        # A-21: phim tat - Ctrl+O them file, Ctrl+Enter bat dau dich.
+        self.bind("<Control-o>", lambda _e: self._add_any_file())
+        self.bind("<Control-O>", lambda _e: self._add_any_file())
+        self.bind("<Control-Return>", lambda _e: self._start_job())
+        self.bind("<Control-KP_Enter>", lambda _e: self._start_job())
+        # A-22: dong app khi dang dich -> hoi lai (Esc = tiep tuc dich).
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        # (D) tu dich tiep: Windows sap tat may / dang xuat / khoi dong lai (Tk bien
+        # WM_QUERYENDSESSION thanh WM_SAVE_YOURSELF) -> luu tien do + GIU dang ky.
+        try:
+            self.protocol("WM_SAVE_YOURSELF", self._ar_session_ending)
+        except tk.TclError:
+            pass
+        self.after(200, self._poll_queue)
+        # V1: kiem tra ban moi o luong nen (khong chan mo app) - ket qua
+        # ve qua queue ("update_state") de ve pill o header.
+        self.after(3000, self._start_update_check)
+        self.after(1500, self._check_setup_failure)
+        # G3a BLOCKER-2 (N3, user: "cung phien hoac sau khoi dong lai"): con
+        # doan dich offline tu lan truoc -> thu Google nhe roi tu nang cap.
+        self.after(5000, self._schedule_pending_upgrade)
+        # HARDEN G5: file tam SOT tu lan truoc (mat dien / tat ngang) -> don luc mo app
+        # (sau khi khoi phuc dot tam dung; chi mau ten tam cua app, cu hon 60 s).
+        self.after(4000, lambda: self._cleanup_job_temp(startup=True))
+        self._apply_theme()
+        self._refresh_banner()
+        _mig = self.settings.get("_migrated_provider")
+        if _mig:
+            # config.load_settings da chuyen DeepL/Microsoft cu -> Google:
+            # noi ro 1 lan (khong im lang doi dich vu cua user).
+            self.log(self.t("log_migrated_provider", old=_mig))
+        # ONL: nang cap len 1.6.7 -> mac dinh "Chỉ dịch online" (bao 1 lan neu
+        # may con bo dich offline da tai).
+        try:
+            self._tm_upgrade_notice()
+        except Exception:  # noqa: BLE001
+            pass
+        # m-12 (G3a): settings.json hong -> da giu lai (doi ten), bao user 1 lan.
+        try:
+            _bad_set = config.consume_corrupt_notice()
+        except Exception:
+            _bad_set = None
+        if _bad_set:
+            _msg = self.t("settings_corrupt_notice", f=_bad_set)
+            self.log("⚠ " + _msg)
+            self.set_status(_msg)
+        # FIXC (G3c NEW-MAJOR-4): settings.json dang bi khoa boi chuong trinh
+        # khac -> chua doc duoc lua chon cua user: bao ro + khoa dich / chon
+        # che do cho toi khi doc lai duoc (khong gui Google, khong ghi de file).
+        self._settings_locked = bool(self.settings.get("_settings_unreadable"))
+        if self._settings_locked:
+            _msg = self.t("settings_locked")
+            self.log("⚠ " + _msg)
+            self.set_status(self.t("settings_locked_status"))
+            self.after(300, self._show_settings_locked)
+        # R2 (realpc2 N5): dong nhat ky nguoi dung KHONG lo duong dan he
+        # thong (truoc day " | Tesseract: C:\...\tesseract.EXE"). Co Tesseract
+        # -> danh sach engine da noi du; duong dan chi ghi vao file log.
+        self.log(
+            self.t("log_ready_prefix")
+            + ", ".join(available_engines(self.tesseract_cmd) or [self.t("log_no_engine")])
+            + ("" if self.tesseract_cmd else self.t("log_no_tesseract"))
+        )
+        if self.tesseract_cmd:
+            try:
+                from .error_codes import log_event as _le
+
+                _le("INFO", "OCR-READY", "Tesseract", {"path": self.tesseract_cmd})
+            except Exception:  # noqa: BLE001
+                pass
+        # final2: con dot tam dung tu lan mo truoc -> bat "Tiep tuc dich".
+        try:
+            self._load_resume_state()
+        except Exception:
+            pass
+        # PERF G2 (UIC ap): import san RapidOCR o luong nen SAU khi cua so hien
+        # (chi khi nguon CJK / tu nhan) -> lan bam Dich dau khong cho ~2,5 s.
+        # Chi import thu vien, KHONG nap mo hinh; doi nguon -> goi lai (idempotent).
+        try:
+            self.after(1500, lambda: self._prewarm_ocr(self.settings.get("src_lang", "auto")))
+            self.src_combo.bind(
+                "<<ComboboxSelected>>",
+                lambda _e: self._prewarm_ocr(code_of(self.src_combo.get()), delay=0),
+                add="+",
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    def _prewarm_ocr(src_lang, delay=2.0):
+        """PERF G2: khoi dong am RapidOCR (khong bao gio nem loi)."""
+        try:
+            from .ocr_engine import prewarm_async
+
+            return prewarm_async(src_lang, delay=delay)
+        except Exception:  # noqa: BLE001
+            return None
+
+    # PERF G3 (UIC ap): xong dot -> giai phong mo hinh OCR/dich/bo cuc sau 10
+    # phut RANH (giu mo hinh suot 1 cuon / 1 dot cho nhanh).
+    IDLE_RELEASE_MS = 10 * 60 * 1000
+
+    def _arm_idle_release(self):
+        self._cancel_idle_release()
+        try:
+            self._idle_release_id = self.after(self.IDLE_RELEASE_MS, self._idle_release)
+        except tk.TclError:
+            self._idle_release_id = None
+
+    def _cancel_idle_release(self):
+        old = getattr(self, "_idle_release_id", None)
+        self._idle_release_id = None
+        if old:
+            try:
+                self.after_cancel(old)
+            except tk.TclError:
+                pass
+
+    def _idle_release(self):
+        self._idle_release_id = None
+        _jt = getattr(self, "job_thread", None)
+        _lt = getattr(self, "_layout_thread", None)
+        if (_jt is not None and _jt.is_alive()) or (_lt is not None and _lt.is_alive()):
+            self._arm_idle_release()  # dang dich / xuat -> khong giai phong, hen lai
+            return
+        try:
+            from . import perf_policy
+
+            n = perf_policy.release_idle_models()
+            self._idle_released = int(n or 0)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def t(self, key, **kw):
+        """Chuoi giao dien theo ngon ngu hien tai (xem app/i18n.py)."""
+        return i18n.get(self._lang, key, **kw)
+
+    def _spec_name(self, code):
+        """Ten hien thi cua chuyen nganh theo ngon ngu giao dien."""
+        return self.t("spec_" + code) if code in SPECIALTIES else self.t("spec_general")
+
+    # ------------------------------------------------------------------ UI goc
+    def _build_menu(self):
+        m = tk.Menu(self)
+        fm = tk.Menu(m, tearoff=0)
+        fm.add_command(label=self.t("menu_open_project"), command=self._open_project)
+        fm.add_command(label=self.t("menu_save_project"), command=self._save_project)
+        fm.add_separator()
+        fm.add_command(label=self.t("menu_exit"), command=self.destroy)
+        m.add_cascade(label=self.t("menu_file"), menu=fm)
+        hm = tk.Menu(m, tearoff=0)
+        hm.add_command(label=self.t("menu_user_guide"), command=self._show_help)
+        hm.add_command(
+            label=self.t("menu_about"),
+            command=lambda: messagebox.showinfo(
+                self.t("menu_about"),
+                self.t("about_body", app=config.APP_NAME, ver=config.VERSION),
+            ),
+        )
+        m.add_cascade(label=self.t("menu_help"), menu=hm)
+        self.config(menu=m)
+
+    def _build_tabs(self):
+        self.nb = ttk.Notebook(self)
+        self.nb.pack(fill="both", expand=True, padx=10, pady=(8, 4))
+        self.tab_translate = ttk.Frame(self.nb)
+        self.tab_review = ttk.Frame(self.nb)
+        self.tab_reader = ttk.Frame(self.nb)
+        self.tab_quick = ttk.Frame(self.nb)
+        self.tab_vocab = ttk.Frame(self.nb)
+        self.tab_settings = ttk.Frame(self.nb)
+        self.nb.add(self.tab_translate, text=self.t("tab_translate"))
+        self.nb.add(self.tab_review, text=self.t("tab_review"))
+        self.nb.add(self.tab_reader, text=self.t("tab_reader"))
+        self.nb.add(self.tab_quick, text=self.t("tab_quick"))
+        self.nb.add(self.tab_vocab, text=self.t("tab_vocab"))
+        self.nb.add(self.tab_settings, text=self.t("tab_settings"))
+        self._build_tab_translate()
+        self._build_tab_review()
+        self._build_tab_reader()
+        self._build_tab_quick()
+        self._build_tab_vocab()
+        self._build_tab_settings()
+
+    def _palette(self):
+        return _DARK if self.settings.get("dark_mode", False) else _LIGHT
+
+    def _setup_style_defaults(self):
+        """Font mac dinh cho widget tk (Listbox/Menu) + mau dropdown
+        cua Combobox. Goi TRUOC khi tao widget (option_add chi co
+        tac dung luc widget moi duoc tao)."""
+        p = self._palette()
+        # Ten font co khoang trang (DejaVu Sans / Segoe UI) phai dat
+        # trong ngoac nhon theo cu phap Tk, neu khong Tk hieu nham
+        # "Sans"/"UI" la co chu -> loi "expected integer".
+        self.option_add("*Font", f"{{{_FONT}}} 10")
+        self.option_add("*Menu.font", f"{{{_FONT}}} 10")
+        self.option_add("*TCombobox*Listbox.background", p["input_bg"])
+        self.option_add("*TCombobox*Listbox.foreground", p["input_fg"])
+        self.option_add("*TCombobox*Listbox.selectBackground", p["sel_bg"])
+        self.option_add("*TCombobox*Listbox.selectForeground", p["sel_fg"])
+        self.option_add("*TCombobox*Listbox.font", f"{{{_FONT}}} 10")
+
+    def _build_statusbar(self):
+        # fix45: pack TRUOC notebook (before=self.nb) - truoc day pack sau
+        # notebook nen cua so thap (man 1366x768) thi thanh trang thai +
+        # nhat ky bi day ra ngoai, khong con thay.
+        bottom = ttk.Frame(self)
+        bottom.pack(fill="x", side="bottom", before=self.nb)
+        ttk.Separator(self, orient="horizontal").pack(fill="x", side="bottom", before=self.nb)
+        self.status_var = tk.StringVar(value=self.t("status_ready"))
+        # final2 (review 02-main-running): truoc day o nhat ky 2 dong (chu
+        # mono, ngat GIUA tu) nam canh dong trang thai -> chu bi cat 2 dau
+        # ("êm tự dịch…", "(miễ"). Nay: thanh day = 1 dong trang thai DAY DU
+        # (tu xuong dong, khong bao gio cat ngang) + nut "Nhat ky (N moi)"
+        # mo cua so nhat ky day du (xuong dong theo tu, sao chep duoc).
+        # realpc (fr 125%): "Journal (1 nouv.)" cham vien phai -> dat le ngang
+        # ro rang + be rong (ky tu) du cho chu dai nhat (N = 999) de nut khong
+        # nhay kich thuoc khi so dem doi.
+        _log_w = max(len(self.t("btn_log")), len(self.t("btn_log_new", n="99+"))) + 1
+        self._btn_log = ttk.Button(bottom, text=self.t("btn_log"), command=self._open_log_window,
+                                   width=_log_w, padding=(8, 2))
+        self._btn_log.pack(side="right", padx=(6, 10), pady=(3, 3))
+        # G3a: nhan "Chế độ: chỉ dịch online" luon thay o thanh trang thai.
+        # ONL (user 2026-11-26 14:12): nut "Chế độ: …" LUON hien (ca 3 che do) -
+        # bam vao mo menu nho doi nhanh che do (khong them hang, khong doi bo cuc).
+        if getattr(self, "_mode_quick_var", None) is None:  # FIXE: the tam dung co the tao truoc
+            self._mode_quick_var = tk.StringVar(value=config.translate_mode_of(self.settings))
+        self._mode_badge = ttk.Menubutton(bottom, text=self.t("mode_online_only"), padding=(6, 1))
+        self._mode_menu = tk.Menu(self._mode_badge, tearoff=0)
+        for _m in config.TRANSLATE_MODES:
+            self._mode_menu.add_radiobutton(label=self.t("tm_" + _m), value=_m, variable=self._mode_quick_var,
+                                            command=lambda m=_m: self._set_translate_mode(m, origin="main"))
+        self._mode_badge.configure(menu=self._mode_menu)
+        self._mode_badge_before = self._btn_log
+        self._refresh_mode_badge()
+        self._status_label = _UserLabel(
+            bottom, textvariable=self.status_var, style="Status.TLabel", anchor="w", justify="left"
+        )
+        self._status_label.pack(side="left", fill="x", expand=True, padx=10, pady=(4, 3))
+        # P5 (user 22:57-22:59): nut "Tốc độ: Nhường máy / Toàn lực (đến 05:30)" -
+        # bam vao mo menu nho Tu dong / Luon nhuong may / Luon toan luc.
+        self._build_speed_badge(bottom)
+
+        def _wrap_status(_e=None, lb=self._status_label):
+            try:
+                w = lb.winfo_width()
+                if w > 60:
+                    lb.configure(wraplength=w - 4)
+            except tk.TclError:
+                pass
+
+        self._status_label.bind("<Configure>", _wrap_status, add="+")
+        # Bo dem nhat ky that (khong hien tren cua so chinh; cua so Nhat ky
+        # chep tu day). Van la ScrolledText de moi cho doc log_text cu chay.
+        self.log_text = ScrolledText(bottom, height=2, state="disabled", wrap="word", font=_mono_font(9))
+        self._log_unseen = 0
+        self._log_win = None
+        self._log_win_text = None
+
+    def _refresh_mode_badge(self):
+        """ONL: nut "Chế độ: …" o thanh trang thai luon hien che do dang dung."""
+        b = getattr(self, "_mode_badge", None)
+        if b is None:
+            return
+        try:
+            m = config.translate_mode_of(self.settings)
+            if m == "unknown":
+                # FIXC (G3c NEW-MAJOR-4): chua doc duoc lua chon cua user -> nut
+                # hien "Chua ro che do"; bam vao mo menu Che do (chon se mo hop
+                # Thu lai thay vi doi che do).
+                b.configure(text=self.t("mode_unknown"))
+            else:
+                b.configure(text=self.t({"online_only": "mode_online_only", "online_ask_offline": "mode_online_ask",
+                                         "offline_only": "mode_offline_only"}[m]))
+            v = getattr(self, "_mode_quick_var", None)
+            if v is not None and v.get() != m:
+                v.set(m)
+            if not b.winfo_manager():
+                if getattr(self, "_badge_box", None) is not None:  # P5: nut nam trong o phai cung
+                    self._badges_stacked = None
+                    self._layout_badges()
+                else:
+                    b.pack(side="right", padx=(6, 0), pady=(3, 3), before=self._mode_badge_before)
+        except tk.TclError:
+            pass
+
+    def _set_translate_mode(self, mode, origin="main"):
+        """ONL (user 2026-11-26 14:12): doi che do dich (menu nhanh o man chinh
+        hoac Cai dat). Ap dung NGAY cho cac doan CHUA dich (dict settings dung
+        chung voi Translator), doan da dich giu nguyen; nho qua khoi dong lai.
+        Che do (2)/(3) ma may chua co bo dich offline -> de nghi tai.
+
+        FIXC (G3c NEW-MAJOR-4): settings.json dang bi khoa -> KHONG doi che do
+        (che do dang la "chua biet"): mo hop bao + de user bam Thu lai."""
+        if getattr(self, "_settings_locked", False) or self.settings.get("_settings_unreadable"):
+            self._show_settings_locked()
+            return config.translate_mode_of(self.settings)
+        old = config.translate_mode_of(self.settings)
+        new = config.apply_translate_mode(self.settings, mode)
+        tmv = getattr(self, "translate_mode_var", None)
+        try:
+            if tmv is not None and tmv.get() != new:
+                tmv.set(new)
+        except tk.TclError:
+            pass
+        self._refresh_mode_badge()
+        if old == new:
+            return new
+        self.log("ⓘ " + self.t("log_mode_changed", mode=self.t("tm_" + new)))
+        if old == "offline_only":
+            # FIXB (G3b MAJOR-6) / FIXM: sach da dich o "Chỉ dịch offline" giu nguyen
+            # ban offline (khong tu nang cap N3) sau khi doi che do - noi ro 1 lan.
+            try:
+                from .online_policy import PendingUpgrades, is_offline_only_job
+
+                _m3 = [j for j in PendingUpgrades().list(include_offline_only=True) if is_offline_only_job(j)]
+                if _m3:
+                    self.log("ⓘ " + self.t("tm_offline_books_kept", n=len(_m3)))
+            except Exception:  # noqa: BLE001
+                pass
+        if origin == "main":
+            config.save_settings(self.settings)
+        # FIXE (user 2026-11-26 22:27): doi che do GIUA DOT (dang chay / dang tam
+        # dung / dang cho Google). Dict settings dung chung voi Translator nen
+        # luot goi dich KE TIEP doc che do moi (doan dang goi do hoan tat theo
+        # che do luc no bat dau; config.apply_translate_mode ghi theo thu tu an
+        # toan luong). Lan cho Google dang do duoc danh thuc de doc lai che do
+        # ngay: sang (3) -> thoi cho, KHONG thu Google them lan nao.
+        self._translator_call("notify_mode_changed")
+        waiting = getattr(self, "_waiting_online", None) is not None
+        card = getattr(self, "_offline_card", None)
+        try:
+            if new == "online_only":
+                if card is not None and card.winfo_manager():
+                    self._n3_card_online_only()
+            elif new == "offline_only":
+                if waiting or (card is not None and card.winfo_manager()):
+                    # Khong goi _choose_offline_now (no dat lua chon phien
+                    # "offline" -> sau nay doi ve (2) se khong hoi nua): che do (3)
+                    # tu ket thuc lan cho (online_policy.effective). Chi don the.
+                    self._hide_offline_card()
+                    self._waiting_online = None
+                    try:
+                        self._bw_sync("offline")
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self._restore_active_row()
+            elif waiting and card is not None and card.winfo_manager():
+                self._n3_card_full()
+        except (tk.TclError, AttributeError):
+            pass
+        if self._job_active() and self._user_pause.is_set():
+            # dang tam dung: nhac lai cach lam tiep tren thanh trang thai
+            self._show_paused_status()
+        if new != "online_only":
+            self.after_idle(lambda: self._tm_offer_offline(new))
+        return new
+
+    def _job_active(self):
+        """FIXE: dang co dot dich (dang chay hoac dang tam dung)."""
+        th = getattr(self, "job_thread", None)
+        return bool(th is not None and th.is_alive())
+
+    def _show_settings_locked(self):
+        """FIXC (G3c NEW-MAJOR-4): hop bao file cai dat bi khoa + nut Thu lai
+        (askretrycancel). Retry -> doc lai file ngay; Cancel -> giu trang thai
+        khoa (user bam nut \"Che do\" hoac nut Dich de thu lai sau)."""
+        if self.settings.get("_settings_unreadable"):
+            self._settings_locked = True
+        if not getattr(self, "_settings_locked", False) or getattr(self, "_destroying", False):
+            return
+        try:
+            retry = messagebox.askretrycancel(self.t("settings_locked_title"), self.t("settings_locked"))
+        except tk.TclError:
+            return
+        if retry:
+            self._retry_settings_load()
+
+    def _retry_settings_load(self):
+        """FIXC (G3c NEW-MAJOR-4): doc lai settings.json sau khi user dong
+        chuong trinh dang khoa file. Doc duoc -> mo khoa: dung DUNG lua chon da
+        luu, bat lai nut Dich / chon Che do. Van khoa -> giu khoa + bao lai."""
+        try:
+            s = config.load_settings()
+        except Exception:  # noqa: BLE001 - doc lai loi khong duoc vo app
+            return False
+        if s.get("_settings_unreadable"):
+            self._settings_locked = True
+            self.set_status(self.t("settings_locked_status"))
+            return False
+        # Giu NGUYEN object dict settings (Translator cam chung) + ep lai cac
+        # lua chon OCR chi co tac dung trong lan chay (nhu __init__).
+        self.settings.clear()
+        self.settings.update(s)
+        self.settings["ocr_engine"] = "auto"
+        self.settings["ocr_careful"] = False
+        self.settings["ocr_two_column"] = True
+        self._lang = self.settings.get("ui_lang", "vi") or "vi"
+        _UI_LANG[0] = self._lang  # FIXJ-P
+        self._settings_locked = False
+        self._refresh_mode_badge()
+        self._refresh_settings_mode()
+        self._refresh_start_button()
+        msg = self.t("settings_unlocked")
+        self.log("✓ " + msg)
+        self.set_status(msg)
+        return True
+
+    def _refresh_settings_mode(self):
+        """FIXC (G3c NEW-MAJOR-4): khoa/mo 3 radio Che do trong hop Cai dat
+        theo trang thai khoa settings (hop mo truoc khi khoa thi khoa ngay)."""
+        locked = bool(getattr(self, "_settings_locked", False))
+        for _r in (getattr(self, "_tm_radios", None) or {}).values():
+            try:
+                _r[2].configure(state="disabled" if locked else "normal")
+            except (tk.TclError, AttributeError):
+                pass
+
+    def _tm_job_start_check(self):
+        """ONL: bat dau dot o che do "Chỉ dịch offline" ma thieu bo dich offline
+        cho cap dang chon -> noi RO (khong hop thoai chan): doan nao khong dich
+        offline duoc KHONG gui Google (che do 3 = khong mang, FIXB MINOR-6) - giu
+        goc, tinh chua dich, bao ro cach khac phuc; tai bo dich trong Cai dat.
+        Tra ve danh sach thieu / None."""
+        if config.translate_mode_of(self.settings) != "offline_only":
+            return None
+        try:
+            missing = self._ms_missing_for_job()
+        except Exception:  # noqa: BLE001
+            return None
+        if not missing:
+            return None
+        if missing == "unroutable":
+            what = "—"
+        else:
+            what = ", ".join(dict.fromkeys(self._ms_name(it, short=True) for it in missing))
+        msg = self.t("tm_offline_missing_start", what=what)
+        self.log("⚠ " + msg)
+        # cau day du vao Nhat ky; thanh trang thai chi cau NGAN (cau dai xuong
+        # dong lam thanh day cao len, day hang Ket qua ra ngoai 1366x768@125%).
+        self.set_status(self.t("tm_offline_missing_status", what=what))
+        return missing
+
+    def _n3_card_full(self):
+        """The N3 day du (che do 2): hien lai "Dịch offline ngay" + "Nhớ lựa chọn"
+        (sau khi the dang o dang chi-online)."""
+        try:
+            if not self.btn_offline_now.winfo_manager():
+                self.btn_offline_now.pack(side="left", padx=2, before=self.btn_wait_online)
+            if not self.chk_n3_remember.winfo_manager():
+                self.chk_n3_remember.pack(side="left", padx=(6, 2))
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _tm_offer_offline(self, mode):
+        """ONL: chon (2)/(3) ma chua co bo dich offline cho cap ngon ngu dang
+        chon -> hoi tai (dung luong, chat luong thap hon Google, canh bao
+        Nhat/Trung/Han -> Viet sach y khoa). Tra ve "ready" | "unroutable" |
+        "offered" | "declined" | "unknown"."""
+        missing = self._ms_missing_for_job()
+        try:
+            src = code_of(self.src_combo.get())
+            dst = code_of(self.dst_combo.get())
+        except Exception:  # noqa: BLE001
+            src, dst = "auto", "vi"
+        cjk = dst == "vi" and src in ("ja", "zh", "ko", "zh-cn", "zh-tw")
+        warn = ("\n\n" + self.t("tm_cjk_medical_warn")) if cjk else ""
+        if missing is None:
+            return "unknown"
+        if missing == "unroutable":
+            msg = self.t("tm_no_offline_route", mode=self.t("tm_" + mode))
+            self.log("⚠ " + msg)
+            self.set_status(self.t("tm_no_offline_route_status"))
+            return "unroutable"
+        if not missing:
+            if cjk:
+                self.log("⚠ " + self.t("tm_cjk_medical_warn"))
+            return "ready"
+        size = sum(int(it.get("size") or 0) for it in missing)
+        what = ", ".join(dict.fromkeys(self._ms_name(it, short=True) for it in missing))
+        q = self.t("tm_dl_offer", mode=self.t("tm_" + mode), what=what, mb=self._ms_mb(size)) + warn
+        self._tm_last_offer = q  # test/bao cao
+        if getattr(self, "_tm_auto_answer", None) is not None:  # test: khong mo hop thoai
+            yes = bool(self._tm_auto_answer)
+        elif self._job_active():
+            # FIXE: dang dich / dang tam dung -> de nghi tai KHONG CHAN (khong hop
+            # thoai modal): nut Tiep tuc / Tam dung / Dung / Che do van bam duoc.
+            self._tm_offer_nonmodal(q, missing, size, what)
+            return "offered_nonmodal"
+        else:
+            yes = messagebox.askyesno(self.t("tm_dl_title"), q, parent=self)
+        if not yes:
+            msg = self.t("tm_dl_later", what=what)
+            self.log("ⓘ " + msg)
+            self.set_status(self.t("tm_dl_later_status", what=what))
+            return "declined"
+        for it in missing:
+            self._ms_download(it["pair"], size=int(it.get("size") or 0))
+        return "offered"
+
+    def _tm_offer_nonmodal(self, q, missing, size, what):
+        """FIXE: cua so nho KHONG modal (khong grab) de nghi tai bo dich offline
+        khi dang dich / tam dung. Dong cua so = De sau (bao 1 cau, nhu hop cu)."""
+        old = getattr(self, "_tm_offer_win", None)
+        try:
+            if old is not None and old.winfo_exists():
+                old.destroy()
+        except tk.TclError:
+            pass
+        win = tk.Toplevel(self)
+        self._tm_offer_win = win
+        win.title(self.t("tm_dl_title"))
+        win.resizable(False, False)
+        try:
+            win.transient(self)
+        except tk.TclError:
+            pass
+        frm = ttk.Frame(win, padding=14)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text=q, wraplength=460, justify="left").pack(anchor="w", fill="x")
+        row = ttk.Frame(frm)
+        row.pack(anchor="e", pady=(12, 0))
+
+        def _later():
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+            self._tm_offer_win = None
+            msg = self.t("tm_dl_later", what=what)
+            self.log("ⓘ " + msg)
+            if not (self._job_active() and self._user_pause.is_set()):
+                self.set_status(self.t("tm_dl_later_status", what=what))
+
+        def _yes():
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+            self._tm_offer_win = None
+            for it in missing:
+                self._ms_download(it["pair"], size=int(it.get("size") or 0))
+
+        self._tm_offer_yes = _yes  # test
+        self._tm_offer_later = _later  # test
+        ttk.Button(row, text=self.t("btn_n3_download", mb=self._ms_mb(size)), command=_yes,
+                   style="Primary.TButton").pack(side="left", padx=(0, 8))
+        ttk.Button(row, text=self.t("verify_btn_later"), command=_later).pack(side="left")
+        win.protocol("WM_DELETE_WINDOW", _later)
+        return win
+
+    def _tm_upgrade_notice(self):
+        """ONL: nguoi nang cap bi chuyen sang mac dinh moi "Chỉ dịch online" ma
+        may con bo dich offline da tai -> bao DUNG 1 lan (roi luu "translate_mode"
+        xuong dia nen lan sau khong con chuyen doi nua)."""
+        why = self.settings.pop("_migrated_translate_mode", None)
+        if why is None:
+            return False
+        shown = False
+        if why == "default" and config.translate_mode_of(self.settings) == "online_only":
+            have = False
+            try:
+                have = any(it.get("status") == "installed" for it in (self._ms_pairs() or []))
+                if not have:
+                    from . import offline_mt as _om
+
+                    have = bool(_om.installed_pairs())
+            except Exception:  # noqa: BLE001
+                have = False
+            if have:
+                msg = self.t("mode_notice_167")
+                self.log("ⓘ " + msg)
+                # thanh trang thai: cau NGAN 1 dong (cau day du 3 dong o fr lam thanh
+                # day cao 121 px, day hang Ket qua ra ngoai 1366x768@125% - do o
+                # ONL/logs/measure_live.txt); cau day du nam trong Nhat ky.
+                short = self.t("mode_notice_167_status")
+                self.set_status(short)
+                # thanh trang thai luc mo app con bi cac dong khoi dong ghi de ->
+                # nhac lai 1 lan sau khi mo xong (cung cau, khong them hop thoai).
+                # FIXF-P: KHONG ghi de cau user vua tro chuot xem (vd canh bao thieu
+                # Tesseract) - chi nhac lai khi user chua tro vao dau tu luc mo app.
+                _t_sched = time.monotonic()
+
+                def _remind(m=short, t0=_t_sched):
+                    if getattr(self, "_status_hover_ts", 0.0) <= t0:
+                        self.set_status(m)
+
+                self.after(2500, _remind)
+                shown = True
+        config.save_settings(self.settings)
+        return shown
+
+    def log(self, msg):
+        self.log_text.config(state="normal")
+        self.log_text.insert("end", msg + "\n")
+        self.log_text.see("end")
+        self.log_text.config(state="disabled")
+        win_txt = getattr(self, "_log_win_text", None)
+        if win_txt is not None:
+            try:
+                win_txt.config(state="normal")
+                win_txt.insert("end", msg + "\n")
+                win_txt.see("end")
+                win_txt.config(state="disabled")
+                return
+            except tk.TclError:
+                self._log_win_text = None
+        self._log_unseen = getattr(self, "_log_unseen", 0) + 1
+        btn = getattr(self, "_btn_log", None)
+        if btn is not None:
+            try:
+                # UIC: toi da "99+" -> be rong nut co dinh nho hon (truoc dat cho 999)
+                btn.configure(text=self.t("btn_log_new", n=self._log_unseen if self._log_unseen <= 99 else "99+"))
+            except tk.TclError:
+                pass
+
+    def _open_log_window(self):
+        """Cua so Nhat ky day du: xuong dong theo TU (khong cat chu), cuon
+        duoc, nut Sao chep + Dong. Mo roi thi bo dem 'moi' ve 0."""
+        win = getattr(self, "_log_win", None)
+        try:
+            if win is not None and win.winfo_exists():
+                win.deiconify()
+                win.lift()
+                return win
+        except tk.TclError:
+            pass
+        win = tk.Toplevel(self)
+        win.title(self.t("log_win_title"))
+        win.transient(self)
+        p = self._palette()
+        win.configure(bg=p["bg"])
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w, h = min(900, sw - 80), min(480, sh - 160)
+        win.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 3)}")
+        btns = ttk.Frame(win)
+        btns.pack(side="bottom", fill="x", padx=10, pady=(4, 10))
+        txt = ScrolledText(win, wrap="word", font=_mono_font(10), bg=p["log_bg"], fg=p["log_fg"])
+        txt.pack(fill="both", expand=True, padx=10, pady=(10, 0))
+        txt.insert("1.0", self.log_text.get("1.0", "end-1c"))
+        txt.see("end")
+        txt.config(state="disabled")
+
+        def _copy():
+            try:
+                self.clipboard_clear()
+                self.clipboard_append(self.log_text.get("1.0", "end-1c"))
+            except tk.TclError:
+                pass
+
+        def _close():
+            self._log_win_text = None
+            self._log_win = None
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+
+        ttk.Button(btns, text=self.t("btn_log_close"), command=_close).pack(side="right")
+        ttk.Button(btns, text=self.t("btn_log_copy"), command=_copy).pack(side="right", padx=6)
+        win.protocol("WM_DELETE_WINDOW", _close)
+        self._log_win = win
+        self._log_win_text = txt
+        self._log_unseen = 0
+        try:
+            self._btn_log.configure(text=self.t("btn_log"))
+        except tk.TclError:
+            pass
+        return win
+
+    def set_status(self, msg):
+        clean = _user_visible(msg)
+        if clean != msg and msg != getattr(self, "_last_tech_status", None):
+            # ban co ma ky thuat -> chi vao nhat ky (1 lan moi chuoi)
+            self._last_tech_status = msg
+            try:
+                self.log("ⓘ " + msg)
+            except Exception:
+                pass
+        self.status_var.set(clean)
+
+    def _provider_notice_text(self, provider, text, remaining, short=0):
+        """Cau bao het han muc theo NGON NGU giao dien (translator chi co
+        ban tieng Viet). remaining = so giay con bi chan (None = khong ro).
+        short=0: ban day du (log); 1: 1 dong cho thanh trang thai; 2: ngan nhat."""
+        if provider == "google":
+            # final2: trang thai mat ket noi Google (OutageBackoff, port VI):
+            # translator luu tieng Viet -> hien theo ngon ngu giao dien.
+            try:
+                from .warn_i18n import render as _wrender
+
+                out = _wrender(text, self._lang)
+            except Exception:
+                out = text
+            # Ban ngan cho thanh trang thai (ban day du vao nhat ky):
+            # 1 = bo ve sau ';', 2 = bo them phan trong ngoac (ban GON giu so
+            # giay: _google_notice_compact).
+            if short >= 1:
+                out = out.split(";")[0].strip()
+            if short >= 2:
+                out = re.sub(r"\s*\([^)]*\)", "", out).strip()
+            return out
+        # N4 (user 22:03): dich vu thu 2 da bo hẳn -> khong con thong bao het han
+        # muc rieng; dich vu khac (Libre do user cau hinh) hien nguyen van.
+        return text
+
+    def _google_notice_compact(self, text, level):
+        """Cau gon cho thanh trang thai, GIU con so (giay cho / giay thu lai)
+        cua thong bao Google mat ket noi. level 3 = gon, 4 = ngan nhat.
+        Khong nhan ra mau -> None (dung cac ban cat ngan cu)."""
+        try:
+            from . import warn_i18n as _wi
+
+            for _key, _ik in (("google_outage_wait", "status_g_wait"),
+                              ("google_outage_fallback", "status_g_fallback")):
+                m = _wi._compile(_wi.TEMPLATES[_key]["vi"]).match(str(text))
+                if m:
+                    return "⚠ " + self.t(f"{_ik}_{'short' if level <= 3 else 'min'}", **m.groupdict())
+        except Exception:  # noqa: BLE001 - chi la ban hien thi gon
+            return None
+        return None
+
+    def _show_provider_notice(self, provider, text, remaining=None):
+        """Hien NGAY thong bao dich vu (vd Google mat ket noi): thanh
+        trang thai duoi day cua so (thay o MOI tab, khong them hang -> khong
+        day nut nao ra ngoai) chuyen sang chu cam dam 1 dong va GIU den khi
+        het bi chan (tien do khong ghi de); ban day du (ca cach tang han
+        muc) vao nhat ky. Khong chan, khong hop thoai."""
+        full = self._provider_notice_text(provider, text, remaining)
+        lb = getattr(self, "_status_label", None)
+        if provider == "google":
+            try:
+                from .warn_i18n import wmsg as _wmsg
+
+                _recovered = text == _wmsg("google_outage_recovered")
+            except Exception:
+                _recovered = False
+            if _recovered:
+                # final2: Google da ket noi lai -> bo dong bao cam, ve trang
+                # thai thuong + 1 dong xanh trong nhat ky.
+                self.log("✓ " + full)
+                if getattr(self, "_provider_notice", None) and self._provider_notice[0] == "google":
+                    self._provider_notice = None
+                    try:
+                        lb.configure(textvariable=self.status_var, foreground="", font="")
+                    except (tk.TclError, AttributeError):
+                        pass
+                self.set_status(full)
+                return
+        self.log("⚠ " + full)
+        if lb is None:
+            return
+        dark = bool(self.settings.get("dark_mode", False))
+        try:
+            import tkinter.font as _tkf
+
+            msg = ""
+            _fnt = _tkf.Font(font=_ui_font(10, bold=True))
+            lb.update_idletasks()
+            avail = self._status_text_width()
+            # final2: chon ban 1 DONG vua thanh trang thai (do pixel that bang
+            # font.measure - truoc day nhan tu xuong dong nen luon "vua" ->
+            # thanh day cao 2 dong, day nut Ket qua ra khoi vung nhin 125%).
+            # UIC: be rong THAT con lai cho chu (tru ca nut Nhật ký + Tốc độ +
+            # Chế độ - truoc chi tru Nhật ký -> tuong vua 1 dong, thuc te 3
+            # dong o en/fr). Khong ban nao vua 1 dong -> ban vua 2 dong, cuoi
+            # cung la ve dau (truoc \" - \") - KHONG BAO GIO 3 dong.
+            _cands = [("⚠ " + self._provider_notice_text(provider, text, remaining, short=k)) for k in (1, 2)]
+            _head = _cands[-1].split(" - ")[0].strip()
+            # TRIAGE1 (CI Windows fr 125%: chi con "⚠ Connexion à Google Traduction
+            # perdue", MAT "pause de 48 secondes"): them 2 ban GON van giu so giay
+            # (3 = gon, 4 = ngan nhat). Moi ban 1 DONG duoc thu truoc moi ban 2 dong
+            # (thanh day khong cao them); het cho thi dung ban ngan nhat CO SO,
+            # khong roi ve "dau cau" bo mat con so.
+            for _k in (3, 4):
+                _c = self._google_notice_compact(text, _k) if provider == "google" else None
+                if _c and _c not in _cands:
+                    _cands.append(_c)
+            if len(_cands) > 2:
+                _head = _cands[-1]
+            msg = None
+            if avail > 50:
+                for _lim in (avail, 2 * avail - _fnt.measure("MMMMMM")):
+                    msg = next((c for c in _cands if _fnt.measure(c) <= _lim), None)
+                    if msg:
+                        break
+            msg = msg or (_head if avail > 50 else _cands[0])
+            lb.configure(
+                textvariable="",
+                text=msg,
+                foreground="#FBBF24" if dark else "#B45309",
+                font=_ui_font(10, bold=True),
+            )
+            self._provider_notice = (provider, msg)
+        except tk.TclError:
+            pass
+
+    def _status_text_width(self):
+        """UIC: be rong (px) danh cho chu thanh trang thai = rong thanh duoi tru
+        MOI nut ben phai (Nhật ký, o [Tốc độ][Chế độ]) va le - do bang reqwidth."""
+        lb = getattr(self, "_status_label", None)
+        if lb is None:
+            return 0
+        bottom = lb.master
+        used = 0
+        for w in bottom.pack_slaves():
+            if w is lb:
+                continue
+            try:
+                used += w.winfo_reqwidth() + 12
+            except tk.TclError:
+                pass
+        return bottom.winfo_width() - used - 24
+
+    def _clear_provider_notice(self):
+        """Dot dich moi: tra thanh trang thai ve binh thuong neu dich vu da
+        het bi chan (con bi chan thi giu dong bao)."""
+        if not getattr(self, "_provider_notice", None):
+            return
+        prov = self._provider_notice[0]
+        try:
+            blocked = bool(self.translator.cooldown.is_blocked(prov))
+        except Exception:
+            blocked = False
+        if blocked:
+            return
+        self._provider_notice = None
+        try:
+            self._status_label.configure(textvariable=self.status_var, foreground="", font="")
+        except tk.TclError:
+            pass
+
+    # ------------------------------------------------------------------ N3 cho Google / dich offline
+    _OFFLINE_POLICIES = ("ask", "wait", "offline")
+
+    def _online_only(self):
+        """G3a (user 2026-11-25 18:20): che do "Chỉ dịch online" - khong bao gio
+        dich offline, khong de nghi tai bo dich offline."""
+        return bool(self.settings.get("online_only"))
+
+    def _offline_policy(self):
+        v = self.settings.get("offline_fallback_policy", "ask")
+        return v if v in self._OFFLINE_POLICIES else "ask"
+
+    def _build_offline_card(self, parent):
+        """The bao N3 (an mac dinh): 1 dong chu (ly do + luc tu thu lai) +
+        2 nut + o 'Nho lua chon nay'. Nam NGAY trong khung 3. Dich (khong mo
+        hop thoai, khong chan cua so) - user van bam Tam dung/Dung/Google."""
+        card = ttk.Frame(parent)
+        # 1 HANG duy nhat (thay cho dong tien do): "Google tam khong dung duoc
+        # - luc HH:MM tu thu lai:" + 2 nut + o nho. Ly do day du o thanh trang
+        # thai (luon thay) + nhat ky; chu dai qua thi tu xuong dong.
+        row = card
+        self._offline_msg = _UserLabel(card, text="", style="Warn.TLabel")
+        self._offline_msg.pack(side="left", padx=(4, 6))
+        self.btn_offline_now = ttk.Button(row, text=self.t("btn_n3_offline"), command=self._choose_offline_now)
+        self.btn_offline_now.pack(side="left", padx=2)
+        self.btn_wait_online = ttk.Button(
+            row, text=self.t("btn_n3_wait"), command=self._choose_wait_online, style="Resume.TButton"
+        )
+        # N5: nut "Tai bo dich offline (N MB)" + thanh tien do (an mac dinh)
+        self.btn_n3_download = ttk.Button(row, text="", command=self._n3_start_download)
+        self._n3_dl_bar = ttk.Progressbar(row, mode="determinate", maximum=100, length=90)
+        self.btn_wait_online.pack(side="left", padx=2)
+        self.n3_remember_var = tk.BooleanVar(value=False)
+        self.chk_n3_remember = ttk.Checkbutton(row, text=self.t("chk_n3_remember"), variable=self.n3_remember_var)
+        self.chk_n3_remember.pack(side="left", padx=(6, 2))
+        # N6 (realfix D): bo du phong chat luong cao M2M100 goi y KEM khi phai
+        # tai bo dich (tick san, tuy chon, ghi dung luong) - dong rieng ben duoi
+        # de the 1 hang khong bi day ra ngoai cua so o 125%.
+        self.n3_m2m_var = tk.BooleanVar(value=True)
+        self.chk_n3_m2m = ttk.Checkbutton(card, text="", variable=self.n3_m2m_var)
+        # TRIAGE1 (CI Windows vi 125%: o "Nhớ lựa chọn này" bi ep con 79/157 px):
+        # pack ep widget dong goi SAU CUNG khi hang chat -> cau bao (dau hang,
+        # tu xuong dong duoc) nhuong cho: wraplength = phan con lai sau nut + o.
+        _fit = lambda _e=None: self._schedule_fit_offline_card()  # noqa: E731
+        for _w in (card, self.btn_offline_now, self.btn_wait_online, self.btn_n3_download,
+                   self._n3_dl_bar, self.chk_n3_remember):
+            _w.bind("<Configure>", _fit, add="+")
+        return card
+
+    def _schedule_fit_offline_card(self):
+        if getattr(self, "_fit_oc_pending", False):
+            return
+        self._fit_oc_pending = True
+
+        def _run():
+            self._fit_oc_pending = False
+            self._fit_offline_card()
+
+        try:
+            self.after_idle(_run)
+        except tk.TclError:
+            self._fit_oc_pending = False
+
+    def _fit_offline_card(self):
+        """Cau bao the N3 chi xuong dong khi hang KHONG du cho cho ca 2 nut + o
+        nho (khong bao gio de o/nut bi cat chu)."""
+        card = getattr(self, "_offline_card", None)
+        msg = getattr(self, "_offline_msg", None)
+        if card is None or msg is None:
+            return
+        try:
+            cw = card.winfo_width()
+            if cw < 200 or not card.winfo_manager():
+                return
+            import tkinter.font as _tkf
+
+            def _padx(w):
+                p = w.pack_info().get("padx", 0)
+                if isinstance(p, (tuple, list)):
+                    return sum(int(x) for x in p)
+                return sum(int(x) for x in str(p).split())
+
+            others = sum(
+                w.winfo_reqwidth() + _padx(w)
+                for w in card.pack_slaves()
+                if w is not msg and str(w.pack_info().get("side")) in ("left", "right")
+            )
+            room = cw - others - _padx(msg) - 8
+            f = _tkf.Font(font=ttk.Style().lookup("Warn.TLabel", "font") or "TkDefaultFont")
+            need = f.measure(str(msg.cget("text")))
+            wl = 0 if need <= room else max(120, room)
+            if int(str(msg.cget("wraplength") or 0) or 0) != wl:
+                msg.configure(wraplength=wl)
+        except (tk.TclError, ValueError):
+            pass
+
+    def _build_pause_card(self, parent):
+        """FIXE (user 2026-11-26 22:27 + 22:44): the TAM DUNG - hien NGAY khi bam
+        Tam dung (va khi mo lai app con dot tam dung): 3 lua chon che do dich
+        (radio, danh dau che do dang dung, moi dong co mo ta ngan) + nut \"Tiếp
+        tục dịch\". Chon radio = doi che do THAT (_set_translate_mode: luu cai
+        dat, dong bo nut nhanh \"Chế độ: …\" + Cai dat, giu chan mang khi o (3),
+        de nghi tai bo dich offline khong chan). The THAY CHO dong tien do (nhu
+        the N3) -> chi cao them 1 hang; nut Ket qua van thay o 1366x768@125%."""
+        # Bo cuc 2 hang (do o 1366x768@125%, ca fr dai nhat): hang 1 = chu dam
+        # + radio (1) + radio (2); hang 2 = radio (3) + nut Tiep tuc dich ben phai.
+        # Cung chieu cao voi the N3; khong them hang tieu de rieng.
+        card = ttk.Frame(parent)
+        self._pause_card_msg = _UserLabel(card, text=self.t("pause_card_lead"), style="Heading.TLabel")
+        self._pause_card_msg.grid(row=0, column=0, sticky="w", padx=(2, 10))
+        self._pause_radios = {}
+        if getattr(self, "_mode_quick_var", None) is None:
+            # cung bien voi nut nhanh "Chế độ: …" (dung o thanh trang thai, tao sau)
+            self._mode_quick_var = tk.StringVar(value=config.translate_mode_of(self.settings))
+        _pos = {"online_only": (0, 1), "online_ask_offline": (0, 2), "offline_only": (1, 1)}
+        for _m in config.TRANSLATE_MODES:
+            _r = ttk.Radiobutton(card, text=self.t("pc_" + _m), value=_m, variable=self._mode_quick_var,
+                                 command=lambda m=_m: self._pause_card_pick(m))
+            _r.grid(row=_pos[_m][0], column=_pos[_m][1], sticky="w", padx=(0, 12))
+            self._pause_radios[_m] = _r
+        self.btn_pause_card_resume = ttk.Button(card, text=self.t("btn_resume"), command=self._resume_job,
+                                                style="Resume.TButton", padding=(10, 1))
+        self.btn_pause_card_resume.grid(row=1, column=2, columnspan=2, sticky="e", padx=2, pady=(1, 0))
+        card.columnconfigure(3, weight=1)
+        return card
+
+    def _pause_card_pick(self, mode):
+        """Radio trong the tam dung -> doi che do that (nhu nut nhanh)."""
+        r = self._set_translate_mode(mode, origin="main")
+        self._refresh_mode_badge()  # chon bi chan (settings khoa) -> radio ve dung che do
+        return r
+
+    def _show_pause_card(self, done=None, total=None):
+        card = getattr(self, "_pause_card", None)
+        if card is None:
+            return
+        if done is None:
+            done, total = self._paused_at or (0, 0)
+        try:
+            # khong lap chu voi thanh trang thai (da co "Đã tạm dừng — trang x/y")
+            self._pause_card_msg.configure(text=self.t("pause_card_lead"))
+            self._refresh_mode_badge()  # radio danh dau DUNG che do dang dung
+            self.btn_pause_card_resume.configure(
+                state="normal" if (self._user_pause.is_set() or self._can_resume()) else "disabled")
+            # the N3 dang hien (tam dung luc dang cho Google) -> an tam, Tiep tuc thi hien lai
+            oc = getattr(self, "_offline_card", None)
+            if oc is not None and oc.winfo_manager():
+                oc.pack_forget()
+                self._pause_hid_offline_card = True
+            if not card.winfo_manager():
+                _pr = getattr(self, "_progress_row", None)
+                if _pr is not None and _pr.winfo_manager():
+                    _pr.pack_forget()
+                card.pack(fill="x", padx=6, pady=(0, 2), before=self._run_row2)
+        except (tk.TclError, AttributeError):
+            pass
+        self._sync_resume_slot()
+
+    def _sync_resume_slot(self):
+        """UIC: nut Tiep tuc hang tren <-> khung giu cho (khong xo lech hang nut)."""
+        card = getattr(self, "_pause_card", None)
+        slot = getattr(self, "_resume_slot", None)
+        btn = getattr(self, "btn_resume", None)
+        if slot is None or btn is None:
+            return
+        try:
+            card_on = bool(card is not None and card.winfo_manager())
+            if card_on and btn.winfo_manager():
+                slot.configure(width=btn.winfo_reqwidth(), height=btn.winfo_reqheight())
+                slot.pack(side="left", padx=3, after=btn)
+                btn.pack_forget()
+            elif not card_on and slot.winfo_manager():
+                btn.pack(side="left", padx=3, after=slot)
+                slot.pack_forget()
+        except tk.TclError:
+            pass
+
+    def _hide_pause_card(self):
+        card = getattr(self, "_pause_card", None)
+        try:
+            if card is not None and card.winfo_manager():
+                card.pack_forget()
+                if getattr(self, "_pause_hid_offline_card", False) and getattr(self, "_waiting_online", None):
+                    self._offline_card.pack(fill="x", padx=6, pady=(0, 2), before=self._run_row2)
+                else:
+                    _pr = getattr(self, "_progress_row", None)
+                    if _pr is not None and not _pr.winfo_manager():
+                        _pr.pack(fill="x", padx=8, pady=(0, 1), before=self._run_row2)
+        except (tk.TclError, AttributeError):
+            pass
+        self._pause_hid_offline_card = False
+        self._sync_resume_slot()
+
+    def _retry_text(self, retry_at):
+        try:
+            _e = _ts_epoch(retry_at) if retry_at else None
+            if _e and _e > time.time():
+                return self.t("n3_retry_at", t=_fmt_local_hhmm(_e))
+        except (TypeError, ValueError):
+            pass
+        return self.t("n3_retry_soon")
+
+    def _reason_kind(self, reason):
+        """Nhom ly do cho nguoi dung cuoi (khong ma ky thuat): chan tam thoi /
+        mat mang / khac. Ma that (HTTP 429...) chi vao nhat ky."""
+        r = str(reason or "").lower()
+        if r in ("blocked", "network", "verification"):  # nhom do backend phan loai
+            return {"blocked": "n3_what_blocked", "network": "n3_what_net"}.get(r, "n3_what_verify")
+        if re.search(r"xác minh|xac minh|verif", r):
+            return "n3_what_verify"
+        if re.search(r"429|rate|limit|block|chặn|chan|captcha|sorry|unusual|quota|hạn mức", r):
+            return "n3_what_blocked"
+        if re.search(r"connect|network|timeout|timed out|dns|resolve|offline|mạng|kết nối|ket noi|urlopen|ssl", r):
+            return "n3_what_net"
+        return "n3_what_down"
+
+    def _reason_text(self, reason):
+        if not reason:
+            return self.t("n3_reason_unknown")
+        try:
+            from .warn_i18n import render as _wrender
+
+            return _wrender(str(reason), self._lang)
+        except Exception:
+            return str(reason)
+
+    def _show_offline_decision(self, reason=None, retry_at=None, prompt=True, force_card=False):
+        """translator bao online khong dung duoc va dang CHO (mac dinh). Chinh
+        sach 'ask' -> hien the bao 2 lua chon; 'wait' -> chi bao dang cho;
+        'offline' -> chon offline ngay (user da nho lua chon)."""
+        self._waiting_online = (reason, retry_at)
+        why, when = self._reason_text(reason), self._retry_text(retry_at)
+        policy = self._offline_policy()
+        _oo = self._online_only()
+        if _oo:
+            # G3a: chi online -> KHONG BAO GIO chon offline (ke ca lua chon da nho
+            # "offline"); the bao chi co "Chờ Google", hien 1 lan moi lan cho.
+            policy = "wait"
+            force_card = force_card or not getattr(self, "_oo_card_dismissed", False)
+        if policy == "offline" and prompt and not force_card:
+            self._choose_offline_now(remember=False)
+            return
+        _prev = getattr(self, "_last_wait_log", None)
+        f = getattr(self, "_active_file", None)
+        if f in self.files:
+            self.file_statuses[f] = FILE_STATUS_WAIT_ONLINE
+            row = self._queue_rows.get(f)
+            if row is not None:
+                self._update_queue_row(f, row)
+        self._update_live_row()
+        what = self.t(self._reason_kind(reason))
+        msg = self.t("status_wait_online", what=what, when=when)
+        if _prev != (reason, when):  # moi lich thu lai -> 1 dong nhat ky (khong lap)
+            self._last_wait_log = (reason, when)
+            self.log("ⓘ " + self.t("n3_notice", reason=why, when=when))  # ly do day du chi o nhat ky
+        self.set_status(msg)
+        self._eta_state = None  # dang cho: bo "con khoang N phut" (dong ho dung)
+        try:
+            self.progress_label.config(text=msg)
+            _d, _t = int(self.progress["value"]), int(self.progress["maximum"])
+            if _t:
+                self.batch_label.config(text=self.t("progress_pages", done=_d, total=_t))
+        except (tk.TclError, AttributeError, ValueError):
+            pass
+        card = getattr(self, "_offline_card", None)
+        if card is not None and ((prompt and policy == "ask") or force_card):
+            if _oo:
+                self._n3_card_online_only()
+                self._offline_msg.configure(text=self.t("n3_notice_online_only", what=what))
+            else:
+                self._offline_msg.configure(text=self.t("n3_notice_short", what=what))
+            if not card.winfo_manager():
+                # The bao THAY CHO dong tien do (cung noi dung: ly do + gio thu
+                # lai, van o thanh trang thai) -> chi cao them 1 dong, nut Ket
+                # qua van thay khong can cuon o 125%.
+                _pr = getattr(self, "_progress_row", None)
+                if _pr is not None and _pr.winfo_manager():
+                    _pr.pack_forget()
+                card.pack(fill="x", padx=6, pady=(0, 2), before=self._run_row2)
+
+    def _hide_offline_card(self):
+        card = getattr(self, "_offline_card", None)
+        if card is not None and card.winfo_manager():
+            card.pack_forget()
+            _pr = getattr(self, "_progress_row", None)
+            if _pr is not None and not _pr.winfo_manager():
+                _pr.pack(fill="x", padx=8, pady=(0, 1), before=self._run_row2)
+
+    def _remember_policy(self, policy):
+        self.settings["offline_fallback_policy"] = policy
+        try:
+            config.save_settings(self.settings)
+        except Exception:
+            pass
+        combo = getattr(self, "offline_policy_combo", None)
+        if combo is not None:
+            try:
+                combo.set(self.t("offline_policy_" + policy))
+            except tk.TclError:
+                pass
+
+    def _restore_active_row(self, key=FILE_STATUS_TRANSLATING):
+        if not getattr(self, "_waiting_online", None):
+            self._update_live_row()
+        f = getattr(self, "_active_file", None)
+        if f in self.files and self.file_statuses.get(f) == FILE_STATUS_WAIT_ONLINE:
+            self.file_statuses[f] = FILE_STATUS_PAUSED if self._user_pause.is_set() else key
+            row = self._queue_rows.get(f)
+            if row is not None:
+                self._update_queue_row(f, row)
+
+    def _choose_offline_now(self, remember=None, _models_ok=False):
+        if self._online_only():
+            # G3a: "Chỉ dịch online" -> khong dich offline, khong de nghi tai.
+            return "online_only"
+        if remember is None:
+            remember = bool(self.n3_remember_var.get())
+        if not _models_ok:
+            # N5: bo dich offline tai khi can - chua co thi de nghi tai NGAY
+            # trong the bao (job van CHO Google, khong mat gi).
+            missing = self._ms_missing_for_job()
+            if missing == "unroutable":
+                if getattr(self, "_offline_card", None) is not None and not self._offline_card.winfo_manager():
+                    self._show_offline_decision(*(getattr(self, "_waiting_online", None) or (None, None)), force_card=True)
+                msg = self.t("n3_no_offline_route")
+                try:
+                    self._offline_msg.configure(text="⚠ " + msg)
+                except (tk.TclError, AttributeError):
+                    pass
+                self.set_status(msg)
+                self.log("⚠ " + msg)
+                self._bw_sync("unroutable")
+                return "unroutable"
+            if missing:
+                if getattr(self, "_offline_card", None) is not None and not self._offline_card.winfo_manager():
+                    self._show_offline_decision(*(getattr(self, "_waiting_online", None) or (None, None)), force_card=True)
+                self._n3_offer_download(missing, remember)
+                self._bw_sync("download")
+                return "download"
+        if remember:
+            self._remember_policy("offline")
+        self._hide_offline_card()
+        self._waiting_online = None
+        try:
+            fn = getattr(self.translator, "choose_offline_now", None)
+            if callable(fn):
+                fn(remember=bool(remember))
+        except Exception as e:  # noqa: BLE001
+            self.log(self.t("log_error", e=_safe_err(e)))
+        # realfix D2: thong bao "dang cho xac minh" (neu dang mo) dong lai -
+        # lan cho Google vua bi cat ngang, viec dich chuyen offline ngay.
+        self._bw_sync("offline")
+        self._restore_active_row()
+        msg = self.t("n3_chose_offline")
+        self.set_status(msg)
+        self.log(msg)
+        return "offline"
+
+    def _choose_wait_online(self):
+        self._oo_card_dismissed = self._online_only()  # G3a: khong hien lai lan cho nay
+        self._n3_dl_active = False  # dang tai bo dich (N5) -> tai xong KHONG tu chuyen offline
+        self._n3_reset_card()
+        self._bw_sync("wait")
+        _rem = bool(self.n3_remember_var.get())
+        if _rem:
+            self._remember_policy("wait")
+        self._hide_offline_card()
+        try:
+            fn = getattr(self.translator, "choose_wait_online", None)
+            if callable(fn):
+                fn(remember=_rem)
+        except Exception as e:  # noqa: BLE001
+            self.log(self.t("log_error", e=_safe_err(e)))
+        reason, retry_at = getattr(self, "_waiting_online", None) or (None, None)
+        msg = self.t("status_wait_online", what=self.t(self._reason_kind(reason)), when=self._retry_text(retry_at))
+        self.set_status(msg)
+        self.log(self.t("n3_chose_wait"))
+
+    def _on_online_back(self):
+        self._oo_card_dismissed = False
+        self._n3_dl_active = False
+        self._n3_reset_card()
+        was_waiting = bool(getattr(self, "_waiting_online", None))
+        self._waiting_online = None
+        self._hide_offline_card()
+        self._restore_active_row()
+        if was_waiting:
+            msg = self.t("n3_online_back")
+            self.set_status(msg)
+            self.log("✓ " + msg)
+        # Khong co viec nao dang chay (dich / xuat PDF giu bo cuc / nang cap)
+        # ma con doan dich offline -> tu dich lai online NGAY (Google vua dung
+        # duoc). G3a BLOCKER-2: dang co viec chay (Google co lai GIUA dot - ca
+        # khi user da chon "Dịch offline ngay") -> hen nang cap ngay SAU khi
+        # viec do ket thuc (khong chen vao dot dang chay).
+        try:
+            n = _upgrade_count(self.translator.pending_offline_upgrades())
+        except Exception:
+            n = 0
+        if n:
+            if self._gui_busy():
+                self._upgrade_after_job = True
+            else:
+                self._start_pending_upgrade()
+        # FIXC (G2 muc 6): trang ANH con doan offline/that bai khong vao kho
+        # PendingUpgrades (kho chi ghi FILE) -> tu dich lai online ngay.
+        # Dang ban -> hen sau khi dot xong (tick sau dot se goi lai).
+        if not self._gui_busy():
+            self._start_image_upgrade()
+
+    def _n3_offline_paras(self):
+        """MINORFIX-C A5(1): so doan dich offline DU PHONG (che do (2)) con trong bang
+        trang - khong tinh doan dich o che do (3) (khong bao gio tu nang cap)."""
+        n = 0
+        for p in getattr(self, "pages", None) or []:
+            if p.get("offline_only_mode"):
+                continue
+            try:
+                n += int(p.get("offline") or 0)
+            except (TypeError, ValueError):
+                pass
+        return n
+
+    def _tick_upgrade_finish(self):
+        """MINORFIX-C A5(1): dot nang cap (tick 'offline_job') vua xong -> so doan da len
+        ban Google = truoc - sau. Kho con viec -> gop vao lan bao cua kho (lay so lon hon,
+        1 thong bao); kho het viec -> bao ngay 1 lan."""
+        before = getattr(self, "_tick_upgrade_before", None)
+        self._tick_upgrade_before = None
+        if before is None:
+            return
+        n = max(0, int(before) - self._n3_offline_paras())
+        if not n:
+            return
+        try:
+            left = _upgrade_count(self.translator.pending_offline_upgrades())
+        except Exception:
+            left = 0
+        if left:
+            self._tick_upgraded = n  # _on_pending_upgrade_done gop (max) va bao 1 lan
+        else:
+            self._on_offline_upgraded(n)
+
+    def _on_offline_upgraded(self, n):
+        """Bao 1 LAN moi dot nang cap: 'Da nang cap N doan dich offline...'.
+        n: so doan (int) / danh sach doan da nang cap (list) / dict."""
+        n = _upgrade_count(n)
+        if n <= 0 or getattr(self, "_upgrade_reported", False):
+            return
+        self._upgrade_reported = True
+        msg = self.t("n3_upgraded", n=n)
+        self.set_status(msg)
+        self.log("✓ " + msg)
+
+    # ------------------------------------------------------------------ G3a BLOCKER-2 (N3)
+    # Tu nang cap doan dich offline len ban Google KHONG can user bam gi:
+    #   - luc mo app (con viec tu lan truoc) va luc ket thuc moi viec (dot
+    #     dich / xuat PDF giu bo cuc): 1 lan thu Google nhe o luong nen ->
+    #     dung duoc thi dich lai + thay file nguyen tu, bao 1 lan;
+    #   - Google con bi chan (cooldown 429 / cho xac minh) -> hen lai dung luc
+    #     het chan (khong goi vo ich); loi mang -> gian cach tang dan (toi 1 gio).
+    def _gui_busy(self):
+        """Dang co viec dung translator: dot dich, xuat PDF giu bo cuc, nang cap."""
+        th = getattr(self, "job_thread", None)
+        if th is not None and th.is_alive():
+            return True
+        lt = getattr(self, "_layout_thread", None)
+        if lt is not None and lt.is_alive():
+            return True
+        ut = getattr(self.translator, "_upgrade_thread", None)
+        return bool(ut is not None and ut.is_alive())
+
+    def _schedule_pending_upgrade(self, delay=0.0):
+        if getattr(self, "_destroying", False):
+            return
+        aid = getattr(self, "_pending_upgrade_after_id", None)
+        if aid is not None:
+            try:
+                self.after_cancel(aid)
+            except Exception:
+                pass
+        try:
+            ms = max(0, int(float(delay) * 1000))
+        except (TypeError, ValueError):
+            ms = 0
+        self._pending_upgrade_due = time.time() + ms / 1000.0  # bao cao/test
+        self._pending_upgrade_after_id = self.after(ms, self._pending_upgrade_tick)
+
+    def _pending_upgrade_tick(self):
+        self._pending_upgrade_after_id = None
+        # FIXC (G3c NEW-MAJOR-4): settings.json dang bi khoa -> chua biet user
+        # chon che do gi -> KHONG tu nang cap len Google (doi mo khoa roi hen lai).
+        if (
+            getattr(self, "_destroying", False)
+            or self.settings.get("offline_only")
+            or self.settings.get("_settings_unreadable")
+        ):
+            return
+        try:
+            n = _upgrade_count(self.translator.pending_offline_upgrades())
+        except Exception:
+            n = 0
+        if not n:
+            self._upgrade_after_job = False
+            # FIXC (G2 muc 6): het viec trong kho nhung van co the con trang
+            # ANH cho dich lai (trang anh khong vao kho).
+            self._start_image_upgrade()
+            return
+        if self._gui_busy():
+            # Dang dich / dang xuat: viec ket thuc se goi lai (va hen du phong).
+            self._schedule_pending_upgrade(60)
+            return
+        try:
+            wait = float(self.translator.online_policy.upgrade_wait())
+        except Exception:
+            wait = 0.0
+        if wait > 0 and not getattr(self, "_upgrade_after_job", False):
+            # Google con bi chan: hen dung luc het chan (ton trong cooldown).
+            self._schedule_pending_upgrade(wait)
+            return
+        self._upgrade_after_job = False
+        self._start_pending_upgrade()
+        # FIXC (G2 muc 6): cung luc do, dich lai cac trang ANH con doan cho.
+        self._start_image_upgrade()
+
+    def _start_pending_upgrade(self):
+        fn = getattr(self.translator, "upgrade_offline_blocks", None)
+        if not callable(fn):
+            return False
+        _q = self.job_queue
+        # 1 dot nang cap = 1 lan bao: backend goi CA on_done(...) LAN
+        # on_offline_upgraded(n, notice) cho cung 1 dot.
+        self._upgrade_reported = False
+        # FIXC (G2 muc 6): dang ky nguon "store" truoc khi chay - de bao GOP
+        # 1 lan voi nang cap trang anh ("image") neu ca 2 chay song song.
+        _srcs = getattr(self, "_upgrade_pending_sources", None)
+        if _srcs is None:
+            _srcs = self._upgrade_pending_sources = set()
+        _srcs.add("store")
+        try:
+            r = fn(lambda k=0, *a: _q.put(("pending_upgrade_done", k)))
+        except Exception as e:  # noqa: BLE001
+            _srcs.discard("store")
+            self.log(self.t("log_error", e=_safe_err(e)))
+            return False
+        if r != "started":
+            _srcs.discard("store")
+        return r == "started"
+
+    # ------------------------------------------------------------------ FIXC (G2 muc 6)
+    # Trang ANH con doan dich offline / that bai: khong vao kho
+    # PendingUpgrades (kho chi ghi FILE) nen phai tu dich lai rieng khi
+    # Google ve. Trang Office trong bang trang chi la bao cao (noi dung that
+    # nam trong file .docx/.xlsx/.pptx) -> file Office duoc nang cap qua kho
+    # (upgrade_job dich lai ca file), o day chi dich lai trang ANH.
+    _IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".gif")
+
+    def _image_upgrade_pages(self):
+        """Trang anh con doan offline/that bai, DUOC phep tu dich lai online."""
+        if _translate_mode_of(self) in ("offline_only", "unknown"):
+            return []
+        out = []
+        for p in self.pages:
+            if p.get("offline_only_mode"):
+                continue  # NEW-MAJOR-1 / FIXM: khoi dich offline o che do (3) giu nguyen, khong tu nang cap
+            if not (p.get("offline") or p.get("failed_paras")):
+                continue
+            if (p.get("source") or "").lower().endswith(self._IMAGE_EXTS):
+                out.append(p)
+        return out
+
+    def _start_image_upgrade(self):
+        pages = self._image_upgrade_pages()
+        if not pages:
+            return False
+        if self._gui_busy():
+            return False  # dot xong tick se goi lai
+        _th = getattr(self, "_image_upgrade_thread", None)
+        if _th is not None and _th.is_alive():
+            return False
+        _srcs = getattr(self, "_upgrade_pending_sources", None)
+        if _srcs is None:
+            _srcs = self._upgrade_pending_sources = set()
+        _srcs.add("image")
+        # 1 dot nang cap = 1 lan bao (xem _start_pending_upgrade): reset o day
+        # de dot CHI co trang anh (khong co viec kho) van bao duoc.
+        self._upgrade_reported = False
+        # _current_options doc combo Tk -> CHI goi o luong GUI, truyen vao luong nen.
+        _opts = self._current_options()
+        _th = threading.Thread(target=self._image_upgrade_run, args=(pages, _opts),
+                              daemon=True, name="sachdich-image-upgrade")
+        self._image_upgrade_thread = _th
+        _th.start()
+        return True
+
+    def _image_upgrade_run(self, pages, opts):
+        n = 0
+        try:
+            for p in pages:
+                before = int(p.get("offline") or 0) + int(p.get("failed_paras") or 0)
+                if before <= 0:
+                    continue
+                _old_trans = p.get("trans")
+                _old_off = p.get("offline")
+                _old_fail = p.get("failed_paras")
+                try:
+                    self._translate_page_data(p, opts)
+                except Exception:
+                    pass
+                if not (p.get("trans") or "").strip():
+                    # Dich lai loi giua chung (mang rot lai...): GIU BAN CU,
+                    # khong dem la da nang cap, khong de trang mat ban dich.
+                    p["trans"] = _old_trans
+                    if _old_off:
+                        p["offline"] = _old_off
+                    if _old_fail:
+                        p["failed_paras"] = _old_fail
+                    p["translate_error"] = True
+                    continue
+                after = int(p.get("offline") or 0) + int(p.get("failed_paras") or 0)
+                # MINORFIX-C A5(3): doan DAU cua trang thuong vuong luot do Google (cooldown /
+                # khoang nghi vua het) -> giu offline trong khi cac doan sau da len Google;
+                # truoc day doan do duoc nang cap o 1 dot KHAC khong bao -> thong bao ghi
+                # "3" khi 4 doan len Google. Co tien trien ma con doan -> dich lai trang ngay
+                # (toi 2 lan nua; TM giu doan da xong, khong gui lai) -> 1 thong bao, dung so.
+                _round = 0
+                while 0 < after < before and _round < 2:
+                    _round += 1
+                    _prev = after
+                    _keep = (p.get("trans"), p.get("offline"), p.get("failed_paras"))
+                    try:
+                        self._translate_page_data(p, opts)
+                    except Exception:
+                        pass
+                    if not (p.get("trans") or "").strip():
+                        p["trans"], _o, _f = _keep
+                        if _o:
+                            p["offline"] = _o
+                        if _f:
+                            p["failed_paras"] = _f
+                        break
+                    after = int(p.get("offline") or 0) + int(p.get("failed_paras") or 0)
+                    if after >= _prev:
+                        break
+                n += max(0, before - after)
+                self.job_queue.put(("page", None))
+        finally:
+            self.job_queue.put(("pending_upgrade_done", ("image", n)))
+
+    def _on_pending_upgrade_done(self, n):
+        # FIXC (G2 muc 6): bao GOP 1 lan - nang cap kho ("store") va nang cap
+        # trang anh ("image") co the chay song song; doi ca 2 nguon bao xong
+        # moi bao tong 1 lan (tranh bao 2 lan / bao thieu so doan).
+        if isinstance(n, tuple):
+            _src, _n = n
+        else:
+            _src, _n = "store", n
+        _n = _upgrade_count(_n)
+        _srcs = getattr(self, "_upgrade_pending_sources", None)
+        if _srcs is None:
+            _srcs = self._upgrade_pending_sources = set()
+        _total = getattr(self, "_upgrade_pending_total", 0) + _n
+        self._upgrade_pending_total = _total
+        _srcs.discard(_src)
+        if _srcs:
+            return  # doi nguon con lai bao xong moi bao 1 lan
+        self._upgrade_pending_total = 0
+        # MINORFIX-C A5(1): so doan dot nang cap (tick) vua dua len Google - lay so LON hon
+        # (cung cac doan do: kho dem lai khi xuat lai file PDF; file Office kho tra 0).
+        _tick_n = int(getattr(self, "_tick_upgraded", 0) or 0)
+        self._tick_upgraded = 0
+        _total = max(_total, _tick_n)
+        self._on_offline_upgraded(_total)
+        try:
+            left = _upgrade_count(self.translator.pending_offline_upgrades())
+        except Exception:
+            left = 0
+        if not left:
+            self._pending_upgrade_attempts = 0
+            return
+        # Con viec (Google chua dung duoc / file dang mo...): thu lai sau, gian
+        # cach tang dan 2-4-8... phut, toi da 1 gio; co tien trien -> lam lai tu dau.
+        k = 0 if _total else getattr(self, "_pending_upgrade_attempts", 0) + 1
+        self._pending_upgrade_attempts = k
+        self._schedule_pending_upgrade(min(3600, 60 * (2 ** min(k + 1, 6))))
+
+    def _on_upgrade_skipped(self, notice):
+        """MAJOR-3: file ket qua user da sua -> khong ghi de, bao 1 cau."""
+        try:
+            from .warn_i18n import for_user
+
+            msg = for_user(notice, getattr(self, "_lang", "vi"))
+        except Exception:
+            msg = notice
+        self.set_status(msg)
+        self.log("ⓘ " + msg)
+
+    def _user_warn(self, w):
+        """Canh bao trang -> cau cho nguoi dung (ngon ngu giao dien, khong ma
+        loi / ma doan noi bo). Ban day du van trong bao cao JSON + file log."""
+        try:
+            from .warn_i18n import for_user
+
+            return _user_visible(for_user(w, getattr(self, "_lang", "vi")))
+        except Exception:
+            return _user_visible(w)
+
+    def _user_report_text(self, text):
+        """Bao cao (nhieu dong) cho nguoi dung: dong canh bao '  - ...' dich
+        theo ngon ngu giao dien; moi dong bo ma loi / ma doan noi bo."""
+        try:
+            from .warn_i18n import for_user, strip_tech
+        except Exception:
+            return text
+        lang = getattr(self, "_lang", "vi")
+        out = []
+        for line in str(text or "").split("\n"):
+            # B5: ma kiem chung sau xuat "[E-LOST-BLOCK] " (khong co so -> strip_tech
+            # khong bat) chi de cho bao cao ky thuat, khong hien cho nguoi dung.
+            line = _AUDIT_CODE_RE.sub("", line)
+            if line.startswith("  - "):
+                line = "  - " + for_user(line[4:], lang)
+            out.append(strip_tech(line))
+        return "\n".join(out)
+
+    def _hook_offline(self):
+        """Bao trang thai dich offline ve GUI qua job_queue (an toan luong):
+        luc tu chuyen sang offline + tien do tai goi ngon ngu lan dau."""
+        # FIXH-P (G3g G-3): goi tren LUONG dich -> che do hien tai cho biet doan nay
+        # dich offline vi che do (3) hay vi Google loi (dang o (3): khong hua Google).
+        self.translator.on_offline = lambda: self.job_queue.put(
+            ("offline_active", "mode3" if _translate_mode_of(self) == "offline_only" else None))
+        # Thong bao dich vu (Google mat ket noi...): translator goi trong LUONG DICH ->
+        # day qua job_queue (an toan luong), GUI hien NGAY (dong cam o the
+        # Dich + log + thanh trang thai), khong cho het dot dich.
+        _tr = self.translator
+
+        def _notice(provider, text, _tr=_tr):
+            try:
+                rem = float(_tr.cooldown.remaining(provider))
+            except Exception:
+                rem = None
+            self.job_queue.put(("provider_notice", (provider, text, rem)))
+
+        self.translator.on_provider_notice = _notice
+        # N3 (user 22:00) - giao dien voi translator (backend), moi ham goi tu
+        # LUONG DICH nen day qua job_queue:
+        #   on_offline_decision(reason, retry_at)  Google/online khong dung duoc,
+        #       translator dang CHO (mac dinh) - hoi user co dich offline ngay?
+        #   on_online_back()                       online dung lai -> dich tiep
+        #   on_offline_upgraded(n)                 da dich lai n doan offline
+        # GUI goi lai: choose_offline_now(), choose_wait_online(),
+        #   pending_offline_upgrades(), upgrade_offline_blocks(on_done).
+        try:
+            _tr.on_offline_decision = lambda reason=None, retry_at=None: self.job_queue.put(
+                ("offline_decision", (reason, retry_at))
+            )
+            _tr.on_online_back = lambda *a: self.job_queue.put(("online_back", None))
+
+            # API that cua backend (app/online_policy.py): on_online_status(info)
+            # state "waiting" (moi lan doi lich thu lai) / "resumed" (Google co lai).
+            # (job_queue doc LUC GOI - _hook_offline chay trong __init__ truoc khi
+            # job_queue duoc tao; doc som -> AttributeError bi nuot = mat hook.)
+            def _status(info):
+                _q = self.job_queue
+                st = (info or {}).get("state")
+                if st == "waiting":
+                    _q.put(("online_wait", ((info or {}).get("reason"), (info or {}).get("retry_at"))))
+                elif st == "resumed":
+                    _q.put(("online_back", None))
+
+            _tr.on_online_status = _status
+            _tr.on_offline_upgraded = lambda n=0, *a: self.job_queue.put(("offline_upgraded", n))
+            _tr.on_offline_upgrade_skipped = lambda notice="": self.job_queue.put(("upgrade_skipped", notice))
+            # OCRV: ngung tu thu 1 file sau MAX_STALLS luot khong tien trien -> 1 cau.
+            _tr.on_offline_upgrade_gave_up = lambda notice="": self.job_queue.put(("upgrade_skipped", notice))
+        except Exception:
+            pass
+        try:
+            from . import offline_mt as _omt
+
+            _omt.progress_hook = lambda pair, got, total: self.job_queue.put(
+                ("offline_dl", (pair, got, total))
+            )
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------ N5 bo dich offline (tai khi can)
+    # User 23:07: bo dich offline KHONG con kem san - tai theo cap ngon ngu.
+    # Giao dien voi backend (app/model_store.py, worker dong goi):
+    #   list_pairs() -> [{pair, src, dst, size_bytes, status}]  status: missing |
+    #                   installed | broken (| downloading)
+    #   download(pair, on_progress(got, total), cancel: threading.Event)  CHAN,
+    #                   GUI goi o luong nen; raise khi loi; tra ve khi xong/huy
+    #   delete(pair)
+    #   ensure_model_for(src, dst) -> list cap CON THIEU de dich src->dst
+    #                   (rong = san sang). KHONG tai.
+    # Chua co module -> muc "Dich offline" bao ro, khong loi.
+    _MS_OVERRIDE = None  # test gan backend gia
+    _MIGRATION_STARTED = False  # migrate_legacy chi 1 lan moi tien trinh
+
+    def _start_model_migration(self):
+        """N5: luc khoi dong, CHEP mo hinh offline dong goi trong ban cu sang
+        thu muc du lieu (model_store.migrate_legacy - khong xoa nguon). Chay o
+        luong nen (chep co the mat vai giay), 1 lan moi tien trinh; ket qua vao
+        nhat ky. Loi khong bao gio chan phan mem."""
+        if App._MIGRATION_STARTED:
+            return
+        # Ban cu chi ton tai o ban DONG GOI (.exe: _internal/offline_models, .old
+        # sau cap nhat). Chay tu ma nguon (dev/test) "ban cu" lai la thu muc
+        # offline_models cua repo -> chep hang tram MB vao thu muc nguoi dung
+        # moi lan chay test: bo qua (tru khi test gan backend gia).
+        if not (getattr(sys, "frozen", False) or self._MS_OVERRIDE is not None
+                or os.environ.get("SACHDICH_MIGRATE_MODELS") == "1"):
+            return
+        App._MIGRATION_STARTED = True
+        ms = self._model_store()
+        fn = getattr(ms, "migrate_legacy", None) if ms is not None else None
+        if not callable(fn):
+            return
+        q = self.job_queue
+
+        def _work():
+            try:
+                for line in fn() or []:
+                    # "id: nguon -> dich" / "id: lỗi chép ..." -> cau thuong, khong duong dan
+                    pid, _, rest = str(line).partition(":")
+                    key = "log_ms_migrate_failed" if "lỗi" in rest else "log_ms_migrated"
+                    q.put(("log", "ⓘ " + self.t(key, name=pid.strip())))
+            except Exception:  # noqa: BLE001
+                pass
+
+        threading.Thread(target=_work, name="sachdich-model-migrate", daemon=True).start()
+
+    def _model_store(self):
+        if self._MS_OVERRIDE is not None:
+            return self._MS_OVERRIDE
+        try:
+            from . import model_store as _ms  # noqa: F401
+
+            return _ms
+        except Exception:
+            return None
+
+    @staticmethod
+    def _ms_norm(item):
+        """Chuan hoa 1 muc tu list_pairs()/ensure_model_for() (dict hoac chuoi)."""
+        if isinstance(item, str):
+            item = {"pair": item}
+        d = dict(item or {})
+        pair = str(d.get("id") or d.get("pair") or f"{d.get('src', '?')}_{d.get('dst', '?')}")
+        src, _, dst = pair.replace("→", "_").replace("-", "_").partition("_")
+        size = d.get("size_bytes")
+        if size is None and d.get("size_mb") is not None:
+            size = float(d["size_mb"]) * 1024 * 1024
+        st = str(d.get("status") or ("installed" if d.get("installed") else "missing")).lower()
+        if st not in ("missing", "installed", "broken", "downloading"):
+            st = "broken" if st in ("corrupt", "damaged", "invalid", "error") else "missing"
+        return {"pair": pair, "src": d.get("src") or src, "dst": d.get("dst") or dst,
+                "size": int(size) if size else 0, "status": st, "kind": d.get("kind"),
+                "label": d.get("name"),
+                # model_store: % dang tai (ca khi tai o cua so khac) + phan da tai
+                # do (tai tiep, khong tai lai tu dau)
+                "pct": d.get("pct"), "resumable": int(d.get("resumable_bytes") or 0)}
+
+    def _ms_name(self, it, short=False):
+        """Ten 1 goi: cap ngon ngu (+ ten bo dich khi co nhieu goi cung cap,
+        vd VinAI / Argos). Goi da ngon ngu (src '*') -> ten goi."""
+        if it.get("src") in ("*", None, "") or it.get("dst") in ("*", None, ""):
+            return str(it.get("label") or it["pair"])
+        base = f"{self._lang_label(it['src'])} → {self._lang_label(it['dst'])}"
+        if short:  # the N3 / thanh trang thai: chi cap ngon ngu (1 dong o 125%)
+            return base
+        lab = str(it.get("label") or "")
+        short = lab.split(" ")[0] if lab else ""
+        return f"{base} ({short})" if short and it.get("kind") else base
+
+    def _lang_label(self, code):
+        """Ten ngon ngu (ten goc cua chinh ngon ngu do, nhu o chon ngon ngu;
+        bo phan chu thich trong ngoac de khong lan chu Viet o giao dien en/fr)."""
+        try:
+            code = code if code in LANGS else {"zh": "zh-CN", "zt": "zh-TW", "he": "iw", "nb": "no", "tl": "fil"}.get(code, code)
+            nm = LANGS[code]["name"]
+            return re.sub(r"\s*\([^)]*\)", "", nm).strip() or code
+        except Exception:
+            return str(code)
+
+    @staticmethod
+    def _pct(got, tot):
+        """% tai (lam tron, 0..100; chi 100 khi xong that)."""
+        if not tot:
+            return 0
+        v = int(round(got * 100.0 / tot))
+        return 99 if v >= 100 and got < tot else max(0, min(100, v))
+
+    @staticmethod
+    def _ms_mb(size):
+        return f"{max(1, round(size / (1024 * 1024)))} MB" if size else "?"
+
+    def _ms_error_text(self, err, name):
+        """Loi tai -> cau de hieu (khong ma ky thuat); ban ky thuat vao nhat ky.
+        Backend that (app/model_store.py) gan i18n_key cho moi loi."""
+        ik = str(getattr(err, "i18n_key", "") or "")
+        # model_store gan i18n_key: model_dl_no_network / _integrity / _not_pinned
+        # / _disk_space / _busy / _failed, model_unknown -> chuoi cung ten.
+        if ik and ik in i18n.STRINGS.get(getattr(self, "_lang", "vi"), {}):
+            return self.t(ik, name=name)
+        r = str(err or "").lower()
+        if re.search(r"no space|disk|errno 28|đầy|het cho|hết chỗ", r):
+            key = "model_dl_disk_space"
+        elif re.search(r"connect|network|timeout|timed out|dns|resolve|getaddrinfo|unreachable|urlopen|ssl|mạng|offline|11001|10060", r):
+            key = "model_dl_no_network"
+        else:
+            key = "model_dl_failed"
+        return self.t(key, name=name)
+
+    def _ms_pairs(self):
+        ms = self._model_store()
+        if ms is None or not callable(getattr(ms, "list_pairs", None)):
+            return None
+        try:
+            out = [self._ms_norm(x) for x in (ms.list_pairs() or [])]
+        except Exception as e:  # noqa: BLE001
+            self.log("ⓘ model_store.list_pairs: " + _safe_err(e))
+            return None
+        dl = getattr(self, "_ms_dl", {})
+        for it in out:
+            if it["pair"] in dl:
+                it["status"] = "downloading"
+        return out
+
+    def _ms_cur_pct(self, it):
+        """% dang tai: tu tien do cua chinh cua so nay; neu goi dang duoc tai o
+        cua so/tien trinh khac -> 'pct' ma list_pairs() bao (toi da 99)."""
+        pair = it["pair"]
+        got, tot = (getattr(self, "_ms_prog", {}) or {}).get(pair, (0, 0))
+        mine = pair in (getattr(self, "_ms_dl", {}) or {})
+        if not mine and not tot and it.get("pct") is not None:
+            try:
+                return max(0, min(99, int(it["pct"])))
+            except (TypeError, ValueError):
+                return 0
+        return self._pct(got, tot)
+
+    def _ms_status_text(self, it):
+        if it["status"] == "downloading":
+            return self.t("ms_st_downloading", pct=self._ms_cur_pct(it))
+        if it["status"] == "broken" and self._oo_view():
+            return self.t("ms_st_broken_oo")  # chi online: khong moi tai lai
+        return self.t("ms_st_" + it["status"])
+
+    def _build_offline_models(self, f):
+        """Muc Cai dat > Dich offline: moi cap 1 dong (ten, dung luong, trang
+        thai, thanh tien do, nut Tai/Huy/Xoa) + dong loi de hieu."""
+        self._ms_frame = f
+        self._ms_rows = {}
+        for w in f.winfo_children():
+            w.destroy()
+        # ONL (user 2026-11-26 14:12): o "Chỉ dịch online" cu o day da gop vao
+        # lua chon 3 che do o muc "Dịch vụ dịch" ngay tren; con dong goi y tai.
+        top = ttk.Frame(f)
+        top.grid(row=0, column=0, columnspan=6, sticky="we", padx=0, pady=(2, 0))
+        hint = ttk.Label(top, text=self.t("ms_hint_online_only" if self._oo_view() else "ms_hint"),
+                         style="Muted.TLabel", wraplength=900, justify="left")
+        self._ms_hint_lbl = hint
+        hint.pack(fill="x", padx=6, pady=(2, 4))
+        for _lb in (hint,):
+            _lb.bind("<Configure>", lambda _e, lb=_lb: lb.winfo_width() > 100
+                     and lb.configure(wraplength=lb.winfo_width() - 4), add="+")
+        pairs = self._ms_pairs()
+        if pairs is None:
+            ttk.Label(f, text=self.t("ms_unavailable"), style="Muted.TLabel").grid(
+                row=1, column=0, columnspan=6, sticky="w", padx=6, pady=4)
+            self._ms_err = ttk.Label(f, text="", style="Warn.TLabel")
+            return
+        if not pairs:
+            ttk.Label(f, text=self.t("ms_empty"), style="Muted.TLabel").grid(
+                row=1, column=0, columnspan=6, sticky="w", padx=6, pady=4)
+        f.columnconfigure(0, weight=0)
+        f.columnconfigure(3, weight=1)
+        # Cot trang thai: rong theo trang thai THUONG (chua tai / da tai / hong /
+        # dang tai 100%); chuoi dai hiem gap (ms_st_broken_oo, ~45 ky tu) XUONG
+        # DONG thay vi xin rong ca cot -> truoc day cot nay xin 382px va luoi bop
+        # cot dung luong con 45px ("152 MB" bi cat, ui_audit 1366@1.25).
+        try:
+            import tkinter.font as _tkf
+
+            _sty = ttk.Style()
+
+            def _fm(style):  # font THAT cua style (Ok/Warn = dam, rong hon)
+                fn = _sty.lookup(style, "font") or "TkDefaultFont"
+                try:
+                    return _tkf.nametofont(fn)
+                except Exception:
+                    return _tkf.Font(font=fn)
+
+            _st_w = max(_fm(sty).measure(t) for sty, t in (
+                ("TLabel", self.t("ms_st_missing")), ("Ok.TLabel", self.t("ms_st_installed")),
+                ("Warn.TLabel", self.t("ms_st_broken")), ("TLabel", self.t("ms_st_downloading", pct=100)))) + 8
+        except Exception:
+            _st_w = 200
+        f.columnconfigure(2, minsize=_st_w)
+        for i, it in enumerate(pairs, start=1):
+            name = ttk.Label(f, text=self._ms_name(it))
+            name.grid(row=i, column=0, sticky="w", padx=6, pady=2)
+            size = ttk.Label(f, text=self._ms_mb(it["size"]), style="Muted.TLabel")
+            size.grid(row=i, column=1, sticky="e", padx=6, pady=2)
+            st = ttk.Label(f, text="", wraplength=_st_w, justify="left")
+            st.grid(row=i, column=2, sticky="w", padx=6, pady=2)
+            bar = ttk.Progressbar(f, mode="determinate", maximum=100, length=160)
+            bar.grid(row=i, column=3, sticky="we", padx=6, pady=2)
+            btn = ttk.Button(f, text="", command=lambda p=it["pair"]: self._ms_action(p))
+            btn.grid(row=i, column=4, sticky="we", padx=3, pady=2)
+            dele = ttk.Button(f, text=self.t("ms_btn_delete"), command=lambda p=it["pair"]: self._ms_delete(p))
+            dele.grid(row=i, column=5, sticky="we", padx=3, pady=2)
+            self._ms_rows[it["pair"]] = {"item": it, "status": st, "bar": bar, "btn": btn, "del": dele}
+            self._ms_paint(it["pair"])
+        # N6 (realfix D): tai bo dich co tieng Viet -> tai KEM bo du phong chat
+        # luong cao M2M100 (tick san, tuy chon, ghi dung luong). Do that: M2M100
+        # cuu cac cau bo chinh bi cong chat luong tu choi.
+        self._ms_m2m_chk = None
+        if not hasattr(self, "ms_m2m_var"):
+            self.ms_m2m_var = tk.BooleanVar(value=True)
+        _m2m = self._ms_rows.get("m2m100")
+        if _m2m is not None and _m2m["item"]["status"] != "installed":
+            self._ms_m2m_chk = ttk.Checkbutton(
+                f, variable=self.ms_m2m_var,
+                text=self.t("ms_m2m_opt", mb=self._ms_mb(_m2m["item"]["size"])))
+            self._ms_m2m_chk.grid(row=len(pairs) + 1, column=0, columnspan=6, sticky="w", padx=6, pady=(4, 0))
+            self._ms_m2m_why = ttk.Label(f, text=self.t("ms_m2m_why"), style="Muted.TLabel",
+                                         wraplength=900, justify="left")
+            self._ms_m2m_why.grid(row=len(pairs) + 2, column=0, columnspan=6, sticky="we", padx=(28, 6))
+        self._ms_err = ttk.Label(f, text="", style="Warn.TLabel", wraplength=900, justify="left")
+        self._ms_err.grid(row=len(pairs) + 3, column=0, columnspan=6, sticky="we", padx=6, pady=(2, 4))
+
+    def _ms_paint(self, pair):
+        r = (getattr(self, "_ms_rows", {}) or {}).get(pair)
+        if not r:
+            return
+        it = r["item"]
+        try:
+            r["status"].configure(text=self._ms_status_text(it),
+                                  style={"installed": "Ok.TLabel", "broken": "Warn.TLabel"}.get(it["status"], "TLabel"))
+            got, tot = (getattr(self, "_ms_prog", {}) or {}).get(pair, (0, 0))
+            mine = pair in (getattr(self, "_ms_dl", {}) or {})
+            if it["status"] == "downloading":
+                r["bar"].grid()
+                r["bar"].configure(value=self._ms_cur_pct(it))
+            elif it["status"] == "installed":
+                r["bar"].grid()
+                r["bar"].configure(value=100)
+            else:
+                r["bar"].grid_remove()
+            key = {"missing": "ms_btn_download", "broken": "ms_btn_redownload",
+                   "downloading": "ms_btn_cancel", "installed": None}[it["status"]]
+            if key:
+                if key == "ms_btn_download" and 0 < it.get("resumable", 0) < it["size"]:
+                    txt = self.t("ms_btn_resume_mb", mb=self._ms_mb(it["size"] - it["resumable"]))
+                elif key == "ms_btn_download":
+                    txt = self.t("ms_btn_download_mb", mb=self._ms_mb(it["size"]))
+                else:
+                    txt = self.t(key)
+                # dang tai o cua so/tien trinh khac -> khong huy duoc tu day
+                _st = "disabled" if (key == "ms_btn_cancel" and not mine) else "normal"
+                r["btn"].configure(text=txt, state=_st)
+                if self._oo_view() and key != "ms_btn_cancel":
+                    r["btn"].grid_remove()  # G3a chi online: khong moi tai bo dich
+                else:
+                    r["btn"].grid()
+            else:
+                r["btn"].grid_remove()
+            if it["status"] in ("installed", "broken"):
+                r["del"].grid()
+            else:
+                r["del"].grid_remove()
+        except tk.TclError:
+            pass
+
+    def _ms_set_status(self, pair, status):
+        r = (getattr(self, "_ms_rows", {}) or {}).get(pair)
+        if r:
+            r["item"]["status"] = status
+            self._ms_paint(pair)
+
+    def _ms_action(self, pair):
+        if pair in getattr(self, "_ms_dl", {}):
+            self._ms_cancel(pair)
+        else:
+            self._ms_download(pair)
+
+    def _ms_download(self, pair, on_done=None, size=0):
+        """Tai 1 cap o luong nen. on_done(ok, err_text) chay tren luong GUI."""
+        ms = self._model_store()
+        if ms is None or not callable(getattr(ms, "download", None)):
+            if on_done:
+                on_done(False, self.t("ms_unavailable"))
+            return False
+        self._ms_dl = dict(getattr(self, "_ms_dl", {}) or {})
+        self._ms_prog = dict(getattr(self, "_ms_prog", {}) or {})
+        if pair in self._ms_dl:
+            return True
+        cancel = threading.Event()
+        self._ms_dl[pair] = (cancel, on_done)
+        self._ms_prog[pair] = (0, size)
+        self._ms_set_status(pair, "downloading")
+        if getattr(self, "_ms_err", None) is not None:
+            try:
+                self._ms_err.configure(text="")
+            except tk.TclError:
+                pass
+        q = self.job_queue
+
+        def _work():
+            err = None
+            try:
+                ms.download(pair, lambda got, total: q.put(("ms_progress", (pair, got, total))), cancel)
+            except Exception as e:  # noqa: BLE001
+                err = None if cancel.is_set() else e  # DownloadCancelled = huy, khong phai loi
+            q.put(("ms_done", (pair, err, cancel.is_set())))
+
+        threading.Thread(target=_work, name="sachdich-model-dl", daemon=True).start()
+        return True
+
+    def _ms_cancel(self, pair):
+        ent = (getattr(self, "_ms_dl", {}) or {}).get(pair)
+        if ent:
+            ent[0].set()
+            r = (getattr(self, "_ms_rows", {}) or {}).get(pair)
+            if r:
+                try:
+                    r["btn"].configure(state="disabled")
+                except tk.TclError:
+                    pass
+
+    def _ms_on_progress(self, pair, got, total):
+        self._ms_prog = dict(getattr(self, "_ms_prog", {}) or {})
+        self._ms_prog[pair] = (int(got or 0), int(total or 0))
+        self._ms_paint(pair)
+        if getattr(self, "_n3_dl_pair", None) == pair:
+            self._n3_dl_paint()
+
+    def _ms_on_done(self, pair, err, cancelled):
+        ent = (getattr(self, "_ms_dl", {}) or {}).pop(pair, None)
+        on_done = ent[1] if ent else None
+        r = (getattr(self, "_ms_rows", {}) or {}).get(pair)
+        name = self._ms_name(r["item"]) if r else pair.replace("_", " → ")
+        if cancelled:
+            self._ms_set_status(pair, "missing")
+            msg = self.t("ms_cancelled", name=name)
+            ok = False
+        elif err is not None:
+            # chi tiet ky thuat chi o nhat ky: loi model_store -> ma i18n + loai loi
+            # (khong chuoi loi tho/duong dan); loi khac -> ma E-XXX qua _safe_err.
+            _ik = getattr(err, "i18n_key", None)
+            self.log("ⓘ " + (f"{_ik} ({type(err).__name__})" if _ik else _safe_err(err)))
+            # backend de lai file hong? -> doc lai trang thai that
+            st = "missing"
+            for it in self._ms_pairs() or []:
+                if it["pair"] == pair:
+                    st = it["status"] if it["status"] != "downloading" else "missing"
+            self._ms_set_status(pair, st)
+            msg = self._ms_error_text(err, name)
+            ok = False
+        else:
+            self._ms_set_status(pair, "installed")
+            msg = self.t("ms_done", name=name)
+            ok = True
+            if pair == "m2m100" and getattr(self, "_ms_m2m_chk", None) is not None:
+                try:  # da co M2M100 -> bo o goi y kem
+                    self._ms_m2m_chk.grid_remove()
+                    self._ms_m2m_why.grid_remove()
+                except (tk.TclError, AttributeError):
+                    pass
+        self.log(("✓ " if ok else "⚠ ") + msg)
+        if ok:
+            try:  # FIXI-P (H-2): dang cho bo offline cho trang (3) -> tu dich tiep
+                self.after(50, self._packwait_on_pack_ready)
+            except Exception:  # noqa: BLE001
+                pass
+        if getattr(self, "_ms_err", None) is not None:
+            try:
+                self._ms_err.configure(text="" if ok else msg)
+            except tk.TclError:
+                pass
+        if not on_done:
+            self.set_status(msg)
+            if ok and pair != "m2m100" and r is not None:
+                # N6: tai tu Cai dat > Dich offline -> tai kem M2M100 neu duoc tick
+                self._start_optional_m2m(self._ms_settings_wants_m2m(r["item"]))
+        if on_done:
+            # the N3 / thanh trang thai: ten ngan (chi cap ngon ngu) -> 1 dong o 125%
+            sname = self._ms_name(r["item"], short=True) if r else name
+            if ok:
+                smsg = None
+            elif err is not None and not cancelled:
+                smsg = self._ms_error_text(err, sname)
+            else:
+                smsg = self.t("ms_cancelled", name=sname)
+            on_done(ok, smsg)
+
+    def _ms_settings_wants_m2m(self, it):
+        """N6: muc M2M100 can tai kem sau khi tai xong goi `it` tu Cai dat, hoac
+        None. Chi khi o 'tai kem' dang tick, M2M100 chua co/chua tai, va
+        model_store.ensure_model_for() cua cap co tieng Viet ma goi nay phuc vu
+        (vd goi fr->en phuc vu fr->vi qua tieng Anh) goi y 'm2m100'."""
+        chk = getattr(self, "_ms_m2m_chk", None)
+        try:
+            if chk is None or not chk.winfo_manager() or not bool(self.ms_m2m_var.get()):
+                return None
+        except tk.TclError:
+            return None
+        ms = self._model_store()
+        fn = getattr(ms, "ensure_model_for", None)
+        if not callable(fn):
+            return None
+        a, b = str(it.get("src") or ""), str(it.get("dst") or "")
+        if a in ("", "*") or b in ("", "*"):
+            return None
+        cands = [(a, b)]
+        if b == "en" and a != "vi":
+            cands.append((a, "vi"))
+        if a == "en" and b != "vi":
+            cands.append(("vi", b))
+        for s_, d_ in cands:
+            try:
+                res = fn(s_, d_)
+            except Exception as e:  # noqa: BLE001
+                self.log("ⓘ model_store.ensure_model_for: " + _safe_err(e))
+                continue
+            if isinstance(res, dict) and "m2m100" in (res.get("optional") or []):
+                self._ms_last_optional = list(res.get("optional") or [])
+                return self._ms_optional_m2m()
+        return None
+
+    def _ms_delete(self, pair):
+        ms = self._model_store()
+        r = (getattr(self, "_ms_rows", {}) or {}).get(pair)
+        name = self._ms_name(r["item"]) if r else pair
+        try:
+            ok = ms.delete(pair)
+        except Exception as e:  # noqa: BLE001
+            self.log("ⓘ " + _safe_err(e))
+            ok = False
+        if ok is False:  # model_store.delete -> bool (None = backend cu, coi la xong)
+            self.set_status(self.t("ms_err_delete", name=name))
+            self.log("⚠ " + self.t("ms_err_delete", name=name))
+            return
+        self._ms_set_status(pair, "missing")
+        msg = self.t("ms_deleted", name=name)
+        self.log(msg)
+        self.set_status(msg)
+
+    def _job_src_guess(self):
+        """FIXJ-P (AUDIT_FIXHI M-1): ngon ngu goc THAT cua dot khi user de "Tự nhận
+        diện" (mac dinh): ngon ngu translator da nhan dien cho trang (page['lang'],
+        ghi o _translate_page_data); khong co -> nhan dien tu chu goc cac trang
+        (bo trang Office: 'orig' la cau tom tat); van khong ro -> 'auto'."""
+        pages = list(getattr(self, "pages", []) or [])
+        for pg in reversed(pages):
+            lg = pg.get("lang") if isinstance(pg, dict) else None
+            # FIXK-P (G3j F10): chi nhan ma ngon ngu hop le (truoc day lang=12 -> "12→vi")
+            if isinstance(lg, str) and lg != "auto" and _LANG_CODE_RE.match(lg):
+                return lg
+        try:
+            from .translator import _detect_doc_language
+
+            paras = [str(pg.get("orig") or "") for pg in pages[-8:] if not pg.get("office")]
+            paras = [q for q in paras if q.strip()]
+            return (_detect_doc_language(paras) if paras else None) or "auto"
+        except Exception:  # noqa: BLE001
+            return "auto"
+
+    def _ms_missing_for_job(self):
+        """Cac cap con thieu de dich offline viec dang chay (rong = san sang,
+        None = khong biet / khong co backend)."""
+        ms = self._model_store()
+        if ms is None:
+            return None
+        try:
+            src = code_of(self.src_combo.get())
+            dst = code_of(self.dst_combo.get())
+        except Exception:
+            src, dst = "auto", "vi"
+        if src == "auto":
+            src = self._job_src_guess()  # FIXJ-P (AUDIT M-1)
+        fn = getattr(ms, "ensure_model_for", None)
+        try:
+            if callable(fn):
+                res = fn(src, dst)
+                if isinstance(res, dict):
+                    # N6: goi tuy chon (vd M2M100) model_store goi y cho cap nay
+                    self._ms_last_optional = list(res.get("optional") or [])
+                    # API that: {ready, missing:[id], download_bytes, index_pairs...}
+                    ids = list(res.get("missing") or [])
+                    if not ids:
+                        if res.get("ready") is False:
+                            # Khong co goi nao trong kho tai duoc cho cap nay (dich
+                            # offline chay voi allow_download=False -> khong tu tai
+                            # ngam) -> KHONG chuyen offline, van cho Google.
+                            return "unroutable"
+                        return []  # san sang
+                    by_id = {it["pair"]: it for it in (self._ms_pairs() or [])}
+                    return [by_id.get(i) or self._ms_norm({"id": i}) for i in ids]
+                return [self._ms_norm(x) for x in (res or [])]
+        except Exception as e:  # noqa: BLE001
+            self.log("ⓘ model_store.ensure_model_for: " + _safe_err(e))
+            return None
+        pairs = self._ms_pairs() or []
+        want = [it for it in pairs if it["src"] == src and it["dst"] == dst]
+        return [it for it in want if it["status"] != "installed"]
+
+    # --- N3 + N5: bam "Dich offline ngay" khi chua co bo dich -> de nghi tai ngay
+    def _n3_offer_download(self, missing, remember):
+        self._n3_dl_active = True
+        self._n3_dl_list = list(missing)
+        self._n3_dl_remember = bool(remember)
+        size = sum(it["size"] for it in missing)
+        self._n3_dl_size = size
+        try:
+            self._offline_msg.configure(text=self.t("n3_dl_need"))
+            self.btn_offline_now.pack_forget()
+            self.btn_n3_download.configure(text=self.t("btn_n3_download", mb=self._ms_mb(size)), state="normal")
+            self.btn_n3_download.pack(side="left", padx=2, before=self.btn_wait_online)
+            self._n3_dl_bar.pack_forget()
+        except (tk.TclError, AttributeError):
+            pass
+        self._n3_dl_what = ", ".join(dict.fromkeys(self._ms_name(it, short=True) for it in missing))
+        self.set_status(self.t("n3_dl_offer_status", what=self._n3_dl_what, mb=self._ms_mb(size)))
+        # N6: goi y kem bo du phong chat luong cao (tick san) neu model_store
+        # bao 'optional' co m2m100 va may chua co.
+        m2m = self._ms_optional_m2m(exclude=[it["pair"] for it in missing])
+        self._n3_dl_m2m = m2m
+        try:
+            if m2m is not None:
+                self.n3_m2m_var.set(True)
+                self.chk_n3_m2m.configure(text=self.t("n3_m2m_opt", mb=self._ms_mb(m2m["size"])))
+                if not self.chk_n3_m2m.winfo_manager():
+                    self.chk_n3_m2m.pack(side="bottom", anchor="w", padx=(4, 2), pady=(2, 0),
+                                         before=self._offline_msg)
+            elif self.chk_n3_m2m.winfo_manager():
+                self.chk_n3_m2m.pack_forget()
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _ms_optional_m2m(self, exclude=()):
+        """N6: muc M2M100 (bo du phong chat luong cao) neu lan hoi model_store
+        gan nhat (ensure_model_for()['optional']) goi y no, may chua co va chua
+        dang tai; nguoc lai None."""
+        if "m2m100" not in (getattr(self, "_ms_last_optional", None) or []) or "m2m100" in exclude:
+            return None
+        if "m2m100" in (getattr(self, "_ms_dl", {}) or {}):
+            return None
+        it = next((x for x in (self._ms_pairs() or []) if x["pair"] == "m2m100"), None)
+        if it is None:
+            it = self._ms_norm({"id": "m2m100", "src": "*", "dst": "*", "kind": "m2m", "name": "M2M100"})
+        return None if it["status"] in ("installed", "downloading") else it
+
+    def _start_optional_m2m(self, it):
+        """Tai M2M100 o NEN sau khi bo dich chinh da xong (khong bat viec dich
+        phai cho 1,2 GB). Tien do/loi/huy dung chung duong Cai dat > Dich offline."""
+        if it is None or "m2m100" in (getattr(self, "_ms_dl", {}) or {}):
+            return False
+        msg = self.t("log_m2m_opt_start", mb=self._ms_mb(it.get("size") or 0))
+        self.log("ⓘ " + msg)
+        return self._ms_download("m2m100", size=int(it.get("size") or 0))
+
+    def _n3_start_download(self):
+        lst = list(getattr(self, "_n3_dl_list", []) or [])
+        if not lst:
+            return
+        it = lst[0]
+        self._n3_dl_pair = it["pair"]
+        self._bw_sync("downloading")  # realfix D2: thong bao cho xac minh (neu mo) cung bao dang tai
+        try:
+            self.btn_n3_download.configure(state="disabled", text=self.t("ms_st_downloading", pct=0))
+            self._n3_dl_bar.configure(value=0)
+            self._n3_dl_bar.pack(side="left", padx=4, before=self.btn_wait_online)
+        except (tk.TclError, AttributeError):
+            pass
+        self._ms_download(it["pair"], on_done=self._n3_download_done, size=it["size"])
+
+    def _n3_dl_paint(self):
+        got, tot = (getattr(self, "_ms_prog", {}) or {}).get(getattr(self, "_n3_dl_pair", None), (0, 0))
+        pct = self._pct(got, tot)
+        try:
+            self._n3_dl_bar.configure(value=pct)
+            self.btn_n3_download.configure(text=self.t("ms_st_downloading", pct=pct))
+        except (tk.TclError, AttributeError):
+            pass
+        self.set_status(self.t("n3_dl_running", what=getattr(self, "_n3_dl_what", ""), pct=pct))
+
+    def _n3_download_done(self, ok, err_text):
+        self._n3_dl_pair = None
+        if not getattr(self, "_n3_dl_active", False):
+            # User da chon "Cho Google" / Google co lai trong luc tai -> bo dich
+            # van duoc giu (dung lan sau) nhung KHONG tu chuyen sang offline.
+            self._n3_reset_card()
+            return
+        lst = list(getattr(self, "_n3_dl_list", []) or [])
+        if ok and lst:
+            lst.pop(0)
+            self._n3_dl_list = lst
+            if lst:  # con cap khac (vd qua tieng Anh) -> tai tiep
+                self._n3_start_download()
+                return
+            _m2m = getattr(self, "_n3_dl_m2m", None)
+            try:
+                _m2m = _m2m if bool(self.n3_m2m_var.get()) else None
+            except (tk.TclError, AttributeError):
+                _m2m = None
+            self._n3_dl_m2m = None
+            self._n3_reset_card()
+            self._n3_dl_active = False
+            self.log(self.t("n3_dl_ok"))
+            self._choose_offline_now(remember=getattr(self, "_n3_dl_remember", False), _models_ok=True)
+            if _m2m is not None:  # N6: sau khi da dich tiep offline -> tai kem o nen
+                self._start_optional_m2m(_m2m)
+            return
+        # Khong tai duoc -> noi ro, VAN CHO Google, khong mat doan nao.
+        self._n3_dl_active = False
+        self._n3_reset_card()
+        self._bw_sync("dl_fail")
+        msg = self.t("n3_dl_fail", err=err_text or "")
+        try:
+            self._offline_msg.configure(text=self.t("n3_dl_fail_short"))
+        except (tk.TclError, AttributeError):
+            pass
+        self.log("⚠ " + msg)
+        self.set_status(msg)
+
+    def _n3_reset_card(self):
+        try:
+            self.btn_n3_download.pack_forget()
+            self._n3_dl_bar.pack_forget()
+            self.chk_n3_m2m.pack_forget()
+            if self._online_only():
+                self._n3_card_online_only()
+            else:
+                if not self.btn_offline_now.winfo_manager():
+                    self.btn_offline_now.pack(side="left", padx=2, before=self.btn_wait_online)
+                if not self.chk_n3_remember.winfo_manager():
+                    self.chk_n3_remember.pack(side="left", padx=(6, 2), after=self.btn_wait_online)
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _report_online_only_stop(self, waiting=True):
+        """G3a: chi online + user bam Dung (thuong la luc dang cho Google) -> noi
+        ro con bao nhieu doan chua dich va "Tiếp tục dịch" se dich not bang
+        Google. Khong bao gio bao "xong" khi con doan."""
+        n = 0
+        for p in self.pages:
+            if p.get("translate_error") or not (p.get("trans") or "").strip():
+                n += len([x for x in str(p.get("orig") or "").split("\n\n") if x.strip()]) or 1
+            else:
+                n += int(p.get("failed_paras") or 0)
+        try:
+            left = max(0, int(self.progress["maximum"]) - len(self.pages))
+        except (tk.TclError, ValueError, TypeError):
+            left = 0
+        if not n and not left:
+            return None
+        msg = (self.t("online_only_stopped_pages", n=n, p=left) if left
+               else self.t("online_only_stopped", n=n))
+        _pwf = getattr(self, "_job_pw_stopped", None)
+        if _pwf and not waiting:
+            # FIXG-P (G3f-M5-e): Dung khi hop MAT KHAU dang mo - khong phai cho
+            # Google: noi dung ly do + file "Cần mật khẩu".
+            msg = self.t("stopped_pw", name=os.path.basename(_pwf), n=n, p=left)
+        self.set_status(msg)
+        self.log("ⓘ " + msg)
+        try:
+            self.progress_label.config(text=msg)
+        except (tk.TclError, AttributeError):
+            pass
+        return msg
+
+    def _oo_view(self):
+        """Che do chi online dang HIEN trong hop Cai dat (o tick chua luu) - hop
+        da dong thi theo cai dat da luu."""
+        fr = getattr(self, "_ms_frame", None)
+        var = getattr(self, "online_only_var", None)
+        try:
+            if fr is not None and var is not None and fr.winfo_exists():
+                return bool(var.get())
+        except tk.TclError:
+            pass
+        return self._online_only()
+
+    def _tm_var_sync(self, origin):
+        """ONL: dong bo 2 chieu translate_mode_var (3 nut chon) <-> 2 bien an
+        online_only_var / offline_only_var (code/test cu dat chung)."""
+        if getattr(self, "_tm_syncing", False):
+            return
+        self._tm_syncing = True
+        try:
+            tmv = self.translate_mode_var
+            m = tmv.get()
+            if origin == "online":
+                if self.online_only_var.get():
+                    m = "online_only"
+                elif m == "online_only":
+                    m = "online_ask_offline"
+            elif origin == "offline":
+                if self.offline_only_var.get():
+                    m = "offline_only"
+                elif m == "offline_only":
+                    m = "online_ask_offline"
+            m = config.normalise_translate_mode(m) or config.DEFAULT_TRANSLATE_MODE
+            if tmv.get() != m:
+                tmv.set(m)
+            if self.online_only_var.get() != (m == "online_only"):
+                self.online_only_var.set(m == "online_only")
+            if self.offline_only_var.get() != (m == "offline_only"):
+                self.offline_only_var.set(m == "offline_only")
+        except (tk.TclError, AttributeError):
+            pass
+        finally:
+            self._tm_syncing = False
+        self._oo_settings_sync()
+
+    def _tm_view(self):
+        """Che do dang HIEN trong hop Cai dat (chua luu), hop da dong -> da luu."""
+        fr = getattr(self, "_ms_frame", None)
+        var = getattr(self, "translate_mode_var", None)
+        try:
+            if fr is not None and var is not None and fr.winfo_exists():
+                return config.normalise_translate_mode(var.get()) or config.DEFAULT_TRANSLATE_MODE
+        except tk.TclError:
+            pass
+        return config.translate_mode_of(self.settings)
+
+    def _oo_settings_sync(self):
+        """G3a/ONL: doi che do trong Cai dat -> chinh sach N3 chi mo o che do (2),
+        muc bo dich offline an nut Tai o che do chi online."""
+        on = self._oo_view()
+        try:
+            combo = getattr(self, "offline_policy_combo", None)
+            if combo is not None and combo.winfo_exists():
+                combo.configure(state="readonly" if self._tm_view() == "online_ask_offline" else "disabled")
+            lbl = getattr(self, "_ms_hint_lbl", None)
+            if lbl is not None and lbl.winfo_exists():
+                lbl.configure(text=self.t("ms_hint_online_only" if on else "ms_hint"))
+            chk = getattr(self, "_ms_m2m_chk", None)
+            if chk is not None and chk.winfo_exists():
+                if on:
+                    chk.grid_remove()
+                    self._ms_m2m_why.grid_remove()
+                else:
+                    chk.grid()
+                    self._ms_m2m_why.grid()
+            for pair in list((getattr(self, "_ms_rows", {}) or {}).keys()):
+                self._ms_paint(pair)
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _n3_card_online_only(self):
+        """G3a: the N3 o che do chi online - chi nut "Chờ Google" (khong
+        "Dịch offline ngay", khong "Nhớ lựa chọn", khong tai bo dich)."""
+        for w in ("btn_offline_now", "chk_n3_remember", "btn_n3_download", "_n3_dl_bar", "chk_n3_m2m"):
+            try:
+                getattr(self, w).pack_forget()
+            except (tk.TclError, AttributeError):
+                pass
+        self._n3_dl_active = False
+
+    def _download_m2m(self):
+        """N5: M2M100 tai qua model_store.download("m2m100") - cung duong voi
+        muc Cai dat > Dich offline (tien do/loi/huy dung chung, chay o luong nen)."""
+        return self._ms_download("m2m100")
+
+    def _apply_theme(self):
+        """Ap dung bang mau + style cho ca 2 che do sang/toi.
+        Goi sau khi tao widget (ttk style cap nhat ngay lap tuc);
+        widget tk (Listbox/ScrolledText) duoc config tay o day."""
+        p = self._palette()
+        self.configure(bg=p["bg"])
+        s = self._style
+        s.configure("TFrame", background=p["surface"])
+        s.configure("TLabel", background=p["surface"], foreground=p["text"], font=_ui_font(10))
+        s.configure(
+            "Heading.TLabel",
+            background=p["surface"],
+            foreground=p["text"],
+            font=_ui_font(10, bold=True),
+        )
+        s.configure(
+            "Muted.TLabel", background=p["surface"], foreground=p["muted"], font=_ui_font(10)
+        )
+        # SAVE: nut dang lien ket "Doi…" tren tieu de the Ket qua.
+        s.configure(
+            "Link.TLabel", background=p["surface"], foreground=p["accent"],
+            font=(_FONT, 10, "normal", "underline"),
+        )
+        # FIXF-P (banner B3): ban khong vien cho dong tom tat tren tieu de the Ket qua.
+        s.configure(
+            "CardMuted.TLabel", background=p["surface"], foreground=p["muted"], font=_ui_font(10), borderwidth=0
+        )
+        s.configure(
+            "CardLink.TLabel", background=p["surface"], foreground=p["accent"],
+            font=(_FONT, 10, "normal", "underline"), borderwidth=0,
+        )
+        s.configure(
+            "Status.TLabel",
+            background=p["surface"],
+            foreground=p["muted"],
+            font=_ui_font(10, bold=True),
+        )
+        s.configure(
+            "Progress.TLabel",
+            background=p["surface"],
+            foreground=p["text"],
+            font=_ui_font(10, bold=True),
+        )
+        # N3: chu the bao "Google tam khong dung duoc" (cam dam, de thay).
+        _dk = bool(self.settings.get("dark_mode", False))
+        s.configure(
+            "Warn.TLabel",
+            background=p["surface"],
+            foreground="#FBBF24" if _dk else "#B45309",
+            font=_ui_font(10, bold=True),
+        )
+        # N5: trang thai "Da tai" (xanh, de thay).
+        s.configure(
+            "Ok.TLabel",
+            background=p["surface"],
+            foreground="#4ADE80" if _dk else "#15803D",
+            font=_ui_font(10, bold=True),
+        )
+        s.configure(
+            "TLabelframe",
+            background=p["surface"],
+            bordercolor=p["border"],
+            relief="solid",
+            borderwidth=1,
+        )
+        s.configure(
+            "TLabelframe.Label",
+            background=p["surface"],
+            foreground=p["accent"],
+            font=_ui_font(11, bold=True),
+        )
+        # fix45 E6: padding doc 6 -> 4 (do that: o 1366x768 125% hang
+        # "4. Ket qua" thieu ~20px, phai cuon moi thay).
+        s.configure(
+            "TButton",
+            background=p["surface"],
+            foreground=p["text"],
+            font=_ui_font(10),
+            padding=(12, 4),
+            borderwidth=1,
+            relief="solid",
+            bordercolor=p["border"],
+        )
+        s.map(
+            "TButton",
+            background=[("active", p["tree_alt"]), ("pressed", p["sel_bg"])],
+            foreground=[("disabled", p["muted"])],
+        )
+        # fix45: nut menu "Xuat them ▾" trong giong nut thuong (sang/toi).
+        s.configure(
+            "TMenubutton",
+            background=p["surface"],
+            foreground=p["text"],
+            font=_ui_font(10),
+            padding=(12, 4),
+            borderwidth=1,
+            relief="solid",
+            bordercolor=p["border"],
+            arrowcolor=p["text"],
+        )
+        s.map(
+            "TMenubutton",
+            background=[("active", p["tree_alt"]), ("pressed", p["sel_bg"])],
+            foreground=[("disabled", p["muted"])],
+        )
+        s.configure(
+            "Primary.TButton",
+            background=p["accent"],
+            foreground=p["accent_fg"],
+            font=_ui_font(11, bold=True),
+            # TRIAGE1: 8 -> 6 (hang nut Dich thap 4 px; hang Ket qua 1366x768@125%).
+            padding=(18, 6),
+            borderwidth=0,
+        )
+        s.map(
+            "Primary.TButton",
+            background=[
+                ("active", p["accent_hover"]),
+                ("pressed", p["accent_hover"]),
+                ("disabled", p["border"]),
+            ],
+            # final2: tat = xam nhat ro rang (truoc day xam dam ~ van nhu bat).
+            foreground=[("disabled", p["muted"])],
+        )
+        s.configure(
+            "Danger.TButton",
+            background=p["danger_bg"],
+            foreground=p["danger_fg"],
+            font=_ui_font(10),
+            padding=(12, 4),
+            borderwidth=0,
+        )
+        s.map(
+            "Danger.TButton",
+            background=[
+                ("disabled", p["tree_alt"]),
+                ("active", p["danger_hover"]),
+                ("pressed", p["danger_hover"]),
+            ],
+            foreground=[("disabled", p["muted"])],
+        )
+        # final2: dang chay -> "Dung" la viec chinh: nen do dam, chu trang dam.
+        _dk = p is _DARK
+        s.configure(
+            "DangerOn.TButton",
+            background="#DC2626" if not _dk else "#B91C1C",
+            foreground="#FFFFFF",
+            font=_ui_font(10, bold=True),
+            padding=(12, 4),
+            borderwidth=0,
+        )
+        s.map(
+            "DangerOn.TButton",
+            background=[("active", "#B91C1C"), ("pressed", "#991B1B"), ("disabled", p["tree_alt"])],
+            foreground=[("disabled", p["muted"])],
+        )
+        # Tam dung (cam) / Tiep tuc (xanh la): ro rang, xam khi khong dung duoc.
+        for _nm, _bg, _fg, _hv in (
+            ("Pause.TButton", "#FFEDD5" if not _dk else "#7C2D12", "#9A3412" if not _dk else "#FED7AA",
+             "#FED7AA" if not _dk else "#9A3412"),
+            ("Resume.TButton", "#16A34A" if not _dk else "#15803D", "#FFFFFF", "#15803D" if not _dk else "#166534"),
+        ):
+            s.configure(_nm, background=_bg, foreground=_fg, font=_ui_font(10, bold=True),
+                        padding=(12, 4), borderwidth=0)
+            s.map(
+                _nm,
+                background=[("disabled", p["tree_alt"]), ("active", _hv), ("pressed", _hv)],
+                foreground=[("disabled", p["muted"])],
+            )
+        s.configure(
+            "TEntry",
+            fieldbackground=p["input_bg"],
+            foreground=p["input_fg"],
+            bordercolor=p["border"],
+            padding=4,
+            font=_ui_font(10),
+        )
+        s.configure(
+            "TCombobox",
+            fieldbackground=p["input_bg"],
+            foreground=p["input_fg"],
+            bordercolor=p["border"],
+            padding=4,
+            font=_ui_font(10),
+        )
+        s.map(
+            "TCombobox",
+            fieldbackground=[("readonly", p["input_bg"])],
+            selectbackground=[("readonly", p["sel_bg"])],
+            selectforeground=[("readonly", p["sel_fg"])],
+        )
+        s.configure(
+            "TCheckbutton",
+            background=p["surface"],
+            foreground=p["text"],
+            font=_ui_font(10),
+            padding=2,
+        )
+        # FIXE: radio (the tam dung, Cai dat) cung nen voi khung - khong o xam
+        s.configure("TRadiobutton", background=p["surface"], foreground=p["text"], font=_ui_font(10), padding=1)
+        s.map("TRadiobutton", background=[("active", p["surface"])])
+        s.configure("TNotebook", background=p["bg"], borderwidth=0)
+        s.configure(
+            "TNotebook.Tab",
+            background=p["tree_alt"],
+            foreground=p["muted"],
+            font=_ui_font(10, bold=True),
+            # TRIAGE1: tab doc 8 -> 6 (them cho doc cho tab Dich o 1366x768@125%).
+            padding=(14, 6),
+            borderwidth=0,
+        )
+        s.map(
+            "TNotebook.Tab",
+            background=[("selected", p["surface"]), ("active", p["sel_bg"])],
+            foreground=[("selected", p["accent"]), ("active", p["text"])],
+        )
+        s.configure(
+            "Treeview",
+            background=p["input_bg"],
+            fieldbackground=p["input_bg"],
+            foreground=p["text"],
+            font=_ui_font(10),
+            rowheight=26,
+            bordercolor=p["border"],
+        )
+        s.configure(
+            "Treeview.Heading",
+            background=p["tree_alt"],
+            foreground=p["text"],
+            font=_ui_font(10, bold=True),
+            relief="flat",
+            padding=6,
+        )
+        s.map(
+            "Treeview",
+            background=[("selected", p["sel_bg"])],
+            foreground=[("selected", p["sel_fg"])],
+        )
+        s.configure(
+            "TProgressbar",
+            background=p["progress"],
+            troughcolor=p["tree_alt"],
+            borderwidth=0,
+            thickness=14,
+        )
+        s.configure("TScale", background=p["surface"], troughcolor=p["tree_alt"])
+        s.configure("TSeparator", background=p["border"])
+        # Widget tk (khong theo ttk style): Listbox + ScrolledText.
+        lb = getattr(self, "low_list", None)
+        if lb is not None:
+            lb.config(
+                bg=p["input_bg"],
+                fg=p["text"],
+                selectbackground=p["sel_bg"],
+                selectforeground=p["sel_fg"],
+                font=_ui_font(10),
+                relief="solid",
+                borderwidth=1,
+                highlightthickness=0,
+            )
+        _qc = getattr(self, "queue_canvas", None)
+        if _qc is not None:
+            _qc.config(bg=p["surface"])
+        _hint_size = {"read_orig": 12, "read_trans": 12}
+        for name in (
+            "log_text",
+            "orig_text",
+            "trans_text",
+            "read_orig",
+            "read_trans",
+            "review_text",
+            "quick_in",
+            "quick_out",
+        ):
+            st = getattr(self, name, None)
+            if st is not None:
+                st.config(
+                    bg=p["input_bg"],
+                    fg=p["text"],
+                    insertbackground=p["text"],
+                    selectbackground=p["sel_bg"],
+                    selectforeground=p["sel_fg"],
+                    relief="solid",
+                    borderwidth=1,
+                    highlightthickness=0,
+                )
+                st.tag_config(
+                    "hint",
+                    foreground=p["muted"],
+                    font=(_FONT, _hint_size.get(name, 11), "italic"),
+                )
+        for _cn in ("_scroll_canvas", "_settings_canvas"):
+            _sc = getattr(self, _cn, None)
+            if _sc is not None:
+                _sc.config(bg=p["surface"])
+        # Mau dong bang trang theo trang thai file (A-15) + mau muc file
+        # trong danh sach: doi theme thi cap nhat lai cho dung sang/toi.
+        self._apply_file_status_tags()
+        self._refresh_file_list()
+
+    def _apply_file_status_tags(self):
+        """Gan mau dong cho bang trang theo 7 trang thai file (A-15)."""
+        tree = getattr(self, "page_tree", None)
+        if tree is None:
+            return
+        dark = bool(self.settings.get("dark_mode", False))
+        # final3: + "paused" cho dong trang dang do khi Tam dung.
+        for key in FILE_STATUSES + (FILE_STATUS_PAUSED, FILE_STATUS_WAIT_ONLINE, FILE_STATUS_NEED_PASSWORD):
+            bg, fg = file_status_style(key, dark=dark)
+            tree.tag_configure(key, background=bg, foreground=fg)
+
+    def _scrollable_tab(self, parent, register=True):
+        """Khung cuon doc cho 1 tab: noi dung dai hon cua so thi cuon
+        xuong duoc (vd: nut xuat o muc 3 truoc day bi cat mat o mep
+        duoi, khong voi toi duoc). Khi cua so du rong, noi dung van
+        gian ra het chieu cao nhu binh thuong, khong thua khoang trang."""
+        canvas = tk.Canvas(parent, highlightthickness=0, bg=self._palette()["surface"])
+        vsb = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        inner = ttk.Frame(canvas)
+        win = canvas.create_window((0, 0), window=inner, anchor="nw")
+        if register:
+            self._scroll_canvas = canvas
+        else:
+            self._settings_canvas = canvas
+
+        def _sync():
+            # fix45: dat kich thuoc khung TRUOC roi moi tinh vung cuon
+            # (truoc day tinh nguoc -> vung cuon cu, cuon xuong thay
+            # khoang trang thua duoi cung).
+            canvas.itemconfigure(win, width=canvas.winfo_width())
+            req = inner.winfo_reqheight()
+            # fix45 E8: noi dung cao hon khung -> height=0 (= theo kich thuoc
+            # yeu cau that). Truoc day ep cung = req cu: nhan tu xuong dong
+            # (wraplength) lam req NHO lai nhung khung khong co lai -> cuon
+            # xuong cuoi Cai dat thay ~200px trang (thay tren anh chup).
+            canvas.itemconfigure(win, height=canvas.winfo_height() if req < canvas.winfo_height() else 0)
+            canvas.configure(scrollregion=(0, 0, canvas.winfo_width(), max(req, canvas.winfo_height())))
+
+        def _on_wheel(event):
+            if event.delta:
+                canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+            elif event.num == 4:
+                canvas.yview_scroll(-1, "units")
+            elif event.num == 5:
+                canvas.yview_scroll(1, "units")
+
+        def _bind_wheel(_e):
+            canvas.bind_all("<MouseWheel>", _on_wheel, add="+")
+            canvas.bind_all("<Button-4>", _on_wheel, add="+")
+            canvas.bind_all("<Button-5>", _on_wheel, add="+")
+
+        def _unbind_wheel(_e):
+            canvas.unbind_all("<MouseWheel>")
+            canvas.unbind_all("<Button-4>")
+            canvas.unbind_all("<Button-5>")
+
+        canvas.bind("<Configure>", lambda e: _sync())
+        inner.bind("<Configure>", lambda e: _sync())
+        # Noi dung doi chieu cao ma khung khong doi kich thuoc (vd them file
+        # vao hang doi khi khung dang ep = chieu cao canvas) -> khong co
+        # su kien Configure. Kiem tra re moi 400 ms, chi khi tab dang hien.
+        _last = {"req": -1}
+
+        def _watch():
+            try:
+                if canvas.winfo_ismapped():
+                    r = inner.winfo_reqheight()
+                    if r != _last["req"]:
+                        _last["req"] = r
+                        _sync()
+                canvas.after(400, _watch)
+            except tk.TclError:
+                pass
+
+        canvas.after(400, _watch)
+        canvas.bind("<Enter>", _bind_wheel)
+        canvas.bind("<Leave>", _unbind_wheel)
+        return inner
+
+    def _pane_set(self, widget, text, hint_key, **hint_kw):
+        """Ghi chu vao o text; neu rong thi hien chu goi y mo thay vi
+        de trang tron (nguoi dung moi mo app khong biet phai lam gi)."""
+        widget.delete("1.0", "end")
+        if text.strip():
+            widget.insert("1.0", text)
+        else:
+            widget.insert("1.0", self.t(hint_key, **hint_kw))
+            widget.tag_add("hint", "1.0", "end")
+        # G9: noi dung moi (trang/khoi khac) -> xoa lich su hoan tac: Ctrl+Z
+        # khong bao gio quay sang chu cua trang truoc.
+        try:
+            widget.edit_reset()
+            widget.edit_modified(False)
+        except tk.TclError:
+            pass
+
+    # ---------------------------------------------------------- A-20/A-21/A-22
+    def _refresh_banner(self):
+        """Banner canh bao chi hien khi can (hien tai: chua co Tesseract).
+        Khong can thi khung an di, khong chiem cho."""
+        b = getattr(self, "_banner", None)
+        op = getattr(self, "_opts_card", None)
+        if b is None or op is None:
+            return
+        if self.tesseract_cmd:
+            b.pack_forget()
+        else:
+            # OCRV: nam trong hang header (khong them chieu cao tab chinh).
+            b.pack(side="right", padx=(0, 8))
+        self._fit_header()
+
+    def _set_title_progress(self, pct):
+        """% tien do trong tieu de cua so (A-22); pct=None -> ve tieu de goc."""
+        if pct is None:
+            self.title(self._base_title)
+        else:
+            self.title(f"{self._base_title} — {pct}%")
+
+    def _update_batch_progress(self, done, total, stage_key, detail="", provider=None):
+        """Cap nhat thanh tien do DOT (A-22): total<=0 (chua biet so trang)
+        -> che do cho (indeterminate); co total -> determinate + % + stage
+        + % trong tieu de. Dung chung cho _poll_queue va test."""
+        if total is None or total <= 0:
+            if not self._progress_indeterminate:
+                self.progress.configure(mode="indeterminate")
+                self.progress.start(12)
+                self._progress_indeterminate = True
+            stage_text = self.t("stage_" + stage_key, provider=provider or "")
+            self.progress_label.config(text=stage_text + (f" — {detail}" if detail else ""))
+            self._set_title_progress(None)
+            return
+        if self._progress_indeterminate:
+            self.progress.stop()
+            self._progress_indeterminate = False
+        self.progress.configure(mode="determinate")
+        self.progress["maximum"] = max(total, 1)
+        self.progress["value"] = done
+        pct = 100 * done // max(total, 1)
+        stage_text = self.t("stage_" + stage_key, provider=provider or "")
+        label = f"{pct}% — {stage_text}"
+        if detail:
+            label += f" — {detail}"
+        self.progress_label.config(text=label)
+        self.set_status(stage_text)
+        self._set_title_progress(pct)
+
+    def _refresh_start_button(self):
+        """Nhan nut chinh dong theo hang doi (A-21/A-22): rong -> tat +
+        nhan goc; co file -> nhan goc + ' — N file'; dot bi dung giua
+        chung -> 'Tiep tuc dich'. Nut tat khi dang chay."""
+        if not hasattr(self, "btn_start"):
+            return
+        n = len(self.files)
+        running = bool(self.job_thread and self.job_thread.is_alive())
+        paused = running and self._user_pause.is_set()
+        # final2: nut chinh tat (xam) khi dot dang chay HOAC dang tam dung;
+        # "Tiep tuc dich" la nut rieng (truoc day nhan nut chinh doi thanh
+        # "Tiep tuc dich" sau khi Dung).
+        if n == 0:
+            self.btn_start.configure(text=self.t("btn_start"), state="disabled")
+        else:
+            suffix = self.t("btn_start_count_1") if n == 1 else self.t("btn_start_count_n", n=n)
+            self.btn_start.configure(
+                text=self.t("btn_start") + suffix,
+                # FIXC (G3c NEW-MAJOR-4): settings.json dang bi khoa -> nut Dich tat
+                # (khong biet user chon che do gi nen khong duoc dich).
+                state="disabled" if (running or getattr(self, "_settings_locked", False)) else "normal",
+            )
+        self._refresh_run_buttons(running, paused)
+
+    def _can_resume(self):
+        """Co viec de 'Tiep tuc dich' khi KHONG co dot dang chay: dot bi
+        Dung giua chung (_job_paused) hoac dot tam dung luu tren dia."""
+        if not self.files:
+            return False
+        if self._job_paused:
+            return True
+        if getattr(self, "_packwait_active", False):
+            # FIXI-P2: the cho bo offline dang hien -> "Tiep tuc dich" van bam duoc
+            # (vd user da cai bo bang cach khac); dang o (3) thi van chi offline.
+            return True
+        st = self._resume_state
+        return bool(st) and any(f in self.files for f in st.get("files", []))
+
+    def _refresh_run_buttons(self, running=None, paused=None):
+        """Tam dung: chi bat khi dang chay (chua tam dung). Tiep tuc: chi bat
+        khi dang tam dung / co dot dang do. Dung: bat khi dang chay, dang tam
+        dung hoac dang hen tu dich tiep (Dung de huy hen) - luc khong co
+        viec gi thi xam. Dang chay -> Dung doi sang kieu dam (viec chinh)."""
+        if not hasattr(self, "btn_pause"):
+            return
+        if running is None:
+            running = bool(self.job_thread and self.job_thread.is_alive())
+        if paused is None:
+            paused = running and self._user_pause.is_set()
+        # FIXC (G3c NEW-MINOR-1): dot dang chay ma bo doc lai bi NGAT MACH /
+        # THIEU RAM -> nut "Tiep tuc" BAT de user bat lai Kỹ nhất ngay (cau
+        # ocr_vlm_circuit noi "Bam Tiep tuc de thu lai" - truoc day nut bi khoa
+        # khi dot dang chay nen cau nay khong lam duoc; phai bam Tam dung roi
+        # Tiep tuc). Chon cach nay (khong doi cau bao) vi cau bao da dung.
+        _vlm_off = False
+        try:
+            from . import ocr_vlm as _ov
+
+            _vlm_off = getattr(getattr(_ov, "MANAGER", None), "disabled", None) in ("circuit", "ram")
+        except Exception:  # noqa: BLE001 - khong co ocr_vlm thi nhu cu
+            _vlm_off = False
+        can_resume = paused or (not running and self._can_resume()) or (running and _vlm_off)
+        pending_auto = getattr(self, "_auto_resume_after_id", None) is not None
+        try:
+            # FIXE: nut "Chế độ: …" LUON bam duoc (dang chay / tam dung / cho
+            # Google / the N3) - doi che do ap cho doan chua dich.
+            _mb = getattr(self, "_mode_badge", None)
+            if _mb is not None and str(_mb.cget("state")) != "normal":
+                _mb.configure(state="normal")
+            self.btn_pause.configure(state="normal" if (running and not paused) else "disabled")
+            self.btn_resume.configure(state="normal" if can_resume else "disabled")
+            _rc = getattr(self, "range_combo", None)
+            if _rc is not None:  # RANGE: dang dich -> khoa; Tam dung / ranh -> doi duoc
+                _rs = "disabled" if (running and not paused) else "normal"
+                if str(_rc.cget("state")) != _rs:
+                    _rc.configure(state=_rs)
+            self.btn_stop.configure(
+                state="normal" if (running or pending_auto) else "disabled",
+                style="DangerOn.TButton" if running else "Danger.TButton",
+            )
+        except tk.TclError:
+            pass
+
+    def _set_running_locked(self, locked):
+        """Khoa/mo dieu khien khi dang chay (A-22): nut them/xoa, 4 combo,
+        checkbox tuy chon, nut mo thu muc ket qua; nut Dung luon mo."""
+        self._locked = locked
+        state = "disabled" if locked else "normal"
+        for w in (
+            getattr(self, "btn_add_file", None),
+            getattr(self, "btn_add_folder", None),
+            getattr(self, "btn_clear_all", None),
+            getattr(self, "btn_open_outdir", None),
+            getattr(self, "src_combo", None),
+            getattr(self, "dst_combo", None),
+            getattr(self, "spec_combo", None),
+            getattr(self, "engine_combo", None),
+            getattr(self, "range_combo", None),  # RANGE (mo lai khi Tam dung: _refresh_run_buttons)
+        ):
+            if w is not None:
+                w.configure(state=state)
+        for cb in getattr(self, "_opt_checkbuttons", []):
+            cb.configure(state=state)
+        self._refresh_file_list()
+        # FIXB MINOR-5: nut Xoa mo hinh OCR (Cai dat) khoa/mo theo dot dich.
+        try:
+            if not getattr(self, "_ocrm_rows", None):
+                raise LookupError  # Cai dat > OCR chua dung: khong co nut nao
+            self._ocrm_refresh()
+            if not locked:
+                self.after(1500, self._ocrm_refresh)  # luong nen co the con song vai tram ms
+        except Exception:  # noqa: BLE001
+            pass
+
+    def destroy(self):
+        """Dong app: huy hen tu dich tiep + tat worker trinh duyet truoc
+        khi huy cua so (khong de tien trinh worker song sot sau khi
+        app thoat)."""
+        # T5: thoat app -> tra may ve che do ngu binh thuong + go bieu tuong
+        # thong bao (truoc moi buoc khac; khong bao gio raise).
+        self._attn_shutdown()
+        # (D) tu dich tiep: dong app -> dong bo lan cuoi (user dong giua dot = go
+        # dang ky; Windows dang tat may = giu). Khong bao gio raise.
+        self._ar_sync()
+        try:
+            self._cancel_auto_resume()
+        except Exception:
+            pass
+        # OCRV: tat MOI llama-server (khong de tien trinh ~3 GB song sot sau app).
+        self._vlm_call("shutdown_all")
+        try:
+            if getattr(self, "_g_tick_id", None):
+                self.after_cancel(self._g_tick_id)
+                self._g_tick_id = None
+        except Exception:
+            pass
+        # fix45 (user 07:22) + GWIN: close_browser_worker() CHI NGAT ket noi o
+        # CA 2 che do - trinh duyet that (CDP) va "Cua so rieng cua phan mem"
+        # (worker WebView2 BEN, chay tach roi, app_window_worker.json). Cua so
+        # Google o lai toi khi user tu dong; mo app lai thi gan lai
+        # (tests/test_fix45 G4-G6, tests/test_gwin_persist A/C). KHONG doi
+        # thanh shutdown(): shutdown chi dung truoc khi cap nhat (GWIN P3).
+        try:
+            self.translator.close_browser_worker()
+        except Exception:
+            pass
+        # realfix C/D2 (realpc D2): dong bo nho dich tm.db (SQLite) - Windows
+        # khoa file dang mo (WinError 32: khong xoa/di chuyen/go cai duoc thu
+        # muc du lieu). Sau khi dong, TM tu mo lai neu luong nen con goi.
+        try:
+            self.translator.close_memory()
+        except Exception:
+            pass
+        # realfix F (P-F1): dong vocab.db (SQLite) - Windows khoa file dang mo
+        try:
+            self.vocab.close()
+        except Exception:
+            pass
+        # realpc (Windows): hen after() con treo sau khi huy cua so -> Tcl bao
+        # 'invalid command name ..._watch / ..._poll_queue' (lenh Python cua hen
+        # da bi xoa cung widget). Huy MOI hen cua trinh thong dich nay truoc.
+        self._destroying = True
+        self._cancel_all_after()
+        super().destroy()
+
+    # ------------------------------------------------------------------ T5
+    # Giu may thuc khi dang dich + bao xong / bao can ban (app/attention.py).
+    # Moi lenh Win32 chi goi tu LUONG CHINH (SetThreadExecutionState gan voi luong).
+    _ATTN_API = None  # test thay bang Win32 gia (tests/test_t5_attention.py)
+
+    def _attn(self):
+        a = getattr(self, "_attn_state", None)
+        if a is None:
+            from . import attention
+
+            api = type(self)._ATTN_API
+            if api is None:
+                api = attention.default_api()
+            a = self._attn_state = {
+                "awake": attention.KeepAwake(api),
+                "notify": attention.Notifier(api),
+                "warned": set(),
+                "last_attention": -1e9,
+                "toast_after": None,
+                "last": None,
+            }
+        return a
+
+    def _attn_hwnd(self):
+        try:
+            return int(self.wm_frame(), 16) or self.winfo_id()
+        except (tk.TclError, ValueError, TypeError):
+            try:
+                return self.winfo_id()
+            except tk.TclError:
+                return 0
+
+    def _keep_awake_wanted(self):
+        if not self.settings.get("keep_awake", True):
+            return False
+        if self._user_pause.is_set():
+            return False  # Tam dung: may duoc ngu (user 22:56)
+        lt = getattr(self, "_layout_thread", None)
+        # Dot chua xong nhung app da HEN tu dich tiep (Google het cho / het han
+        # muc) -> van giu thuc de may tu chay tiep (vd qua dem); Dung = huy hen = tha.
+        return (self._job_active() or bool(lt is not None and lt.is_alive())
+                or bool(getattr(self, "_auto_resume_after_id", None))
+                or bool(getattr(self, "_ar_count_id", None)))  # (D) tu dich tiep: dang dem nguoc
+
+    def _keep_awake_tick(self):
+        """Goi moi 200 ms tu _poll_queue: giu / tha theo trang thai THAT cua dot."""
+        self._ar_sync()  # (D) tu dich tiep
+        try:
+            a = self._attn()
+            want = self._keep_awake_wanted()
+            held = a["awake"].set(want)
+            if want and not held and a["awake"].failed and "awake" not in a["warned"]:
+                a["warned"].add("awake")
+                self.log("ⓘ " + self.t("log_keep_awake_failed"))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _attn_notify(self, kind, body=None, title=None):
+        """Bao 1 su kien: done / partial (het dot - 1 lan/dot) hoac captcha /
+        consent / error (can ban; cung loai cach nhau >= 90 s). Tra ket qua kenh."""
+        try:
+            a = self._attn()
+            if kind in ("done", "partial", "password"):
+                if getattr(self, "_attn_done_sent", False):
+                    return None
+                self._attn_done_sent = True
+            else:
+                now = time.monotonic()
+                if now - a["last_attention"] < 90:
+                    return None
+                a["last_attention"] = now
+            s = self.settings
+            title = title or self.t("notify_title_" + kind)
+            body = body or self.t("notify_body_" + kind)
+            hwnd = self._attn_hwnd()
+            res = a["notify"].notify(
+                hwnd, kind, title, body, tip="SachDich Pro",
+                sound=bool(s.get("notify_sound", True)), flash=bool(s.get("notify_flash", True)),
+                toast=bool(s.get("notify_toast", True)),
+            )
+            a["last"] = (kind, title, body, res)
+            if res.get("toast"):
+                if a["toast_after"]:
+                    try:
+                        self.after_cancel(a["toast_after"])
+                    except (tk.TclError, ValueError):
+                        pass
+                from .attention import TOAST_KEEP_MS
+
+                a["toast_after"] = self.after(TOAST_KEEP_MS, lambda: a["notify"].remove_toast(hwnd))
+            for ch in sorted(a["notify"].broken - a["warned"]):
+                a["warned"].add(ch)
+                self.log("ⓘ " + self.t("log_notify_failed_" + ch))
+            return res
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _attn_batch_end(self, outs):
+        """Het dot THAT (sau khi tu luu + tu mo): bao 1 lan cho ca dot."""
+        st = getattr(self, "_attn_batch", None)
+        if not st:
+            return None
+        self._attn_batch = None
+        x, tot, part, err = st
+        outs = [o for o in (outs or []) if o]
+        _pw = list(getattr(self, "_attn_pw", None) or [])
+        self._attn_pw = None
+        if _pw:
+            # FIXF-P (G3e-M5): cuoi dot bao ro file PDF con cho mat khau.
+            _nm = os.path.basename(_pw[0])
+            if part + err:
+                # FIXG-P (G3f-m-n): CUNG dot con file loi / con phan chua dich ->
+                # KHONG noi "Các file khác đã xong" va khong giau so file do: gop
+                # 1 thong bao (mat khau + x file loi/con phan chua dich).
+                _b = self.t("notify_body_password_partial" if len(_pw) == 1 else "notify_body_password_partial_n",
+                            n=len(_pw), name=_nm, k=part + err)
+            else:
+                _b = self.t("notify_body_password", n=len(_pw), name=_nm) if len(_pw) == 1 else \
+                    self.t("notify_body_password_n", n=len(_pw), name=_nm)
+            return self._attn_notify("password", _b)
+        if part + err:
+            return self._attn_notify("partial", self.t("notify_body_partial", x=x, t=tot, p=part, e=err))
+        body = self.t("notify_body_done", n=tot)
+        _title = None
+        _rg = getattr(self, "_attn_range", None)
+        if _rg:
+            # RANGE: dot theo khoang -> noi ro "xong khoang da chon", khong "xong" ca cuon
+            from . import page_range as _PR
+
+            _rl = self._range_limited_files()
+            # FIXF-P (G3e-m1): nhieu file -> "... ở {n} file" (truoc day "(2)" = so
+            # FILE doc nhu "trang 2"); tieu de toast noi ro "khoang trang".
+            if len(_rl) == 1:
+                body = self.t("notify_body_range_done", r=_PR.display(_rl[0][3]))
+            else:
+                body = self.t("notify_body_range_done_many", n=len(_rl))
+            _title = self.t("notify_title_range_done")
+        if len(outs) == 1:
+            body += " " + self.t("notify_saved_one", name=os.path.basename(outs[0]))
+        elif outs:
+            body += " " + self.t("notify_saved_many", n=len(outs))
+        # FIXI-P2 (G3h quan sat "Đã dịch xong 3 file. Đã lưu 2 bản dịch."): file ANH khong
+        # tu ghi thanh file (thiet ke) -> noi ro ban dich anh o dau, khong de user tuong mat 1 file.
+        _imgs = [f for f in (getattr(self, "_job_files", None) or [])
+                 if str(f).lower().endswith(self._IMAGE_EXTS)
+                 and any(p.get("source") == f and str(p.get("trans") or "").strip() for p in self.pages)]
+        if _imgs:
+            body += " " + self.t("notify_saved_images", k=len(_imgs))
+        return self._attn_notify("done", body, title=_title)
+
+    def _attn_test(self):
+        """Nut "Thu thong bao" o Cai dat: dung cai dat DANG CHON (chua luu)."""
+        old = {k: self.settings.get(k) for k in ("notify_sound", "notify_flash", "notify_toast")}
+        try:
+            for k in old:
+                v = getattr(self, k + "_var", None)
+                if v is not None:
+                    self.settings[k] = bool(v.get())
+            a = self._attn()
+            a["last_attention"] = -1e9
+            res = self._attn_notify("captcha", self.t("notify_body_test"))
+            a["last_attention"] = -1e9
+            if a["notify"].api is None:
+                self.set_status(self.t("notify_test_unsupported"))
+            elif res is not None:
+                self.set_status(self.t("notify_test_sent"))
+            return res
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    self.settings.pop(k, None)
+                else:
+                    self.settings[k] = v
+
+    def _attn_shutdown(self):
+        try:
+            g = getattr(self, "_speed_gov", None)
+            if g is not None:
+                g.shutdown()  # P5: tra tien trinh ve Normal
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            a = getattr(self, "_attn_state", None)
+            if a is None:
+                return
+            a["awake"].release()
+            a["notify"].remove_toast(self._attn_hwnd())
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _build_attention_section(self, f, _wrap_self):
+        """Cai dat > "Khi dich & khi xong": 1 o giu may thuc + 3 kenh bao + nut thu."""
+        self._attn_frame = f
+        row = 0
+        self.keep_awake_var = tk.BooleanVar(value=bool(self.settings.get("keep_awake", True)))
+        _fr, _lb, _cb = self._mk_check(f, self.t("chk_keep_awake"), self.keep_awake_var)
+        _fr.grid(row=row, column=0, columnspan=4, sticky="we", padx=6, pady=2)
+        _wrap_self(_lb)
+        self.chk_keep_awake = _cb
+        row += 1
+        # (D) tu dich tiep sau mat dien / khoi dong lai (mac dinh BAT)
+        self.auto_resume_reboot_var = tk.BooleanVar(value=bool(self.settings.get("auto_resume_reboot", True)))
+        _fr, _lb, _cb = self._mk_check(f, self.t("chk_auto_resume_reboot"), self.auto_resume_reboot_var)
+        _fr.grid(row=row, column=0, columnspan=4, sticky="we", padx=6, pady=2)
+        _wrap_self(_lb)
+        self.chk_auto_resume_reboot = _cb
+        row += 1
+        ttk.Label(f, text=self.t("lbl_notify")).grid(row=row, column=0, columnspan=4, sticky="w", padx=6,
+                                                     pady=(6, 0))
+        row += 1
+        self._notify_checks = []
+        for key in ("notify_sound", "notify_flash", "notify_toast"):
+            var = tk.BooleanVar(value=bool(self.settings.get(key, True)))
+            setattr(self, key + "_var", var)
+            _fr, _lb, _cb = self._mk_check(f, self.t("chk_" + key), var)
+            _fr.grid(row=row, column=0, columnspan=4, sticky="we", padx=(18, 6), pady=1)
+            _wrap_self(_lb)
+            self._notify_checks.append(_cb)
+            row += 1
+        self.btn_notify_test = ttk.Button(f, text=self.t("btn_notify_test"), command=self._attn_test)
+        self.btn_notify_test.grid(row=row, column=0, columnspan=2, sticky="w", padx=(18, 6), pady=(4, 6))
+        row += 1
+        self._build_speed_section(f, row, _wrap_self)  # P5
+
+    def _save_settings_attention(self):
+        for key in ("keep_awake", "notify_sound", "notify_flash", "notify_toast", "auto_resume_reboot"):
+            v = getattr(self, key + "_var", None)
+            if v is not None:
+                self.settings[key] = bool(v.get())
+        if not self.settings.get("auto_resume_reboot", True) and getattr(self, "_ar_count_id", None):
+            self._ar_cancel()  # (D) tat tuy chon luc dang dem nguoc = huy
+
+    # ------------------------------------------------------------------ P5
+    # "Nhường máy" / "Toàn lực" (app/speed_mode.py). Moi lenh Win32 tu LUONG CHINH.
+    _SPEED_API = None  # test: Win32 gia (tests/test_p5_speed.py)
+    _SPEED_CLOCK = None  # test: ham tra time.struct_time (gio he thong gia)
+
+    def _speed(self):
+        g = getattr(self, "_speed_gov", None)
+        if g is None:
+            from . import speed_mode
+
+            api = type(self)._SPEED_API
+            if api is None:
+                api = speed_mode.default_api()
+            g = self._speed_gov = speed_mode.Governor(api, clock=type(self)._SPEED_CLOCK)
+            self._speed_last_tick = -1e9
+            try:
+                speed_mode.install_launch_guard()  # trinh duyet / trinh xem file luon o Normal
+            except Exception:  # noqa: BLE001
+                pass
+        return g
+
+    def _speed_busy(self):
+        lt = getattr(self, "_layout_thread", None)
+        return bool(self._job_active() or (lt is not None and lt.is_alive()))
+
+    def _speed_tick(self, force=False):
+        """Goi moi 200 ms tu _poll_queue; tinh lai 1 lan/giay (doi gio he
+        thong / qua nua dem / roi may deu tu dung o lan kiem ke tiep)."""
+        try:
+            from . import speed_mode
+
+            now = time.monotonic()
+            busy = self._speed_busy()
+            # bat dau / het dot -> ap NGAY (khong cho lan kiem 1 s): dot ngan cung
+            # chay o dung muc uu tien, het dot tra Normal ngay.
+            if busy != getattr(self, "_speed_busy_last", None):
+                force = True
+            if not force and now - getattr(self, "_speed_last_tick", -1e9) < speed_mode.TICK_S:
+                return None
+            g = self._speed()
+            self._speed_last_tick = now
+            self._speed_busy_last = busy
+            old = g.decision
+            d = g.tick(self.settings, busy)
+            if g.prio_failed and not getattr(self, "_speed_prio_warned", False):
+                self._speed_prio_warned = True
+                self.log("ⓘ " + self.t("log_speed_prio_failed"))
+            if old is None or tuple(old) != tuple(d):
+                self._refresh_speed_badge()
+                if old is not None and old.mode != d.mode and self._speed_busy():
+                    self.log("ⓘ " + self.t("log_speed_changed", mode=self._speed_detail_text(d).split(":", 1)[-1].strip()))
+            return d
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _speed_decision(self, d=None):
+        d = d if d is not None else getattr(getattr(self, "_speed_gov", None), "decision", None)
+        if d is None:
+            from . import speed_mode
+
+            d = speed_mode.decide(self.settings, type(self)._SPEED_CLOCK() if type(self)._SPEED_CLOCK else None)
+        return d
+
+    def _speed_badge_text(self, d=None):
+        """UIC: chu tren NUT chi co 2 dang NGAN co dinh (Nhường máy / Toàn lực) ->
+        be rong nut + bo cuc thanh duoi KHONG phu thuoc gio may (truoc: ban dem
+        \"Vitesse : max (jusqu'à 05:30)\" day 2 nut xep chong, the 4 bi cuon).
+        Ly do chi tiet (đến 05:30 / rời máy) o dong dau menu + nhat ky."""
+        d = self._speed_decision(d)
+        return self.t("speed_badge_yield" if d.mode == "yield" else "speed_badge_full")
+
+    def _speed_detail_text(self, d=None):
+        d = self._speed_decision(d)
+        if d.mode == "yield":
+            return self.t("speed_badge_yield")
+        if d.reason == "window":
+            return self.t("speed_badge_full_until", t=d.until)
+        if d.reason == "idle":
+            return self.t("speed_badge_full_idle")
+        return self.t("speed_badge_full")
+
+    def _build_speed_badge(self, bottom):
+        from . import speed_mode
+
+        self._speed_quick_var = tk.StringVar(value=speed_mode.settings_view(self.settings)["mode"])
+        # O phai cung: [Tốc độ][Chế độ] canh nhau; dong trang thai dai (se xuong 3+ dong)
+        # -> 2 nut XEP CHONG (Tốc độ tren, Chế độ duoi) de dong trang thai rong hon, thanh
+        # duoi KHONG cao hon truoc khi co nut Tốc độ (man 1366x768@125% fr).
+        self._badge_box = ttk.Frame(bottom)
+        self._badge_box.pack(side="right", padx=(6, 0), before=self._mode_badge)
+        self._speed_badge = ttk.Menubutton(bottom, text=self._speed_badge_text(), padding=(6, 1))
+        self._speed_menu = tk.Menu(self._speed_badge, tearoff=0)
+        # UIC: dong 1 (khong bam duoc) = trang thai chi tiet \"Tốc độ: Toàn lực (đến 05:30)\"
+        self._speed_menu.add_command(label=self._speed_detail_text(), state="disabled")
+        self._speed_menu.add_separator()
+        for _m in speed_mode.MODES:
+            self._speed_menu.add_radiobutton(label=self.t("speed_menu_" + _m), value=_m, variable=self._speed_quick_var,
+                                             command=lambda m=_m: self._set_speed_mode(m, origin="main"))
+        self._speed_badge.configure(menu=self._speed_menu)
+        self._fix_speed_badge_width()
+        self._badges_stacked = None
+        self._layout_badges(stacked=False)
+        self.status_var.trace_add("write", lambda *_a: self.after_idle(self._layout_badges))
+        bottom.bind("<Configure>", lambda _e: self._layout_badges(), add="+")
+
+    def _layout_badges(self, stacked=None):
+        """Xep [Tốc độ][Chế độ] ngang (mac dinh) hoac chong doc khi dong trang thai
+        ngang se >= 3 dong ma chong doc thi thap hon (khong bao gio cat chu)."""
+        box = getattr(self, "_badge_box", None)
+        sb, mb = getattr(self, "_speed_badge", None), getattr(self, "_mode_badge", None)
+        if box is None or sb is None or mb is None:
+            return
+        try:
+            if stacked is None:
+                stacked = self._badges_should_stack(sb, mb)
+            if stacked == self._badges_stacked and sb.winfo_manager() and mb.winfo_manager():
+                return
+            self._badges_stacked = stacked
+            sb.pack_forget()
+            mb.pack_forget()
+            # nut Chế độ tao TRUOC o -> nam DUOI o trong thu tu xep lop: nang len kẻo bi che
+            mb.lift(box)
+            sb.lift(box)
+            if stacked:
+                sb.pack(in_=box, side="top", fill="x", pady=(1, 0))
+                mb.pack(in_=box, side="top", fill="x", pady=(0, 1))
+            else:
+                sb.pack(in_=box, side="left", padx=(0, 6), pady=(3, 3))
+                mb.pack(in_=box, side="left", pady=(3, 3))
+        except tk.TclError:
+            pass
+
+    def _badges_should_stack(self, sb, mb):
+        import tkinter.font as tkfont
+
+        lb = self._status_label
+        bottom = lb.master
+        bw = bottom.winfo_width()
+        if bw <= 60:
+            return False
+        try:
+            _f = str(lb.cget("font") or "") or ttk.Style().lookup(str(lb.cget("style") or "Status.TLabel"), "font")
+            fnt = tkfont.Font(font=_f or "TkDefaultFont")
+        except tk.TclError:
+            fnt = tkfont.nametofont("TkDefaultFont")
+        txt = self.status_var.get() or ""
+
+        def _lines(width):
+            # mo phong xuong dong THEO TU cua Tk (wraplength = rong nhan - 4)
+            n, cur = 0, ""
+            for para in txt.split("\n"):
+                n += 1
+                cur = ""
+                for w in para.split(" "):
+                    cand = (cur + " " + w) if cur else w
+                    if cur and fnt.measure(cand) > width:
+                        n += 1
+                        cur = w
+                    else:
+                        cur = cand
+            return max(1, n)
+
+        lh = fnt.metrics("linespace")
+        logw = self._btn_log.winfo_reqwidth() + 16
+        sw, mw = sb.winfo_reqwidth(), mb.winfo_reqwidth()
+        inline_w = bw - logw - sw - mw - 6 - 6 - 24
+        stack_w = bw - logw - max(sw, mw) - 6 - 24
+        if inline_w <= 40 or stack_w <= 40:
+            return stack_w > inline_w
+        n_in = _lines(inline_w)
+        n_st = _lines(stack_w)
+        # chieu cao THAT cua thanh duoi: dong trang thai co pady (4, 3); xep chong: 2 nut + 2 px
+        h_in = max(n_in * lh + 7, sb.winfo_reqheight() + 6)
+        h_st = max(n_st * lh + 7, sb.winfo_reqheight() + mb.winfo_reqheight() + 2)
+        return n_in >= 3 and h_st < h_in
+
+    def _fix_speed_badge_width(self):
+        """UIC: be rong nut Tốc độ = chu DAI nhat trong 2 dang -> khong doi khi
+        Nhường máy <-> Toàn lực (thanh duoi khong nhay, khong xep chong theo gio)."""
+        import tkinter.font as tkfont
+
+        b = getattr(self, "_speed_badge", None)
+        if b is None:
+            return
+        try:
+            _f = ttk.Style().lookup("TMenubutton", "font") or "TkDefaultFont"
+            fnt = tkfont.Font(font=_f)
+            px = max(fnt.measure(self.t(k)) for k in ("speed_badge_yield", "speed_badge_full"))
+            b.configure(width=-(-px // max(1, fnt.measure("0"))) + 1)
+        except tk.TclError:
+            pass
+
+    def _refresh_speed_badge(self):
+        b = getattr(self, "_speed_badge", None)
+        if b is None:
+            return
+        try:
+            b.configure(text=self._speed_badge_text())
+            m = getattr(self, "_speed_menu", None)
+            if m is not None:
+                m.entryconfigure(0, label=self._speed_detail_text())
+        except tk.TclError:
+            pass
+
+    def _speed_mode_labels(self):
+        from . import speed_mode
+
+        return [(m, self.t("speed_menu_" + m)) for m in speed_mode.MODES]
+
+    def _set_speed_mode(self, mode, origin="main"):
+        """Menu nhanh o thanh trang thai / Cai dat. Ap NGAY (so luong: o trang/
+        khoi ke tiep). settings.json khong doc duoc -> chi doi trong phien nay
+        (config.save_settings tu chan ghi de)."""
+        from . import speed_mode
+
+        if mode not in speed_mode.MODES:
+            return None
+        self.settings["speed_mode"] = mode
+        for vn in ("_speed_quick_var",):
+            v = getattr(self, vn, None)
+            try:
+                if v is not None and v.get() != mode:
+                    v.set(mode)
+            except tk.TclError:
+                pass
+        cb = getattr(self, "speed_mode_combo", None)
+        if cb is not None:
+            try:
+                cb.set(dict(self._speed_mode_labels())[mode])
+            except tk.TclError:
+                pass
+        if origin == "main":
+            config.save_settings(self.settings)
+        return self._speed_tick(force=True)
+
+    def _build_speed_section(self, f, row, _wrap_self):
+        """Cai dat > "Khi dang dich & khi dich xong": toc do (gon: 4 hang)."""
+        from . import speed_mode
+
+        v = speed_mode.settings_view(self.settings)
+        ttk.Label(f, text=self.t("lbl_speed")).grid(row=row, column=0, sticky="w", padx=6, pady=(6, 2))
+        labels = self._speed_mode_labels()
+        self.speed_mode_combo = ttk.Combobox(f, values=[lb for _m, lb in labels], state="readonly",
+                                             width=max(len(lb) for _m, lb in labels) + 2)
+        self.speed_mode_combo.set(dict(labels)[v["mode"]])
+        self.speed_mode_combo.grid(row=row, column=1, columnspan=3, sticky="w", padx=6, pady=(6, 2))
+        row += 1
+        wf = ttk.Frame(f)
+        wf.grid(row=row, column=0, columnspan=4, sticky="w", padx=(18, 6), pady=1)
+        self.full_window_var = tk.BooleanVar(value=v["window_on"])
+        self.chk_full_window = ttk.Checkbutton(wf, text=self.t("chk_full_window"), variable=self.full_window_var)
+        self.chk_full_window.pack(side="left")
+        self.full_from_entry = ttk.Entry(wf, width=6, justify="center")
+        self.full_from_entry.insert(0, speed_mode.fmt_hhmm(v["from"]))
+        self.full_from_entry.pack(side="left", padx=(4, 4))
+        ttk.Label(wf, text=self.t("lbl_full_to")).pack(side="left")
+        self.full_to_entry = ttk.Entry(wf, width=6, justify="center")
+        self.full_to_entry.insert(0, speed_mode.fmt_hhmm(v["to"]))
+        self.full_to_entry.pack(side="left", padx=(4, 0))
+        row += 1
+        self.full_idle_var = tk.BooleanVar(value=v["idle_on"])
+        _fr, _lb, _cb = self._mk_check(f, self.t("chk_full_idle"), self.full_idle_var)
+        _fr.grid(row=row, column=0, columnspan=4, sticky="we", padx=(18, 6), pady=1)
+        _wrap_self(_lb)
+        self.chk_full_idle = _cb
+        row += 1
+        hint = ttk.Label(f, text=self.t("hint_speed"), style="Muted.TLabel")
+        hint.grid(row=row, column=0, columnspan=4, sticky="we", padx=(18, 6), pady=(2, 6))
+        _wrap_self(hint)
+
+    def _save_settings_speed(self):
+        """Gio sai / trung nhau -> GIU gia tri cu + noi ro (khong bao gio luu gio hong)."""
+        from . import speed_mode
+
+        cb = getattr(self, "speed_mode_combo", None)
+        if cb is None:
+            return
+        inv = {lb: m for m, lb in self._speed_mode_labels()}
+        mode = inv.get(cb.get())
+        if mode:
+            self.settings["speed_mode"] = mode
+            v = getattr(self, "_speed_quick_var", None)
+            if v is not None:
+                v.set(mode)
+        self.settings["full_power_window"] = bool(self.full_window_var.get())
+        self.settings["full_power_idle"] = bool(self.full_idle_var.get())
+        cur = speed_mode.settings_view(self.settings)
+        old_a, old_b = speed_mode.fmt_hhmm(cur["from"]), speed_mode.fmt_hhmm(cur["to"])
+        ra, rb = self.full_from_entry.get().strip(), self.full_to_entry.get().strip()
+        a, b = speed_mode.parse_hhmm(ra), speed_mode.parse_hhmm(rb)
+        err = None
+        if a is None:
+            err = self.t("err_speed_time", v=ra, old=old_a)
+        elif b is None:
+            err = self.t("err_speed_time", v=rb, old=old_b)
+        elif a == b:
+            err = self.t("err_speed_same", a=old_a, b=old_b)
+        if err is None:
+            self.settings["full_power_from"] = speed_mode.fmt_hhmm(a)
+            self.settings["full_power_to"] = speed_mode.fmt_hhmm(b)
+        else:
+            self.log("⚠ " + err)
+            try:
+                messagebox.showwarning(self.t("lbl_speed"), err, parent=self)
+            except tk.TclError:
+                pass
+        for e, val in ((self.full_from_entry, self.settings.get("full_power_from", old_a)),
+                       (self.full_to_entry, self.settings.get("full_power_to", old_b))):
+            try:
+                e.delete(0, "end")
+                e.insert(0, speed_mode.fmt_hhmm(speed_mode.parse_hhmm(val) or 0))
+            except tk.TclError:
+                pass
+        self._speed_tick(force=True)
+        return err
+
+    def _cancel_all_after(self):
+        """Huy moi hen after()/after_idle() con cho cua cua so nay (moi App =
+        1 trinh thong dich Tcl rieng -> chi dung toi hen cua chinh no).
+        Tra ve so hen da huy. Khong bao gio raise."""
+        try:
+            ids = self.tk.splitlist(self.tk.call("after", "info"))
+        except Exception:
+            return 0
+        n = 0
+        for aid in ids:
+            try:
+                # CHI huy hen o muc Tcl; KHONG dung after_cancel() vi no xoa lenh
+                # Python khoi self - lenh do co the thuoc widget con (vd canvas
+                # .after(_watch)) -> widget con destroy() bao "can't delete Tcl
+                # command". Lenh cua widget duoc xoa khi chinh widget bi huy.
+                self.tk.call("after", "cancel", aid)
+                n += 1
+            except Exception:
+                pass
+        return n
+
+    def _on_close(self):
+        """Dong app (A-22): dang dich -> hoi lai bang hop thoai rieng
+        (nut 'Dong ung dung' / 'Tiep tuc dich', Esc = tiep tuc dich)."""
+        if self.job_thread and self.job_thread.is_alive() and getattr(self, "_ar_session_end", False):
+            # (D) tu dich tiep: Windows dang tat may -> khong hop thoai (chan tat may),
+            # luu tien do co danh dau tu dich tiep roi dong; dang ky Run van giu.
+            self._ar_session_ending()
+            self.destroy()
+            return
+        if self.job_thread and self.job_thread.is_alive():
+            if getattr(self, "_close_dialog", None) is not None:
+                return
+            dlg = tk.Toplevel(self)
+            self._close_dialog = dlg
+            dlg.title(self.t("close_confirm_title"))
+            dlg.transient(self)
+            dlg.resizable(False, False)
+            ttk.Label(
+                dlg, text=self.t("close_confirm_body"), wraplength=int(400 * self._ui_scale())
+            ).pack(padx=16, pady=14)
+            row = ttk.Frame(dlg)
+            row.pack(fill="x", padx=16, pady=8)
+            ttk.Button(
+                row,
+                text=self.t("close_confirm_continue"),
+                command=self._close_dialog_cancel,
+            ).pack(side="right", padx=4)
+            ttk.Button(
+                row,
+                text=self.t("close_confirm_close"),
+                style="Danger.TButton",
+                command=self._close_dialog_confirm,
+            ).pack(side="right", padx=4)
+            self._place_dialog(dlg, 440, 150, 260)
+            dlg.bind("<Escape>", lambda _e: self._close_dialog_cancel())
+            dlg.protocol("WM_DELETE_WINDOW", self._close_dialog_cancel)
+            try:
+                dlg.grab_set()
+            except tk.TclError:
+                pass
+            return
+        self.destroy()
+
+    def _close_dialog_cancel(self):
+        dlg = getattr(self, "_close_dialog", None)
+        self._close_dialog = None
+        if dlg is not None:
+            dlg.destroy()
+
+    def _close_dialog_confirm(self):
+        dlg = getattr(self, "_close_dialog", None)
+        self._close_dialog = None
+        if dlg is not None:
+            dlg.destroy()
+        self.job_stop.set()
+        self._vlm_call("cancel")  # OCRV: dong app -> cat request doc lai ngay
+        self._translator_call("stop_online_wait")  # realfix D2: dong app -> lan cho Google ket thuc ngay
+        # final2: dong app giua dot -> luu tien do de lan sau "Tiep tuc dich".
+        try:
+            if self.job_thread and self.job_thread.is_alive():
+                self._save_resume_state()
+        except Exception:
+            pass
+        self.destroy()
+
+    # ------------------------------------------------------------ fix45 UI
+    # ------------------------------------------------------------ OCRV: Kỹ nhất
+    def _mk_radio(self, parent, text, var, value):
+        """Radiobutton co chu tu xuong dong (ttk.Radiobutton khong co wraplength)."""
+        fr = ttk.Frame(parent)
+        rb = ttk.Radiobutton(fr, variable=var, value=value)
+        rb.pack(side="left", anchor="n")
+        lb = ttk.Label(fr, text=text, justify="left")
+        lb.pack(side="left", anchor="w", fill="x", expand=True)
+        lb.bind("<Button-1>", lambda _e, v=var, x=value: v.set(x))
+        lb.bind("<Configure>", lambda _e: lb.winfo_width() > 100 and lb.configure(wraplength=lb.winfo_width() - 4),
+                add="+")
+        return fr, lb, rb
+
+    def _ocrm_items(self):
+        try:
+            from . import model_store
+
+            return model_store.list_ocr()
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _build_ocr_read_mode(self, f):
+        """Cai dat > OCR: 2 lua chon Chuẩn / Kỹ nhất + ghi chu + 2 dong mo hinh
+        (LightOnOCR-3 1B = bo doc chinh, PaddleOCR-VL = du phong thieu RAM)."""
+        self._ocrm_frame = f
+        self._ocrm_rows = {}
+        mode = self.settings.get("ocr_read_mode", "standard")
+        self.ocr_read_mode_var = tk.StringVar(value=mode if mode in ("standard", "best") else "standard")
+        ttk.Label(f, text=self.t("lbl_ocr_read_mode")).grid(row=0, column=0, columnspan=5, sticky="w", padx=6,
+                                                            pady=(4, 0))
+        r1 = self._mk_radio(f, self.t("ocr_mode_standard"), self.ocr_read_mode_var, "standard")
+        r1[0].grid(row=1, column=0, columnspan=5, sticky="we", padx=(18, 6), pady=1)
+        r2 = self._mk_radio(f, self.t("ocr_mode_best"), self.ocr_read_mode_var, "best")
+        r2[0].grid(row=2, column=0, columnspan=5, sticky="we", padx=(18, 6), pady=1)
+        self._ocrm_radios = (r1, r2)
+        hint = ttk.Label(f, text=self.t("hint_ocr_best"), style="Muted.TLabel", justify="left")
+        hint.grid(row=3, column=0, columnspan=5, sticky="we", padx=(42, 6), pady=(0, 4))
+        hint.bind("<Configure>", lambda _e: hint.winfo_width() > 100
+                  and hint.configure(wraplength=hint.winfo_width() - 4), add="+")
+        self._ocrm_hint = hint
+        ttk.Label(f, text=self.t("lbl_ocr_models")).grid(row=4, column=0, columnspan=5, sticky="w", padx=6,
+                                                         pady=(2, 0))
+        f.columnconfigure(0, weight=0)
+        f.columnconfigure(2, weight=1)
+        items = self._ocrm_items() or []
+        roles = {"ocr_vlm_lighton1b": "ocr_model_role_main", "ocr_vlm_paddle": "ocr_model_role_light"}
+        for i, it in enumerate(items, start=5):
+            name = ttk.Label(f, text=f"{it['name']} — {self.t(roles.get(it['id'], 'ocr_model_role_main'))}")
+            name.grid(row=i, column=0, sticky="w", padx=(18, 6), pady=2)
+            st = ttk.Label(f, text="", style="Muted.TLabel")
+            st.grid(row=i, column=1, sticky="w", padx=6, pady=2)
+            bar = ttk.Progressbar(f, mode="determinate", maximum=100, length=120)
+            bar.grid(row=i, column=2, sticky="we", padx=6, pady=2)
+            btn = ttk.Button(f, text=self.t("btn_ocr_dl"), command=lambda p=it["id"]: self._ocrm_action(p))
+            btn.grid(row=i, column=3, sticky="we", padx=3, pady=2)
+            dele = ttk.Button(f, text=self.t("btn_ocr_del"), command=lambda p=it["id"]: self._ocrm_delete(p))
+            dele.grid(row=i, column=4, sticky="we", padx=3, pady=2)
+            self._ocrm_rows[it["id"]] = {"item": it, "status": st, "bar": bar, "btn": btn, "del": dele}
+            self._ocrm_paint(it["id"])
+        self._ocrm_err = ttk.Label(f, text="", style="Warn.TLabel", justify="left")
+        self._ocrm_err.grid(row=5 + len(items), column=0, columnspan=5, sticky="we", padx=6, pady=(2, 4))
+        self._ocrm_err.bind("<Configure>", lambda _e: self._ocrm_err.winfo_width() > 100
+                            and self._ocrm_err.configure(wraplength=self._ocrm_err.winfo_width() - 4), add="+")
+
+    def _ocrm_paint(self, pid):
+        r = (getattr(self, "_ocrm_rows", {}) or {}).get(pid)
+        if not r:
+            return
+        it = r["item"]
+        mb = int(round((it.get("size_bytes") or 0) / 2**20))
+        dl = pid in (getattr(self, "_ocrm_dl", {}) or {})
+        try:
+            if dl:
+                got, tot = (getattr(self, "_ocrm_prog", {}) or {}).get(pid, (0, 0))
+                pct = int(100 * got / tot) if tot else 0
+                r["status"].configure(text=self.t("ocr_model_downloading", pct=pct), style="TLabel")
+                r["bar"].grid()
+                r["bar"].configure(value=pct)
+                r["btn"].configure(text=self.t("ms_btn_cancel"), state="normal")
+                r["btn"].grid()
+                r["del"].grid_remove()
+                return
+            stt = it.get("status")
+            if stt == "installed":
+                r["status"].configure(text=self.t("ocr_model_installed", mb=mb), style="Ok.TLabel")
+                r["bar"].grid_remove()
+                r["btn"].grid_remove()
+                r["del"].grid()
+                # FIXB MINOR-5: dang dich -> nut Xoa khoa (xem _ocrm_delete).
+                r["del"].configure(state="disabled" if self._gui_busy() else "normal")
+            else:
+                key = "ocr_model_corrupt" if stt == "corrupt" else "ocr_model_missing"
+                r["status"].configure(text=self.t(key, mb=mb), style="Warn.TLabel" if stt == "corrupt" else "Muted.TLabel")
+                r["bar"].grid_remove()
+                r["btn"].configure(text=self.t("btn_ocr_dl"), state="normal")
+                r["btn"].grid()
+                if stt == "corrupt":
+                    r["del"].grid()
+                else:
+                    r["del"].grid_remove()
+        except tk.TclError:
+            pass
+
+    def _ocrm_refresh(self):
+        for it in self._ocrm_items() or []:
+            r = (getattr(self, "_ocrm_rows", {}) or {}).get(it["id"])
+            if r and it["id"] not in (getattr(self, "_ocrm_dl", {}) or {}):
+                r["item"] = it
+                self._ocrm_paint(it["id"])
+
+    def _ocrm_action(self, pid):
+        ent = (getattr(self, "_ocrm_dl", {}) or {}).get(pid)
+        if ent:
+            ent.set()  # Huy (phan da tai duoc giu de tai tiep)
+            return
+        self._ocrm_download(pid)
+
+    def _ocrm_download(self, pid):
+        try:
+            from . import model_store
+        except Exception:  # noqa: BLE001
+            return False
+        self._ocrm_dl = dict(getattr(self, "_ocrm_dl", {}) or {})
+        if pid in self._ocrm_dl:
+            return True
+        cancel = threading.Event()
+        self._ocrm_dl[pid] = cancel
+        self._ocrm_prog = dict(getattr(self, "_ocrm_prog", {}) or {})
+        self._ocrm_prog[pid] = (0, 0)
+        self._ocrm_paint(pid)
+        q = self.job_queue
+
+        def _work():
+            err = None
+            try:
+                model_store.download(pid, lambda got, total: q.put(("ocrm_progress", (pid, got, total))), cancel)
+            except Exception as e:  # noqa: BLE001
+                err = None if cancel.is_set() else e
+            q.put(("ocrm_done", (pid, err, cancel.is_set())))
+
+        threading.Thread(target=_work, name="sachdich-ocrm-dl", daemon=True).start()
+        return True
+
+    def _ocrm_on_progress(self, pid, got, total):
+        self._ocrm_prog = dict(getattr(self, "_ocrm_prog", {}) or {})
+        self._ocrm_prog[pid] = (int(got or 0), int(total or 0))
+        self._ocrm_paint(pid)
+
+    def _ocrm_on_done(self, pid, err, cancelled):
+        (getattr(self, "_ocrm_dl", {}) or {}).pop(pid, None)
+        r = (getattr(self, "_ocrm_rows", {}) or {}).get(pid)
+        name = r["item"]["name"] if r else pid
+        msg = ""
+        if cancelled:
+            msg = self.t("ms_cancelled", name=name)
+        elif err is not None:
+            _ik = getattr(err, "i18n_key", None)
+            self.log("ⓘ " + (f"{_ik} ({type(err).__name__})" if _ik else _safe_err(err)))
+            try:
+                msg = self._ms_error_text(err, name)
+            except Exception:  # noqa: BLE001
+                msg = self.t("ocr_model_dl_fail", name=name, e=type(err).__name__)
+        else:
+            msg = self.t("ocr_model_dl_ok", name=name)
+        self.log("ⓘ " + msg)
+        try:
+            if getattr(self, "_ocrm_err", None) is not None:
+                self._ocrm_err.configure(text="" if (err is None and not cancelled) else msg,
+                                         style="Warn.TLabel")
+        except tk.TclError:
+            pass
+        self.set_status(msg)
+        self._ocrm_refresh()
+
+    def _ocrm_delete(self, pid):
+        # FIXB (G3b MINOR-5): dang co dot dich/xuat -> KHONG xoa (truoc day
+        # shutdown_all() dat cancel_event dinh toi het dot: moi trang sau bao
+        # "da huy doc lai"). Khoa nut + 1 cau giai thich; xoa sau khi dot xong.
+        if self._gui_busy():
+            msg = self.t("ocr_del_busy")
+            self.log("ⓘ " + msg)
+            try:
+                self._ocrm_err.configure(text=msg)
+            except (AttributeError, tk.TclError):
+                pass
+            self._ocrm_refresh()
+            return
+        try:
+            from . import model_store, ocr_vlm
+
+            ocr_vlm.shutdown_all()  # Windows khoa file dang mo boi llama-server
+            model_store.delete(pid)
+        except Exception as e:  # noqa: BLE001
+            self.log("ⓘ " + _safe_err(e))
+        self._ocrm_refresh()
+
+    def _vlm_page_label(self, label):
+        try:
+            from . import ocr_vlm
+
+            ocr_vlm.set_page(label)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _vlm_call(self, name):
+        try:
+            from . import ocr_vlm
+
+            getattr(ocr_vlm, name)()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _vlm_notify(self, key, kw):
+        """Goi tu luong OCR (ocr_vlm) -> day vao hang doi GUI."""
+        try:
+            if key == "stage_ocr_vlm":  # nhan stage "Đang đọc lại cả trang bằng AI"
+                self.job_queue.put(("stage", ("ocr_vlm", str((kw or {}).get("p") or ""), None)))
+                return
+            self.job_queue.put(("vlm_notice", (key, dict(kw or {}))))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _vlm_on_notice(self, key, kw):
+        """Moi lan lui / loi / sua chu cua bo doc lai: 1 cau, nhat ky + thanh trang thai."""
+        kw = dict(kw or {})
+        if "why" in kw:
+            wk = "ocr_vlm_why_" + str(kw["why"])
+            kw["why"] = self.t(wk) if wk in i18n.STRINGS["vi"] else str(kw["why"])
+        try:
+            msg = self.t(key, **kw)
+        except Exception:  # noqa: BLE001
+            msg = key
+        self.log("ⓘ " + msg)
+        self.set_status(msg)
+
+    def _vlm_best_ready(self):
+        """Truoc khi bat dau dot o muc Kỹ nhất: chua co mo hinh nao -> hoi tai."""
+        if self.settings.get("ocr_read_mode", "standard") != "best":
+            return True
+        try:
+            from . import ocr_vlm
+
+            if any(ocr_vlm.is_installed(k) for k in ocr_vlm.MODELS):
+                return True
+        except Exception:  # noqa: BLE001
+            return True
+        try:
+            if messagebox.askyesno(self.t("set_sec_ocr"), self.t("ocr_best_need_model")):
+                self._ocrm_download("ocr_vlm_lighton1b")
+        except tk.TclError:
+            pass
+        return True  # dot van chay (OCR Chuẩn + 1 cau bao ocr_vlm_no_model), khong bao gio chan
+
+    def _mk_check(self, parent, text, var):
+        """Checkbox co chu tu xuong dong: ttk.Checkbutton KHONG ho tro
+        wraplength nen dung Checkbutton khong chu + Label rieng; bam vao
+        chu cung doi duoc checkbox. Tra (frame, label, checkbutton)."""
+        fr = ttk.Frame(parent)
+        cb = ttk.Checkbutton(fr, variable=var)
+        cb.pack(side="left", anchor="n")
+        lb = ttk.Label(fr, text=text)
+        lb.pack(side="left", anchor="w", fill="x", expand=True)
+        lb.bind("<Button-1>", lambda _e, v=var: v.set(not v.get()))
+        return fr, lb, cb
+
+    # ------------------------------------------------------------------ SAVE
+    # "Lưu & mở kết quả" (user 2026-11-26 22:46-22:48). Logic thuan o
+    # app/save_open.py; o day chi noi GUI (Tk chi o luong chinh).
+    def _src_initialdir(self):
+        """Hop chon file nguon mo o thu muc lan truoc (con ton tai)."""
+        d = str(self.settings.get("last_open_dir") or "")
+        return d if d and os.path.isdir(d) else None
+
+    def _remember_src_dir(self, paths, is_dir=False):
+        try:
+            p = list(paths)[0]
+        except (IndexError, TypeError):
+            return
+        d = p if is_dir else os.path.dirname(p)
+        if d and os.path.isdir(d) and d != self.settings.get("last_open_dir"):
+            self.settings["last_open_dir"] = d
+            config.save_settings(self.settings)  # FIXC: khong ghi khi settings chua doc duoc
+
+    def _save_where_text(self):
+        from . import save_open
+
+        m = save_open.save_mode_of(self.settings)
+        if m == "fixed":
+            d = str(self.settings.get("output_dir") or "").strip() or config.EXPORTS_DIR
+            return self.t("save_sum_fixed", d=d if len(d) <= 44 else d[:18] + "…" + d[-24:])
+        return self.t("save_sum_" + m)
+
+    def _refresh_save_summary(self):
+        lb = getattr(self, "_save_summary", None)
+        if lb is None:
+            return
+        from . import save_open
+
+        txt = self.t(
+            "save_sum",
+            where=self._save_where_text(),
+            after=self.t("after_sum_" + save_open.open_after_of(self.settings)),
+        )
+        try:
+            lb.configure(text="· " + txt)
+        except tk.TclError:
+            pass
+
+    def _goto_save_settings(self):
+        """Nut "Doi…" tren the Ket qua: mo Cai dat dung nhom "Luu & mo ket qua"."""
+        try:
+            self.nb.select(self.tab_settings)
+            self.update_idletasks()
+            sec = getattr(self, "_save_section", None)
+            c = getattr(self, "_settings_canvas", None)
+            if sec is not None and c is not None:
+                h = max(1, sec.master.winfo_height())
+                c.yview_moveto(max(0.0, (sec.winfo_y() - 8) / h))
+            rb = getattr(self, "save_loc_radios", None)
+            if rb:
+                rb[0].focus_set()
+        except tk.TclError:
+            pass
+
+    def _open_with_list(self):
+        """[(nhan, duong_dan)]: mac dinh Windows + trinh xem da cai (do san) +
+        chuong trinh user tu chon truoc do (neu chua co trong danh sach)."""
+        from . import save_open
+
+        out = [(self.t("open_with_default"), "")]
+        try:
+            out += list(save_open.detect_viewers())
+        except Exception:  # noqa: BLE001 - do registry loi -> chi con mac dinh
+            pass
+        cur = str(self.settings.get("open_with") or "").strip()
+        if cur and all(os.path.normcase(cur) != os.path.normcase(p) for _l, p in out):
+            name = os.path.basename(cur)
+            out.append((name if os.path.isfile(cur) else self.t("open_with_gone", name=name), cur))
+        return out
+
+    def _build_save_section(self, f, _hint, _wrap_self):
+        """Nhom "Luu & mo ket qua" trong Cai dat (chi tiet DUY NHAT o day; man
+        chinh chi hien lua chon dang dung + nut Doi…)."""
+        from . import save_open
+
+        self._save_section = f
+        row = 0
+        ttk.Label(f, text=self.t("lbl_save_to")).grid(row=row, column=0, sticky="nw", padx=6, pady=4)
+        self.save_loc_var = tk.StringVar(value=save_open.save_mode_of(self.settings))
+        r1 = ttk.Radiobutton(f, text=self.t("save_beside"), value="beside_source", variable=self.save_loc_var)
+        r1.grid(row=row, column=1, columnspan=3, sticky="w", padx=6, pady=(4, 0))
+        row += 1
+        fr = ttk.Frame(f)
+        fr.grid(row=row, column=1, columnspan=3, sticky="we", padx=6)
+        r2 = ttk.Radiobutton(fr, text=self.t("save_fixed"), value="fixed", variable=self.save_loc_var)
+        r2.pack(side="left")
+        self.outdir_entry = ttk.Entry(fr, width=40)
+        self.outdir_entry.pack(side="left", fill="x", expand=True, padx=4)
+        _od = str(self.settings.get("output_dir") or "")
+        # Thu muc exports noi bo cua app (an trong AppData) khong phai cho de
+        # user tim ban dich -> goi y Documents\SachDich cho "Thu muc co dinh".
+        self.outdir_entry.insert(0, save_open.documents_dir() if save_open.is_default_exports_dir(_od) else _od)
+        ttk.Button(fr, text=self.t("btn_browse"), command=self._browse_outdir).pack(side="left")
+        row += 1
+        r3 = ttk.Radiobutton(f, text=self.t("save_ask"), value="ask", variable=self.save_loc_var)
+        r3.grid(row=row, column=1, columnspan=3, sticky="w", padx=6, pady=(0, 2))
+        self.save_loc_radios = [r1, r2, r3]
+        row += 1
+        _hint(f, row, "hint_save")
+        row += 1
+        ttk.Label(f, text=self.t("lbl_open_after")).grid(row=row, column=0, sticky="w", padx=6, pady=4)
+        self.open_after_combo = ttk.Combobox(
+            f, values=[self.t("open_after_" + k) for k in save_open.OPEN_AFTER], state="readonly", width=44
+        )
+        self.open_after_combo.grid(row=row, column=1, columnspan=2, sticky="w", padx=6, pady=4)
+        self.open_after_combo.set(self.t("open_after_" + save_open.open_after_of(self.settings)))
+        row += 1
+        ttk.Label(f, text=self.t("lbl_open_with")).grid(row=row, column=0, sticky="w", padx=6, pady=4)
+        self._open_with_choices = self._open_with_list()
+        self.open_with_combo = ttk.Combobox(f, state="readonly", width=44)
+        self._fill_open_with_combo(str(self.settings.get("open_with") or ""))
+        self.open_with_combo.grid(row=row, column=1, columnspan=2, sticky="w", padx=6, pady=4)
+        self.open_with_combo.bind("<<ComboboxSelected>>", self._on_open_with_pick)
+
+    def _fill_open_with_combo(self, cur):
+        ch = self._open_with_choices
+        self.open_with_combo["values"] = [lab for lab, _p in ch] + [self.t("open_with_other")]
+        idx = next((i for i, (_l, p) in enumerate(ch) if os.path.normcase(p) == os.path.normcase(cur)), 0)
+        self.open_with_combo.current(idx)
+        self._open_with_idx = idx
+
+    def _on_open_with_pick(self, _e=None):
+        i = self.open_with_combo.current()
+        if i < len(self._open_with_choices):
+            self._open_with_idx = i
+            return
+        p = filedialog.askopenfilename(
+            title=self.t("dlg_choose_program"),
+            filetypes=[(self.t("ft_program"), "*.exe"), (self.t("ft_all"), "*.*")],
+        )
+        if p and os.path.isfile(p):
+            if all(os.path.normcase(p) != os.path.normcase(q) for _l, q in self._open_with_choices):
+                self._open_with_choices.append((os.path.basename(p), p))
+            self._fill_open_with_combo(p)
+        else:
+            self.open_with_combo.current(self._open_with_idx)  # Huy -> giu lua chon cu
+
+    def _save_settings_saveopen(self):
+        from . import save_open
+
+        v = getattr(self, "save_loc_var", None)
+        if v is not None and v.get() in save_open.SAVE_MODES:
+            if v.get() == "fixed" and not str(self.settings.get("output_dir") or "").strip():
+                self.settings["output_dir"] = save_open.documents_dir()
+                try:
+                    self.outdir_entry.insert(0, self.settings["output_dir"])
+                except tk.TclError:
+                    pass
+            self.settings["save_location"] = v.get()
+        c = getattr(self, "open_after_combo", None)
+        if c is not None:
+            for k in save_open.OPEN_AFTER:
+                if c.get() == self.t("open_after_" + k):
+                    self.settings["open_after"] = k
+        if getattr(self, "open_with_combo", None) is not None:
+            i = getattr(self, "_open_with_idx", 0)
+            ch = getattr(self, "_open_with_choices", None) or []
+            self.settings["open_with"] = ch[i][1] if 0 <= i < len(ch) else ""
+        self._refresh_save_summary()
+
+    def _save_note_text(self, note):
+        if not note:
+            return ""
+        why = self.t("save_why_" + str(note.get("reason") or "readonly"))
+        if not note.get("used"):
+            return self.t("save_nowhere", wanted=note.get("wanted") or "?", why=why)
+        return self.t("save_fallback", wanted=note.get("wanted") or "?", why=why, used=note["used"])
+
+    def _report_save_note(self, note):
+        if not note:
+            return
+        msg = self._save_note_text(note)
+        self.set_status(msg)
+        self.log("⚠ " + msg)
+
+    def _plan_output(self, path, ext=None, from_thread=False):
+        """(duong dan ban dich MOI, note) theo "Luu ban dich vao" - kiem ghi
+        duoc + du cho, lui + bao 1 dong, ten khong trung (khong ghi de)."""
+        from . import save_open
+
+        lang = (getattr(self, "_job_opts", None) or {}).get("dst_lang") or "vi"
+        dst, note = save_open.plan_output(path, self.settings, lang=lang, ext=ext, ask_dir=self._job_ask_dir)
+        if note:
+            msg = self._save_note_text(note)
+            if isinstance(getattr(self, "_job_save_notes", None), dict):
+                self._job_save_notes[msg] = True
+            if from_thread:
+                self.job_queue.put(("log", "⚠ " + msg))
+            else:
+                self._report_save_note(note)
+        return dst, note
+
+    def _precheck_save(self, resume=False):
+        """PHONG LOI TRUOC KHI DICH: che do "Hoi moi lan" -> hoi thu muc 1 lan
+        cho ca dot (Huy = khong dich); kiem moi thu muc dich ghi duoc + du cho;
+        khong duoc -> lui + bao 1 dong; khong cho nao ghi duoc -> bao, KHONG dich."""
+        from . import save_open
+
+        self._job_is_resume = bool(resume)
+        if not resume or not isinstance(getattr(self, "_job_save_notes", None), dict):
+            self._job_save_notes = {}  # cau "da lui thu muc" -> nhac lai o dong ket qua
+        if not resume:
+            self._job_outputs = []
+            self._auto_export_pending = None
+            self._auto_exported = {}
+        mode = save_open.save_mode_of(self.settings)
+        if mode == "ask":
+            # Tu dich tiep / nang cap (resume) KHONG bat hop thoai khi user vang
+            # mat: dung thu muc da chon cua dot; chua co -> canh file goc.
+            if not resume:
+                first = self.files[0] if self.files else None
+                d = filedialog.askdirectory(
+                    title=self.t("dlg_ask_outdir"),
+                    initialdir=os.path.dirname(first) if first else None,
+                )
+                if not d:
+                    self.set_status(self.t("save_ask_cancel"))
+                    return False
+                self._job_ask_dir = d
+        elif not resume:
+            self._job_ask_dir = None
+        seen = set()
+        dirs_files = {}
+        for f in self.files:
+            if not f.lower().endswith((".pdf", ".docx", ".xlsx", ".pptx")):
+                continue  # anh: ket qua hien trong app, khong ghi file
+            want = save_open.preferred_dir(f, self.settings, self._job_ask_dir)
+            key = os.path.normcase(os.path.abspath(want))
+            if key in seen:
+                continue
+            seen.add(key)
+            d, note = save_open.resolve_dir(f, self.settings, self._job_ask_dir)
+            if d is None:
+                messagebox.showerror(self.t("set_sec_save"), self._save_note_text(note))
+                return False
+            self._report_save_note(note)
+            if note:
+                self._job_save_notes[self._save_note_text(note)] = True
+            dirs_files.setdefault(d, []).append(f)
+        # HARDEN G5: uoc dung luong ca dot (PDF scan / Ky nhat / song ngu) theo
+        # thu muc luu THAT + thu muc du lieu; thieu -> bao ro, KHONG bat dau.
+        try:
+            from . import disk_budget
+            from .warn_i18n import for_user
+
+            for d, fs in dirs_files.items():
+                fp = []
+                for f in fs:
+                    try:
+                        n = pdf_page_count(f) if f.lower().endswith(".pdf") else 1
+                    except Exception:  # noqa: BLE001 - PDF ma hoa: uoc theo kich thuoc
+                        n = None
+                    try:
+                        sz = os.path.getsize(f)
+                    except OSError:
+                        sz = 0
+                    fp.append((f, n or max(1, sz // (600 * 1024)), None))
+                dk = disk_budget.check_job(fp, d, config.BASE_DIR,
+                                           best=self.settings.get("ocr_read_mode") == "best",
+                                           dual=bool(getattr(self, "bilingual_var", None) and self.bilingual_var.get()))
+                if not dk.get("ok"):
+                    messagebox.showwarning(self.t("disk_low_title"), for_user(dk.get("msg", ""), self._lang))
+                    return False
+        except Exception:  # noqa: BLE001 - khong doc duoc dung luong -> khong chan
+            pass
+        return True
+
+    def _after_job_outputs(self):
+        """Dot xong DU (khong Dung, khong trang loi): ghi ban dich PDF giu bo
+        cuc cho moi PDF cua dot theo "Luu ban dich vao" roi tu mo 1 lan.
+        File da tu ghi trong dot nay (vd dot tu dich tiep / nang cap) khong ghi
+        lai lan 2 - nang cap ban do di qua PendingUpgrades (ghi dung file do)."""
+        from . import save_open
+
+        if not getattr(self, "_job_ran", False):
+            return  # "done" khong den tu dot dich that (vd chi hien thi) -> khong ghi gi
+        self._job_ran = False
+        # Thanh trang thai luc het dot co the dang noi dieu QUAN TRONG (doan can
+        # kiem tra ky hieu y khoa, doan dich offline + tu thu lai...). Cau "Dang
+        # xuat" / "Da luu va mo" NOI THEM vao sau, khong de mat cau do.
+        self._status_keep = self.status_var.get().strip()
+        done = getattr(self, "_auto_exported", None)
+        if done is None:
+            done = self._auto_exported = {}
+        pdfs = []
+        if getattr(self, "layout_var", None) is not None and self.layout_var.get():
+            for f in getattr(self, "_job_files", None) or list(self.files):
+                if not f.lower().endswith(".pdf") or f in done:
+                    continue
+                if self.file_statuses.get(f) in (FILE_STATUS_OCR_ERROR, FILE_STATUS_TRANSLATE_ERROR):
+                    continue
+                if not any(p.get("source") == f and str(p.get("trans") or "").strip() for p in self.pages):
+                    continue  # file khong co trang nao dich duoc trong dot -> khong ghi file rong
+                if not os.path.exists(f):
+                    msg = self.t("save_src_gone", name=os.path.basename(f))
+                    self.set_status(msg)
+                    self.log("⚠ " + msg)
+                    continue
+                pdfs.append(f)
+        if (pdfs and save_open.save_mode_of(self.settings) == "ask" and not self._job_ask_dir
+                and not getattr(self, "_job_is_resume", False)):
+            # user doi sang "Hoi moi lan" GIUA dot -> hoi bay gio (file chua xuat).
+            d = filedialog.askdirectory(
+                title=self.t("dlg_ask_outdir"), initialdir=os.path.dirname(pdfs[0])
+            )
+            self._job_ask_dir = d or None
+        targets = []
+        for f in pdfs:
+            dst, _note = self._plan_output(f, ext=".pdf")
+            if dst is None:
+                continue
+            targets.append((f, dst))
+            done[f] = dst
+        if targets:
+            self._auto_export_pending = [d for _s, d in targets]
+            self.log(self.t("log_auto_export", n=len(targets)))
+            self.set_status(self._with_kept_status(self.t("status_layout")))
+            self._run_layout_export(targets)
+        else:
+            self._auto_open_outputs(list(self._job_outputs))
+
+    def _finish_auto_export(self, dsts, payload):
+        from . import save_open
+
+        for d in dsts:
+            save_open.release(d)
+        dsts = [self._real_out.get(d, d) for d in dsts]  # HARDEN G4: ten da rut
+        outs = [d for d in dsts if os.path.exists(d)]
+        if len(outs) < len(dsts):
+            # Ghi khong du -> hien bao cao xuat (loi khong duoc im lang).
+            self._open_layout_done_dialog(payload, written=len(outs), wanted=len(dsts))  # UIC E7
+        self._job_outputs = list(dict.fromkeys(list(self._job_outputs) + outs))
+        self._auto_open_outputs(self._job_outputs)
+
+    def _open_output(self, path, saved=False):
+        """Mo 1 ban dich theo "Mo bang" (chuong trinh da chon khong con -> mac
+        dinh Windows + bao 1 dong). Loi -> bao 1 dong, tra False."""
+        from . import save_open
+
+        try:
+            _how, note = save_open.open_file(
+                path, self.settings.get("open_with", ""), _default=lambda p: open_path(p)
+            )
+        except FileNotFoundError:
+            msg = self.t("open_file_gone", name=os.path.basename(path))
+            self.set_status(msg)
+            self.log("⚠ " + msg)
+            return False
+        except Exception as e:  # noqa: BLE001
+            msg = self.t("open_failed", e=_safe_err(e), path=path)
+            self.set_status(msg)
+            self.log("⚠ " + msg)
+            return False
+        msg = self.t("result_saved_opened" if saved else "queue_opened", name=os.path.basename(path))
+        if note == "program_missing":
+            msg += " — " + self.t("open_prog_missing")
+            self.log("⚠ " + msg)
+        self.set_status(msg)
+        return True
+
+    def _auto_open_outputs(self, outs):
+        """Khi dich xong: mo 1 LAN cho ca dot (khong bat hang loat cua so).
+        Dot phai lui thu muc luu -> dong ket qua nhac lai ly do (khong de cau
+        bao luc bat dau bi cau "Dang dich" de mat)."""
+        try:
+            self._auto_open_outputs_inner(outs)
+        finally:
+            if [o for o in outs if o]:
+                self.set_status(self._with_kept_status(self.status_var.get()))
+            self._status_keep = ""
+            notes = list((getattr(self, "_job_save_notes", None) or {}).keys())
+            if notes and [o for o in outs if o]:
+                cur = self.status_var.get()
+                extra = " — ".join(n for n in notes if n not in cur)
+                if extra:
+                    self.set_status(cur + " — " + extra if cur else extra)
+            self._attn_batch_end(outs)  # T5: bao xong 1 lan cho ca dot
+
+    def _with_kept_status(self, msg):
+        keep = (getattr(self, "_status_keep", "") or "").strip()
+        if keep in (self.t("status_done"), self.t("status_layout"), self.t("status_ready")):
+            keep = ""  # cau chung chung -> khong noi them
+        if not keep or keep in msg:
+            return msg
+        return keep + " · " + msg if msg else keep
+
+    def _auto_open_outputs_inner(self, outs):
+        from . import save_open
+
+        outs = [o for o in outs if o]
+        if not outs:
+            return
+        ex = [o for o in outs if os.path.exists(o)]
+        if not ex:
+            msg = self.t("open_file_gone", name=os.path.basename(outs[-1]))
+            self.set_status(msg)
+            self.log("⚠ " + msg)
+            return
+        last = ex[-1]
+        how = save_open.open_after_of(self.settings)
+        if how == "none":
+            msg = (self.t("result_saved_only", path=last) if len(ex) == 1
+                   else self.t("result_saved_n_only", n=len(ex), d=os.path.dirname(last)))
+            self.set_status(msg)
+            self.log(msg)
+            return
+        if how == "file" and len(ex) == 1:
+            self._open_output(last, saved=True)
+            return
+        try:
+            save_open.open_folder(last, _default=lambda p: open_path(p))
+        except Exception as e:  # noqa: BLE001
+            msg = self.t("open_failed", e=_safe_err(e), path=last)
+            self.set_status(msg)
+            self.log("⚠ " + msg)
+            return
+        msg = (self.t("result_saved_folder", name=os.path.basename(last)) if len(ex) == 1
+               else self.t("result_saved_n", n=len(ex), d=os.path.dirname(last)))
+        self.set_status(msg)
+        self.log(msg)
+
+    def _save_copy(self):
+        """"Luu ban sao o cho khac…": SAO CHEP ban dich da luu (khong di chuyen;
+        nang cap N3 / PendingUpgrades van theo file goc da luu, khong theo ban sao)."""
+        from . import save_open
+
+        cands = ([self._selected_file] if self._selected_file else []) + [
+            f for f in self.files if f != self._selected_file
+        ]
+        out = next((o for o in (self._output_path_for(f) for f in cands) if o), None)
+        if not out:
+            messagebox.showinfo(self.t("btn_save_copy"), self.t("queue_no_output"))
+            return None
+        init = str(self.settings.get("last_copy_dir") or "")
+        p = filedialog.asksaveasfilename(
+            title=self.t("dlg_save_copy"),
+            initialdir=init if os.path.isdir(init) else save_open.documents_dir().rsplit(os.sep, 1)[0],
+            initialfile=os.path.basename(out),
+            defaultextension=os.path.splitext(out)[1],
+        )
+        if not p:
+            return None
+        try:
+            dst = save_open.copy_to(out, p)
+        except Exception as e:  # noqa: BLE001
+            msg = self.t("open_failed", e=_safe_err(e), path=out)
+            self.set_status(msg)
+            self.log("⚠ " + msg)
+            return None
+        self.settings["last_copy_dir"] = os.path.dirname(dst)
+        config.save_settings(self.settings)
+        msg = self.t("save_copy_done", path=dst)
+        self.set_status(msg)
+        self.log(msg)
+        return dst
+
+    def _bind_undo(self, w):
+        """G9: Ctrl+Z hoan tac, Ctrl+Y / Ctrl+Shift+Z lam lai (ca khi bat Caps)."""
+
+        def _undo(_e=None):
+            try:
+                w.edit_undo()
+            except tk.TclError:
+                pass  # het lich su -> khong lam gi
+            return "break"
+
+        def _redo(_e=None):
+            try:
+                w.edit_redo()
+            except tk.TclError:
+                pass
+            return "break"
+
+        def _z_upper(e):
+            return _redo() if (e.state & 0x1) else _undo()  # Shift -> lam lai; Caps Lock -> hoan tac
+
+        w.bind("<Control-z>", _undo)
+        w.bind("<Control-Z>", _z_upper)
+        w.bind("<Control-y>", _redo)
+        w.bind("<Control-Y>", _redo)
+
+    def _open_result_file(self):
+        """Nut 'Mo file da dich' (fix45): mo file dich cua file dang chon,
+        khong co thi file dich dau tien trong hang doi. Chua co -> bao ro."""
+        cands = []
+        if self._selected_file:
+            cands.append(self._selected_file)
+        cands.extend(f for f in self.files if f not in cands)
+        for f in cands:
+            out = self._output_path_for(f)
+            if out:
+                return self._open_output(out)  # SAVE: theo "Mo bang"
+        gone = next((self._output_paths[f] for f in cands if self._output_paths.get(f)), None)
+        if gone:
+            # SAVE: ban dich DA LUU nhung user xoa / di chuyen -> noi ro, khong
+            # bao chung chung "chua co ban dich".
+            msg = self.t("open_file_gone", name=os.path.basename(gone))
+            self.set_status(msg)
+            self.log("⚠ " + msg)
+            return False
+        messagebox.showinfo(self.t("btn_open_result"), self.t("queue_no_output"))
+        return False
+
+    # -- thoi gian con lai (fix45: tien do = trang X/Y + % + con bao lau)
+    def _eta_text(self, done, total):
+        """Uoc luong thoi gian con lai tu toc do that cua dot hien tai.
+        Chua du du lieu (moi bat dau / <5 s) -> chuoi rong."""
+        now = time.monotonic()
+        st = getattr(self, "_eta_state", None)
+        if st is None or done < st[1] or total != st[2] or done == 0:
+            self._eta_state = (now, done, total)
+            return ""
+        t0, d0, _tot = st
+        elapsed = now - t0
+        if done <= d0 or elapsed < 5 or done >= total:
+            return ""
+        left = elapsed / (done - d0) * (total - done)
+        mins = int(left // 60)
+        if mins < 1:
+            t = self.t("eta_lt1m")
+        elif mins < 60:
+            t = self.t("eta_min", m=mins)
+        else:
+            t = self.t("eta_hm", h=mins // 60, m=mins % 60)
+        return self.t("eta_left", t=t)
+
+    # -- hang Google Dich tren cua so chinh (fix45, user 07:24/07:25)
+    _GOOGLE_MODES = ("default", "app_window", "real_profile")
+
+    def _google_default_label(self):
+        """Nhan lua chon 'trinh duyet mac dinh' kem ten trinh duyet that
+        cua may (vd 'Google Chrome'); mac dinh la Firefox/khong ho tro ->
+        noi ro dung Edge. Phat hien 1 lan, khong bao gio raise."""
+        lbl = getattr(self, "_g_default_lbl", None)
+        if lbl is not None:
+            return lbl
+        try:
+            from . import system_browser
+
+            info, note = system_browser.resolve_browser("default")
+            name = getattr(info, "name", None)
+        except Exception:
+            info, note, name = None, "", None
+        # Mac dinh cua may la Firefox (khong nhan Chromium) -> noi THANG ten
+        # no: "Firefox chua ho tro — dung Microsoft Edge" (E4).
+        dflt = None
+        if name and note:
+            try:
+                from . import system_browser
+
+                d = system_browser.detect_default_browser()
+                if d is not None and not d.chromium and d.name:
+                    dflt = d.name
+            except Exception:
+                dflt = None
+        if name and dflt:
+            # Ten ngan cho vua combo: "Microsoft Edge" -> "Edge".
+            short = name[len("Microsoft "):] if name.startswith("Microsoft ") else name
+            lbl = self.t("g_mode_default_unsupported", default=dflt, name=short)
+        elif name and note:
+            lbl = self.t("g_mode_default_fallback", name=name)
+        elif name:
+            lbl = self.t("g_mode_default", name=name)
+        else:
+            lbl = self.t("g_mode_default_unknown")
+        self._g_default_lbl = lbl
+        return lbl
+
+    def _google_mode_label(self, key):
+        if key == "app_window":
+            return self.t("g_mode_app")
+        if key == "real_profile":
+            return self.t("g_mode_real")
+        return self._google_default_label()
+
+    def _google_mode_key(self, label):
+        for k in self._GOOGLE_MODES:
+            if label == self._google_mode_label(k):
+                return k
+        return "default"
+
+    def _google_current_mode(self):
+        k = self.settings.get("google_browser") or "default"
+        return k if k in self._GOOGLE_MODES else "default"
+
+    def _google_main_modes(self):
+        """Cua so chinh chi 2 lua chon don gian; che do ho so Chrome hang
+        ngay (Nang cao) chi hien them khi dang duoc chon trong Cai dat."""
+        modes = ["default", "app_window"]
+        if self._google_current_mode() == "real_profile":
+            modes.append("real_profile")
+        return modes
+
+    def _sync_google_combos(self):
+        cur = self._google_current_mode()
+        c = getattr(self, "google_mode_combo", None)
+        if c is not None:
+            labels = [self._google_mode_label(k) for k in self._google_main_modes()]
+            self._g_combo_want = min(46, max(len(x) for x in labels) + 2)
+            c.configure(values=labels, width=self._g_combo_want)
+            c.set(self._google_mode_label(cur))
+            self._fit_google_combo()
+        a = getattr(self, "google_mode_adv_combo", None)
+        if a is not None:
+            a.set(self._google_mode_label(cur))
+
+    def _ui_scale(self):
+        """He so phong chu that (1.0 = 96 dpi, 1.25 = Windows 125%): dung de
+        noi rong hop thoai co kich thuoc pixel co dinh (fix45 E6 - do that:
+        o 125% nut 'Plus tard'/'Fermer l'application' bi cat)."""
+        try:
+            return max(1.0, float(self.tk.call("tk", "scaling")) / (96 / 72))
+        except (tk.TclError, ValueError):
+            return 1.0
+
+    def _place_dialog(self, win, base_w, min_h, max_h, center=True):
+        """Dat hop: rong = base_w x he so phong (>= noi dung), cao = theo noi
+        dung trong [min_h, max_h], khong bao gio vuot man hinh."""
+        # Nen hop = nen the (surface): truoc day Toplevel xam mac dinh lo
+        # ra quanh nhan/nut ttk trang (anh chup fix45 E8).
+        try:
+            win.configure(bg=self._palette()["surface"])
+        except (tk.TclError, KeyError):
+            pass
+        win.update_idletasks()
+        sc = self._ui_scale()
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w = int(max(base_w * sc, win.winfo_reqwidth()))
+        w = min(w, sw - 20)
+        h = int(max(min_h, min(max_h * sc, win.winfo_reqheight() + 8)))
+        h = min(h, sh - 80)
+        try:
+            x = self.winfo_rootx() + max(0, (self.winfo_width() - w) // 2) if center else 20
+            y = self.winfo_rooty() + max(0, (self.winfo_height() - h) // 2) if center else 20
+            x = max(0, min(x, sw - w))
+            y = max(0, min(y, sh - 40 - h))
+            win.geometry(f"{w}x{h}+{x}+{y}")
+        except Exception:
+            win.geometry(f"{w}x{h}")
+        return w, h
+
+    def _fit_google_combo(self, _event=None):
+        """fix45 E6 + TRIAGE1: combo "Mo o" chi rong toi da phan con trong cua
+        hang -> nut "Mo cua so Google Dich" (ben phai) KHONG BAO GIO bi cat chu.
+        Do bang PIXEL voi DUNG font cua combo (truoc day dem ky tu theo
+        TkTextFont: tren Windows TkTextFont = Segoe UI 9 con combo = Segoe UI 10
+        -> combo rong hon tinh toan ~2 px/ky tu -> CI Windows fr 125% nut bi cat
+        req=301 w=221). Combo da o muc toi thieu ma van chat -> nut dung nhan
+        ngan "Mo Google Dich" (cung lenh); du cho thi tra lai nhan day du."""
+        c = getattr(self, "google_mode_combo", None)
+        row = getattr(self, "_run_row2", None)
+        btn = getattr(self, "btn_open_google", None)
+        if c is None or row is None:
+            return
+        try:
+            rw = row.winfo_width()
+            if rw < 200:
+                return
+            import tkinter.font as _tkf
+
+            def _padx(w):
+                try:
+                    p = w.pack_info().get("padx", 0)
+                except tk.TclError:
+                    return 0
+                if isinstance(p, (tuple, list)):
+                    return sum(int(x) for x in p)
+                return sum(int(x) for x in str(p).split())
+
+            head = getattr(self, "_g_head", None)
+            tail = getattr(self, "_g_tail", None)
+            parts = tail.winfo_children() if tail is not None else row.winfo_children()
+            fixed_tail = sum(
+                w.winfo_reqwidth() + _padx(w)
+                for w in parts
+                if w is not c and w is not btn and w.winfo_manager()
+            ) + _padx(c)
+            # MINORFIX-C A11: phan dau (Google Dich: + trang thai) - do bang reqwidth cua
+            # tung con (khong phu thuoc dang 1 hay 2 dong) -> quyet dinh on dinh.
+            head_w = (sum(w.winfo_reqwidth() + _padx(w) for w in head.winfo_children() if w.winfo_manager())
+                      if head is not None else 0)
+            fixed = fixed_tail + head_w
+            cf = _tkf.Font(font=c.cget("font") or "TkTextFont")
+            per = max(5, cf.measure("0"))
+            cur = int(str(c.cget("width")))
+            c_over = max(0, c.winfo_reqwidth() - cur * per)  # mui ten + vien + dem
+            want = getattr(self, "_g_combo_want", 30)
+            full, short = self.t("btn_open_google"), self.t("btn_open_google_short")
+            b_w = {"full": 0, "short": 0}
+            if btn is not None:
+                bf = _tkf.Font(font=ttk.Style().lookup("TButton", "font") or "TkDefaultFont")
+                b_over = max(0, btn.winfo_reqwidth() - bf.measure(str(btn.cget("text"))))
+                b_w = {"full": bf.measure(full) + b_over, "short": bf.measure(short) + b_over}
+            margin = 16
+            _MIN_CH = 12
+            label = "full"
+            avail_px = rw - fixed - margin - b_w["full"] - (_padx(btn) if btn is not None else 0)
+            # TRIAGE2: o chon phai HIEN DU chu dang chon (nguoi dung can biet app
+            # mo Google o dau) - uu tien hon nhan dai cua nut. Nhan day du khong
+            # con cho cho chu cua o chon (do bang PIXEL font cua o chon) -> nut
+            # dung nhan ngan "Mo Google Dich" (cung lenh). Truoc day chi doi nhan
+            # khi o chon < 12 ky tu -> cua so hep (CI 1024 px, fr 125%) o chon
+            # con 27 ky tu, cat "Navigateur par defaut (Microsoft Edge)".
+            try:
+                need_px = max(cf.measure(str(v)) for v in self.tk.splitlist(c.cget("values"))) + per
+            except (tk.TclError, ValueError):
+                need_px = 0
+            if btn is not None and (
+                (avail_px - c_over) // per < _MIN_CH or avail_px - c_over < need_px
+            ):
+                label = "short"
+                avail_px = rw - fixed - margin - b_w["short"] - _padx(btn)
+            # MINORFIX-C A11 (TRIAGE2: fr 1024 px o chon thieu ~10 px, 125% thieu ~120 px):
+            # nhan ngan van khong du cho chu o chon -> dua phan duoi xuong DONG 2 (khong
+            # con phan dau tren cung dong) va tinh lai; du cho tren 1 dong -> tra ve 1 dong.
+            wrap = bool(head is not None and tail is not None and avail_px - c_over < need_px)
+            if wrap:
+                label = "full"
+                avail_px = rw - fixed_tail - margin - b_w["full"] - (_padx(btn) if btn is not None else 0)
+                if btn is not None and (
+                    (avail_px - c_over) // per < _MIN_CH or avail_px - c_over < need_px
+                ):
+                    label = "short"
+                    avail_px = rw - fixed_tail - margin - b_w["short"] - _padx(btn)
+            if head is not None and tail is not None and wrap != bool(getattr(self, "_g_wrapped", False)):
+                head.pack_forget()
+                tail.pack_forget()
+                if wrap:
+                    head.pack(side="top", anchor="w")
+                    tail.pack(side="top", anchor="w", pady=(2, 0))
+                else:
+                    head.pack(side="left")
+                    tail.pack(side="left")
+                self._g_wrapped = wrap
+            new = max(6, min(want, (avail_px - c_over) // per))
+            if cur != new:
+                c.configure(width=new)
+            if btn is not None:
+                txt = full if label == "full" else short
+                if str(btn.cget("text")) != txt:
+                    btn.configure(text=txt)
+        except (tk.TclError, ValueError):
+            pass
+
+    def _build_google_row(self, parent):
+        """1 dong gon: 'Google Dich:' + trang thai + 'Mo o:' [combo] + nut."""
+        fr = ttk.Frame(parent)
+        # MINORFIX-C A11: 2 phan - dau ('Google Dich:' + trang thai) va duoi ('Mo o:' +
+        # o chon + nut). Cua so hep (1024 px, fr 125%) khong du 1 dong cho o chon hien
+        # du chu ngay ca khi nut dung nhan ngan -> _fit_google_combo dua phan duoi xuong
+        # dong 2 (khong cat chu); du cho thi tra ve 1 dong.
+        self._g_head = ttk.Frame(fr)
+        self._g_tail = ttk.Frame(fr)
+        self._g_head.pack(side="left")
+        self._g_tail.pack(side="left")
+        self._g_wrapped = False
+        ttk.Label(self._g_head, text=self.t("g_row_label"), style="Heading.TLabel").pack(
+            side="left", padx=(4, 6)
+        )
+        self.google_status_label = ttk.Label(self._g_head, text=self.t("g_status_closed"), style="Muted.TLabel")
+        self.google_status_label.pack(side="left", padx=(0, 14))
+        ttk.Label(self._g_tail, text=self.t("g_where"), style="Muted.TLabel").pack(side="left", padx=(0, 4))
+        self.google_mode_combo = ttk.Combobox(self._g_tail, state="readonly", width=30)
+        self.google_mode_combo.pack(side="left", padx=(0, 8))
+        self.google_mode_combo.bind("<<ComboboxSelected>>", self._on_google_mode_selected)
+        self.btn_open_google = ttk.Button(
+            self._g_tail, text=self.t("btn_open_google"), command=self._open_google_window
+        )
+        self.btn_open_google.pack(side="left")
+        self._g_busy = False
+        self._g_result = None
+        self._g_status = "closed"
+        self._g_status_thread = None
+        self._g_status_result = None
+        self._sync_google_combos()
+        # GWIN P2: che do "Cua so rieng" + cua so tu lan mo app truoc con song ->
+        # gan lai NGAY (luong nen, khong bao gio spawn) de trang thai dung.
+        try:
+            _gm = self._google_current_mode()
+        except Exception:  # noqa: BLE001
+            _gm = None
+        if _gm == "app_window":
+            def _reattach(tr=self.translator):
+                try:
+                    from .google_browser import GoogleBrowserWorker, persistent_worker_alive
+
+                    if persistent_worker_alive():
+                        w = GoogleBrowserWorker.attach_existing(
+                            on_verification_needed=tr._on_browser_verifying
+                        )
+                        if w is not None:
+                            tr.adopt_browser_worker(w)
+                            if tr._browser_worker is not w:
+                                w.detach()  # luong dich da kip tao/gan worker
+                            else:
+                                tr.google_browser_label = "cửa sổ riêng của app (WebView2)"
+                except Exception:  # noqa: BLE001
+                    pass
+
+            threading.Thread(target=_reattach, daemon=True).start()
+        self._g_tick_id = self.after(2000, self._google_status_tick)
+        return fr
+
+    def _google_status_apply(self, status):
+        """Ve trang thai cua so Google: dang mo (xanh) / da dong (xam) /
+        can xac minh (cam dam - viec CAN user lam)."""
+        lb = getattr(self, "google_status_label", None)
+        if lb is None:
+            return
+        self._g_status = status
+        key = {"open": "g_status_open", "verify": "g_status_verify"}.get(status, "g_status_closed")
+        if status == "verify" and self._google_step_is_consent():
+            key = "g_status_consent"  # GWIN P4 (G8)
+        dark = bool(self.settings.get("dark_mode", False))
+        color = {
+            "open": "#4ADE80" if dark else "#15803D",
+            "verify": "#FBBF24" if dark else "#B45309",
+        }.get(status, self._palette()["muted"])
+        try:
+            lb.configure(
+                text=self.t(key),
+                foreground=color,
+                font=_ui_font(10, bold=status != "closed"),
+            )
+            self.after_idle(self._fit_google_combo)
+        except tk.TclError:
+            pass
+
+    def _google_status_tick(self):
+        """Moi ~2 s: ve ket qua lan kiem tra truoc, roi kiem tra lai o luong
+        nen (is_open cua trinh duyet that co the hoi CDP toi 5 s - khong
+        duoc treo giao dien)."""
+        self._g_tick_id = None
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        res = self._g_status_result
+        if res is not None:
+            self._g_status_result = None
+            if not self._g_busy:
+                self._google_status_apply(res)
+        th = self._g_status_thread
+        if th is None or not th.is_alive():
+            tr = self.translator
+
+            def _work():
+                try:
+                    self._g_status_result = tr.google_window_status()
+                except Exception:
+                    self._g_status_result = "closed"
+
+            th = threading.Thread(target=_work, daemon=True)
+            self._g_status_thread = th
+            th.start()
+        try:
+            self._g_tick_id = self.after(2000, self._google_status_tick)
+        except tk.TclError:
+            pass
+
+    def _run_google_action(self, fn, async_start=None):
+        """Chay fn (mo/doi cua so Google, co the cho toi ~30 s) o luong nen;
+        dang chay thi bam them KHONG lam gi (khong bao gio mo phien thu 2).
+        async_start(on_done): backend tu chay nen (reopen_google_window) va
+        goi on_done(ok, info) khi xong."""
+        if self._g_busy:
+            return False
+        self._g_busy = True
+        self._g_result = None
+        try:
+            # final2 (user 20:56): nut Google LUON bat (bam lai khi dang mo =
+            # khong lam gi, xem _g_busy) - chi khoa combo doi noi mo.
+            self.google_mode_combo.configure(state="disabled")
+            self.google_status_label.configure(text=self.t("g_opening"))
+        except tk.TclError:
+            pass
+        self.set_status(self.t("g_opening"))
+
+        if async_start is not None:
+
+            def _done(ok=False, info="", *_a):
+                self._g_result = (bool(ok), info or "")
+
+            try:
+                async_start(_done)
+            except Exception as e:  # noqa: BLE001
+                self._g_result = (False, _safe_err(e))
+            self.after(150, self._google_action_poll)
+            return True
+
+        def _work():
+            try:
+                res = fn()
+            except Exception as e:  # noqa: BLE001 - khong bao gio vo app
+                res = (False, _safe_err(e))
+            if not isinstance(res, tuple) or len(res) != 2:
+                res = (bool(res), "")
+            self._g_result = res
+
+        threading.Thread(target=_work, daemon=True).start()
+        self.after(150, self._google_action_poll)
+        return True
+
+    def _google_action_poll(self):
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        res = self._g_result
+        if res is None:
+            self.after(150, self._google_action_poll)
+            return
+        self._g_result = None
+        self._g_busy = False
+        try:
+            self.google_mode_combo.configure(state="readonly")
+        except tk.TclError:
+            pass
+        ok, info = res
+        if ok:
+            where = info or self._google_mode_label(self._google_current_mode())
+            self.set_status(self.t("g_opened", where=where))
+            self._google_status_apply("open")
+        else:
+            self._google_status_apply("closed")
+            self.set_status(self.t("g_fail_title"))
+            messagebox.showwarning(
+                self.t("g_fail_title"),
+                self.t("g_fail_body", reason=_user_text(info, self._lang) or self.t("g_fail_unknown")),
+            )
+
+    def _open_google_window(self):
+        """Nut 'Mo cua so Google Dich': dua cua so dang mo len truoc, hoac
+        mo/gan lai dung phien ma viec dich dang dung."""
+        tr = self.translator
+        # final2: mo lai / gan lai cua so (ke ca khi user lo tay dong giua dot
+        # dich) - dot dich KHONG bi dung. Uu tien diem vao reopen cua backend
+        # (neu co), khong thi open_google_window (tu bo phien cu + mo lai).
+        reopen = getattr(tr, "reopen_google_window", None)
+        if callable(reopen):
+            return self._run_google_action(None, async_start=lambda cb: reopen(on_done=cb))
+        return self._run_google_action(tr.open_google_window)
+
+    def _set_google_mode(self, key):
+        """Doi noi mo cua so Google: luu cai dat + doi NGAY (mo o noi moi)."""
+        if key not in self._GOOGLE_MODES:
+            key = "default"
+        if self._g_busy:
+            # dang mo cua so -> khong doi giua chung (tranh 2 phien)
+            self._sync_google_combos()
+            return False
+        self.settings["google_browser"] = key
+        try:
+            config.save_settings(self.settings)
+        except Exception:
+            pass
+        self._sync_google_combos()
+        tr = self.translator
+        return self._run_google_action(lambda: tr.set_google_window_mode(key))
+
+    def _on_google_mode_selected(self, _event=None):
+        key = self._google_mode_key(self.google_mode_combo.get())
+        return self._set_google_mode(key)
+
+    def _refresh_opts_hint(self):
+        """Hint duoi 4 menu tuy chon (A-20): chi hien khi DOC KY hoac
+        song ngu bat - giai thich chi phi bang loi thuong."""
+        hint = getattr(self, "opts_hint", None)
+        if hint is None:
+            return
+        if self.careful_var.get():
+            hint.configure(text=self.t("hint_careful"))
+            hint.grid()
+        # TRIAGE1: bo goi y song ngu tren man - LAP y o tick "Xuất thêm bản song
+        # ngữ (PDF 2 ngôn ngữ)" va them 1 hang (day hang Ket qua ra ngoai 125%).
+        else:
+            hint.grid_remove()
+
+    def _bilingual_style_key(self):
+        """Kieu song ngu dang chon tren combo -> key engine ("side-by-side" /
+        "alternating" / "layers"). La thi ve mac dinh "side-by-side"."""
+        combo = getattr(self, "bilingual_style_combo", None)
+        if combo is None:
+            return self.settings.get("bilingual_style", "side-by-side")
+        label = combo.get()
+        for key, key_i18n in getattr(self, "_bilingual_styles", []):
+            if self.t(key_i18n) == label:
+                return key
+        return "side-by-side"
+
+    def _refresh_bilingual_style_state(self):
+        """Combo kieu song ngu chi hien + bat khi tick 'Xuat them ban song ngu'.
+        R2: an ca hang khi tat (thay vi chi disable) - tab 1 gon hon ~30px,
+        nho do khung Xuat thay duoc khong can cuon o cua so nho nhat."""
+        combo = getattr(self, "bilingual_style_combo", None)
+        if combo is None:
+            return
+        _on = bool(self.bilingual_var.get())
+        combo.configure(state="readonly" if _on else "disabled")
+        _fr = getattr(self, "_bilingual_style_frame", None)
+        if _fr is not None:
+            if _on and not _fr.winfo_manager():
+                _fr.pack(side="left", anchor="n", padx=(4, 0))
+            elif not _on and _fr.winfo_manager():
+                _fr.pack_forget()
+            _wrap = getattr(self, "_wrap_option_checks", None)
+            if _wrap is not None:
+                try:
+                    self.after_idle(_wrap)
+                except tk.TclError:
+                    pass
+
+    def _queue_file_info(self, path):
+        """(so_trang, kich_thuoc) co cache theo (mtime, size) de ve lai
+        hang doi khong phai mo lai PDF moi lan (A-21)."""
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None, None
+        cached = self._file_info.get(path)
+        if cached is not None and (cached[0], cached[1]) == (st.st_mtime, st.st_size):
+            return cached[2], cached[1]
+        pages, _size = file_info(path)
+        self._file_info[path] = (st.st_mtime, st.st_size, pages)
+        return pages, st.st_size
+
+    def _queue_detail_text(self, path):
+        """Dong chi tiet 1 file: '48 trang • 2.3 MB • trong Downloads'."""
+        pages, size = self._queue_file_info(path)
+        if pages is None:
+            kind = self.t("queue_details_unknown")
+        elif path.lower().endswith(".pdf"):
+            kind = self.t("queue_details_pdf", n=pages, size=format_size(size))
+        elif path.lower().endswith((".docx", ".xlsx", ".pptx")):
+            kind = self.t("queue_details_office", size=format_size(size))
+        else:
+            kind = self.t("queue_details_image", size=format_size(size))
+        folder = os.path.basename(os.path.dirname(path)) or ""
+        # realfix D2 (F/P-F2): file co doan "cần kiểm tra" ky hieu y khoa -> bao
+        # NGAY tren dong file (thay cho ten thu muc - dong van 1 hang o 125%).
+        _rv = sum(_page_review_n(p) for p in (getattr(self, "pages", None) or []) if p.get("source") == path)
+        if _rv:
+            return f"{kind} • ⚑ {self.t('queue_symbol_review', n=_rv)}"
+        if folder:
+            return f"{kind} • {self.t('queue_details_folder', folder=folder)}"
+        return kind
+
+    def _output_path_for(self, path):
+        """Duong dan file dich cua 1 file goc (neu da xuat): duong dan
+        da ghi nho truoc, roi cac vi tri quy uoc (translated/ canh goc,
+        thu muc xuat). Khong co -> None."""
+        rec = self._output_paths.get(path)
+        if rec and os.path.exists(rec):
+            return rec
+        stem = os.path.splitext(os.path.basename(path))[0]
+        src_dir = os.path.dirname(path)
+        outdir = self.settings.get("output_dir") or config.EXPORTS_DIR
+        # realfix D2 (C/D8): ten that do pdf_translate/office ghi = win_safe_filename(...)
+        _sf = config.win_safe_filename
+        for cand in dict.fromkeys((
+            os.path.join(src_dir, _sf(f"{stem}-vi.pdf")),  # SAVE: canh file goc (mac dinh moi)
+            os.path.join(src_dir, "translated", _sf(f"{stem}-vi.pdf")),
+            os.path.join(src_dir, "translated", _sf(f"{stem}-vi-layout.pdf")),
+            os.path.join(outdir, _sf(f"{stem}-vi-layout.pdf")),
+            os.path.join(outdir, _sf(f"{stem}-vi.pdf")),
+            os.path.join(src_dir, "translated", f"{stem}-vi.pdf"),  # ban cu (truoc realfix C)
+            os.path.join(outdir, f"{stem}-vi-layout.pdf"),
+        )):
+            if os.path.exists(cand):
+                return cand
+        return None
+
+    def _open_file_output(self, path):
+        """Nut [Mo] tren dong file (A-21): co file dich thi mo bang app
+        mac dinh (True); chua co thi mo trang dau cua file trong bang
+        xem truoc (False)."""
+        out = self._output_path_for(path)
+        if out:
+            if not self._open_output(out):  # SAVE: theo "Mo bang"
+                return False
+            self.log(self.t("queue_opened", name=out))
+            return True
+        self._select_file_pages(path)
+        self.set_status(self.t("queue_no_output"))
+        return False
+
+    def _open_dir_for(self, path):
+        """Nut [Thu muc] tren dong file (A-21): mo thu muc chua file dich
+        neu co, neu khong thi thu muc chua file goc."""
+        out = self._output_path_for(path)
+        d = os.path.dirname(out) if out else os.path.dirname(path)
+        try:
+            if out:
+                from . import save_open
+
+                save_open.open_folder(out)  # SAVE: chon san file ban dich
+            else:
+                open_path(d)
+        except Exception as e:
+            messagebox.showerror(self.t("err_export_title"), _safe_err_box(e, self._lang))  # FIXJ-P
+            return
+        self.set_status(self.t("queue_opened_folder", d=d))
+
+    def _open_outdir(self):
+        """Nut 'Mo thu muc ket qua' (A-20): thu muc translated canh file
+        dau tien neu co, neu khong thi thu muc chua file / thu muc xuat."""
+        from . import save_open
+
+        _out = None
+        for _f in ([self._selected_file] if self._selected_file else []) + list(self.files):
+            _out = self._output_path_for(_f)
+            if _out:
+                break
+        if _out:
+            d = os.path.dirname(_out)
+        elif self.files:
+            # SAVE: thu muc theo lua chon "Luu ban dich vao" (chua co ban dich).
+            d = save_open.preferred_dir(self.files[0], self.settings, self._job_ask_dir)
+        else:
+            d = self.settings.get("output_dir") or config.EXPORTS_DIR
+        try:
+            if _out:
+                save_open.open_folder(_out)
+            else:
+                os.makedirs(d, exist_ok=True)
+                open_path(d)
+        except Exception as e:
+            messagebox.showerror(self.t("err_export_title"), _safe_err_box(e, self._lang))  # FIXJ-P
+            return
+        self.set_status(self.t("queue_opened_folder", d=d))
+
+    def _select_file_pages(self, path):
+        """Chon trang dau cua 1 file trong bang trang + hien goc/dich."""
+        rows = self.page_tree.get_children()
+        for i, p in enumerate(self.pages):
+            if p.get("source") == path and i < len(rows):
+                self.page_tree.selection_set(rows[i])
+                self.page_tree.see(rows[i])
+                self._on_page_select(None)
+                return
+
+    def _queue_ensure_visible(self, path):
+        """Tu cuon hang doi toi file dang chay (A-22)."""
+        row = self._queue_rows.get(path)
+        canvas = getattr(self, "queue_canvas", None)
+        inner = getattr(self, "queue_inner", None)
+        if row is None or canvas is None or inner is None:
+            return
+        canvas.update_idletasks()
+        total = inner.winfo_height()
+        if total <= 0:
+            return
+        y0 = row["frame"].winfo_y()
+        h = max(row["frame"].winfo_height(), 1)
+        top, bottom = canvas.yview()
+        frac0, frac1 = y0 / total, (y0 + h) / total
+        if frac0 < top:
+            canvas.yview_moveto(max(frac0 - 0.05, 0.0))
+        elif frac1 > bottom:
+            canvas.yview_moveto(min(frac1 - (bottom - top) + 0.05, 1.0))
+
+    def _queue_status_chars(self):
+        """Do rong (so ky tu '0') cot trang thai cua dong hang doi = nhan DAI
+        NHAT cua ngon ngu hien tai (do pixel that) -> 'Traduction en cours'
+        (fr) khong bi cat nhu khi co dinh 12 ky tu (final2)."""
+        # final3: cache theo ngon ngu + font - truoc day do lai 11 nhan cho MOI
+        # dong (30 file = 330 lan font.measure ~5.9 s duoi Xvfb, A-22 vuot 2 s).
+        _ck = (getattr(self, "_lang", None), str(_ui_font(10, bold=True)), str(self.tk.call("tk", "scaling")))
+        _c = getattr(self, "_qsc_cache", None)
+        if _c and _c[0] == _ck:
+            return _c[1]
+        try:
+            import tkinter.font as _tkf
+
+            f = _tkf.Font(font=_ui_font(10, bold=True))
+            zero = max(1, f.measure("0"))
+            px = max(
+                f.measure(self.t("status_file_" + k))
+                for k in FILE_STATUSES + (FILE_STATUS_PAUSED, FILE_STATUS_WAIT_ONLINE, FILE_STATUS_NEED_PASSWORD)
+            )
+            n = max(8, -(-px // zero) + 1)
+            self._qsc_cache = (_ck, n)
+            return n
+        except Exception:
+            return 14
+
+    def _update_file_progress(self, path, done, total, stage_key=None):
+        """Cap nhat bo dem '12/48' + thanh rieng cua 1 file (A-22).
+        final2: su kien tien do nghia la file DANG chay -> dong dang 'Cho
+        dich' (hoac 'Tam dung' sau khi tiep tuc) chuyen ngay sang 'Dang
+        OCR'/'Dang dich' (truoc day nhan trang thai va thanh tien do co the
+        lech voi dong trang thai '48% - dang dich ...')."""
+        self._file_progress[path] = (done, total)
+        self._active_file = path
+        cur = self.file_statuses.get(path, FILE_STATUS_PENDING)
+        if path in self.files and cur in (FILE_STATUS_PENDING, FILE_STATUS_PAUSED, FILE_STATUS_OCR,
+                                          FILE_STATUS_TRANSLATING):
+            want = FILE_STATUS_OCR if stage_key == "ocr" else FILE_STATUS_TRANSLATING
+            if getattr(self, "_user_pause", None) is not None and self._user_pause.is_set():
+                want = FILE_STATUS_PAUSED
+            if want != cur:
+                self.file_statuses[path] = want
+                row0 = self._queue_rows.get(path)
+                if row0 is not None:
+                    self._update_queue_row(path, row0)
+        row = self._queue_rows.get(path)
+        if row is None:
+            return
+        row["counter"].configure(text=f"{done}/{total}")
+        w = 112
+        frac = (done / total) if total else 0.0
+        row["bar"].coords(row["bar_rect"], 0, 0, int(w * max(0.0, min(frac, 1.0))), 6)
+
+    def queue_row_text(self, path):
+        """Text hien thi cua 1 dong hang doi (ten + chi tiet + nhan trang
+        thai) - dung cho test, khong phu thuoc widget Listbox cu."""
+        row = self._queue_rows.get(path)
+        if row is None:
+            return ""
+        return (
+            row["name"].cget("text")
+            + " | "
+            + row["detail"].cget("text")
+            + " | "
+            + row["status"].cget("text")
+        )
+
+    def queue_row_badge_bg(self, path):
+        """Mau nen badge cua 1 dong (dung cho test mau trang thai)."""
+        row = self._queue_rows.get(path)
+        if row is None:
+            return ""
+        return row["badge"].cget("background")
+
+    def _select_queue_row(self, path):
+        self._selected_file = path
+        p = self._palette()
+        for f, row in self._queue_rows.items():
+            sel = f == path
+            row["frame"].configure(
+                highlightbackground=p["accent"] if sel else p["border"],
+                highlightthickness=2 if sel else 1,
+            )
+
+    def add_paths(self, paths, sort=True):
+        """Them nhieu file vao hang doi (A-21): khu trung theo duong dan
+        tuyet doi, sap xep theo ten file, bo qua file khong ton tai /
+        khong ho tro. Tra ve so file them duoc."""
+        seen = {os.path.normcase(os.path.abspath(p)) for p in self.files}
+        added = 0
+        for p in paths:
+            ap = os.path.abspath(p)
+            if os.path.normcase(ap) in seen:
+                continue
+            if not os.path.isfile(ap) or not ap.lower().endswith(FOLDER_EXTS):
+                continue
+            seen.add(os.path.normcase(ap))
+            self.files.append(ap)
+            added += 1
+        if sort and added:
+            self.files.sort(key=lambda p: os.path.basename(p).lower())
+        if added:
+            self._refresh_file_list()
+        return added
+
+    def _add_any_file(self):
+        """Nut 'Them file' (A-21): 1 hop thoai cho moi loai ho tro."""
+        files = filedialog.askopenfilenames(
+            title=self.t("dlg_add_file"),
+            initialdir=self._src_initialdir(),  # SAVE: nho thu muc lan truoc
+            filetypes=[
+                (
+                    self.t("ft_all"),
+                    "*.pdf *.docx *.xlsx *.pptx *.png *.jpg *.jpeg *.bmp *.tiff *.webp",
+                ),
+                ("PDF", "*.pdf"),
+                ("Word", "*.docx"),
+                ("Excel", "*.xlsx"),
+                ("PowerPoint", "*.pptx"),
+                (self.t("ft_image"), "*.png *.jpg *.jpeg *.bmp *.tiff *.webp"),
+            ],
+        )
+        if files:
+            self._remember_src_dir(files)  # SAVE
+            n = self.add_paths(files)
+            if n:
+                self.set_status(self.t("queue_added", n=n))
+                self.log(self.t("queue_added", n=n))
+
+    def _clear_all(self):
+        """Nut 'Xoa tat ca' (A-21): hoi lai neu co file, roi xoa sach."""
+        if not self.files:
+            return
+        if not messagebox.askyesno(
+            self.t("confirm_clear_title"),
+            self.t("confirm_clear_body", n=len(self.files)),
+        ):
+            return
+        self.files = []
+        self.file_statuses = {}
+        self._file_progress = {}
+        self._selected_file = None
+        self._refresh_file_list()
+        self._update_live_row()  # final3: file da xoa -> khong con dong "dang do"
+        self.set_status(self.t("status_ready"))
+
+    def _on_drop_files(self, event):
+        """Keo-tha file/thu muc vao cua so (A-21, tuy chon): event.data
+        la chuoi duong dan kieu Tk (ngoac nhon neu co khoang trang)."""
+        # realpc2: KHONG dung thang tk.splitlist (an dau '\' cua duong dan
+        # Windows khong co ngoac nhon) - xem split_drop_data.
+        raw = split_drop_data(getattr(event, "data", ""), self.tk.splitlist)
+        paths = []
+        for a in raw:
+            if os.path.isdir(a):
+                try:
+                    paths.extend(scan_folder_files(a))
+                except OSError:
+                    continue
+            elif os.path.isfile(a):
+                paths.append(a)
+        n = self.add_paths(paths)
+        if n:
+            self.set_status(self.t("log_dropped", n=n))
+            self.log(self.t("log_dropped", n=n))
+
+    # ------------------------------------------------------------------ TAB 1
+    def _build_tab_translate(self):
+        """Tab 1 ve lai theo bo cuc 5 vung (A-20, hoc VI-Translate §6.1):
+        header -> banner (chi khi can) -> the tuy chon (4 menu 1 hang
+        + hint + checkbox) -> the hang doi co gian -> footer (trang thai
+        + thanh tien do + nut chinh). Xuat (diem SachDich co them) nam
+        ngay sau footer de thay duoc khong can cuon; bang trang + xem
+        truoc nam duoi cung.
+        Cua so 1260x920: nut Dich phai thay duoc khong can cuon khi
+        hang doi rong (kiem tra trong tests/test_apply_ui.py)."""
+        t = self.tab_translate
+        # Tab chinh cuon doc duoc: cua so nho hon noi dung thi nut xuat
+        # o muc 3 van voi toi duoc (loi that: truoc day bi cat o mep duoi).
+        body = self._scrollable_tab(t)
+        # --- Vung 1: header (ten app + huong dan 2 buoc bang loi thuong).
+        head = ttk.Frame(body)
+        head.pack(fill="x", padx=10, pady=(4, 0))
+        self._header = head
+        ttk.Label(head, text=self.t("header_title"), style="Heading.TLabel").pack(side="left")
+        self._header_steps = ttk.Label(head, text=self.t("header_steps"), style="Muted.TLabel")
+        self._header_steps.pack(side="left", padx=(12, 0))
+        ttk.Label(head, text=f"v{config.VERSION}", style="Muted.TLabel").pack(side="right")
+        # V1 (A-26): pill cap nhat - an khi da la ban moi nhat, hien khi
+        # co ban moi / da tai xong / khong tu cap nhat duoc. Bam de tai,
+        # cai dat, hoac mo trang Releases.
+        self._update_pill = tk.Label(
+            head,
+            text="",
+            cursor="hand2",
+            font=_ui_font(10, bold=True),
+            bg="#DBEAFE",
+            fg="#1E40AF",
+            padx=8,
+            # RANGE: pady=0 - pill KHONG lam hang header cao them (truoc: +2 px
+            # -> o 1366x768@125% nut "Mở file đã dịch" phai cuon 3 px khi co ban moi).
+            pady=0,
+        )
+        self._update_pill.pack(side="right", padx=(0, 8))
+        self._update_pill.pack_forget()
+        self._update_pill.bind("<Button-1>", self._on_update_pill_click)
+        head.bind("<Configure>", lambda _e: self._fit_header(), add="+")
+        # --- Vung 2: canh bao thieu Tesseract (chi hien khi can).
+        # OCRV (2026-11-26): truoc day la 1 hang banner RIENG trong than tab
+        # (~45-55 px) -> o 1366x768 @125% hang 4. Ket qua phai cuon moi thay
+        # (vi -13 px, bat song ngu fr -58 px). Nay nam NGAY TRONG hang header
+        # (cung chieu cao) duoi dang "pill" vang + nut Mo Cai dat; _fit_header
+        # an dong huong dan 2 buoc neu chat. Cau day du van o nhat ky luc mo
+        # app (log_no_tesseract) va o thanh trang thai khi re chuot.
+        banner = tk.Frame(head, bg="#FEF3C7", highlightbackground="#F59E0B", highlightthickness=1)
+        self._banner = banner
+        _bn_lbl = tk.Label(
+            banner,
+            text=self.t("banner_no_tesseract_short"),
+            bg="#FEF3C7",
+            fg="#92400E",
+            font=_ui_font(10),
+            padx=6,
+            pady=1,
+        )
+        _bn_lbl.pack(side="left")
+        # Nut dang lien ket (tk.Label): ttk.Button cao hon dong header -> lam
+        # header cao them; van bam duoc bang chuot + Enter/Space khi co focus.
+        self.banner_settings_btn = tk.Label(
+            banner,
+            text=self.t("banner_open_settings"),
+            bg="#FEF3C7",
+            fg="#1D4ED8",
+            font=_ui_font(10, bold=True),
+            cursor="hand2",
+            takefocus=1,
+            padx=6,
+            pady=1,
+        )
+        self.banner_settings_btn.pack(side="left")
+        _go = lambda _e=None: self.nb.select(self.tab_settings)  # noqa: E731
+        for _w in (_bn_lbl, self.banner_settings_btn):
+            _w.bind("<Button-1>", _go)
+        self.banner_settings_btn.bind("<Return>", _go)
+        self.banner_settings_btn.bind("<space>", _go)
+        # Re chuot vao -> cau day du (cach cai) hien o thanh trang thai.
+        def _bn_enter(_e):
+            self._status_hover_ts = time.monotonic()
+            self.set_status(self.t("banner_no_tesseract"))
+
+        _bn_lbl.bind("<Enter>", _bn_enter)
+        # fix45 (07:27 "dep, gon, logic hon"): bo cuc di theo DUNG luong
+        # lam viec tu tren xuong: 1. Chon sach -> 2. Ngon ngu -> 3. Dich
+        # (nut lon + tien do + Google Dich) -> 4. Ket qua. Tuy chon it dung
+        # (bo doc OCR, doc ky, tach 2 cot, ghi de) chuyen sang Cai dat >
+        # Nang cao; Luu/Mo project da co trong menu File (bo nut trung lap).
+        # --- 1. Sach can dich (hang doi co gian).
+        qcard = ttk.LabelFrame(body, text=self.t("queue_title", n=0))
+        qcard.pack(fill="x", padx=10, pady=(2, 2))
+        self.queue_card = qcard
+        qbar = ttk.Frame(qcard)
+        qbar.pack(fill="x", padx=4, pady=(4, 2))
+        self._queue_bar = qbar
+        self.btn_add_file = ttk.Button(
+            qbar, text=self.t("btn_add_file"), command=self._add_any_file
+        )
+        self.btn_add_file.pack(side="left", padx=3)
+        self.btn_add_folder = ttk.Button(
+            qbar, text=self.t("btn_add_folder"), command=self._add_folder
+        )
+        self.btn_add_folder.pack(side="left", padx=3)
+        self.btn_clear_all = ttk.Button(qbar, text=self.t("btn_clear_all"), command=self._clear_all)
+        self.btn_clear_all.pack(side="left", padx=3)
+        # RANGE (v1.6.7): o "Trang:" (mac dinh "Tat ca") ben phai hang nut cua the
+        # "1. Sach can dich" - KHONG them hang nao (man chinh khong cao them).
+        self._build_range_box(qbar)
+        # Vung cuon cua hang doi: nhieu file thi cuon trong the, the
+        # khong phi to ra vo han (chieu cao dan hoi 90-240px).
+        self.queue_canvas = tk.Canvas(qcard, highlightthickness=0, bg=self._palette()["surface"])
+        self.queue_scroll = ttk.Scrollbar(qcard, orient="vertical", command=self.queue_canvas.yview)
+        self.queue_canvas.configure(yscrollcommand=self.queue_scroll.set)
+        self.queue_scroll.pack(side="right", fill="y", padx=(0, 4), pady=(2, 4))
+        self.queue_canvas.pack(side="left", fill="x", expand=True, padx=4, pady=(2, 4))
+        self.queue_inner = ttk.Frame(self.queue_canvas)
+        self._queue_win = self.queue_canvas.create_window(
+            (0, 0), window=self.queue_inner, anchor="nw"
+        )
+
+        def _sync_queue(_e=None):
+            self.queue_canvas.configure(scrollregion=self.queue_canvas.bbox("all"))
+            self.queue_canvas.itemconfigure(self._queue_win, width=self.queue_canvas.winfo_width())
+            # realpc (1920x1080 @125%): chieu cao noi dung doi SAU luc ve lan dau
+            # (chu xuong dong, ti le chu) -> canvas thap hon noi dung -> thanh cuon
+            # hien du chi co 0-1 file. Moi lan noi dung doi: do lai + an/hien cuon.
+            self._fit_queue_height()
+
+        self.queue_canvas.bind("<Configure>", _sync_queue)
+        self.queue_inner.bind("<Configure>", _sync_queue)
+        # Keo-tha tuy chon (chi khi co tkinterdnd2, xem dau file).
+        if DND_FILES is not None:
+            try:
+                qcard.drop_target_register(DND_FILES)
+                qcard.dnd_bind("<<Drop>>", self._on_drop_files)
+            except Exception:
+                pass
+        # --- 2. Ngon ngu: 3 menu 1 hang + 3 checkbox 1 hang.
+        op = ttk.LabelFrame(body, text=self.t("t1_opts_title"))
+        op.pack(fill="x", padx=10, pady=2)
+        self._opts_card = op
+        # R2 (realpc2, 1366x768 @125%): nhan dat CUNG HANG ben trai menu (truoc
+        # day 1 hang nhan rieng phia tren) -> the gon ~25 px, hang Google + nut
+        # Ket qua thay ngay khong can cuon. 6 cot: nhan (co dinh) + menu (gian
+        # deu); checkbox / goi y trai 2 cot cua cap tuong ung.
+        for c in range(3):
+            op.columnconfigure(2 * c, weight=0)
+            op.columnconfigure(2 * c + 1, weight=1, uniform="opts")
+        _row1_labels = []
+        for _c, _k in enumerate(("lbl_src_lang", "lbl_dst_lang", "lbl_specialty")):
+            _l1 = ttk.Label(op, text=self.t(_k))
+            _l1.grid(row=1, column=2 * _c, sticky="w", padx=(6, 0), pady=(4, 2))
+            _row1_labels.append(_l1)
+        self.src_combo = ttk.Combobox(
+            op, values=lang_choices(with_auto=True, lang=self._lang), state="readonly", width=24
+        )
+        self.src_combo.grid(row=1, column=1, sticky="we", padx=(4, 6), pady=(4, 2))
+        # Khoi phuc lua chon da luu (loi that: truoc day combo luon ve
+        # mac dinh auto/vi/general moi lan mo app).
+        _src = self.settings.get("src_lang", "auto")
+        self.src_combo.set(
+            self.t("auto_detect")
+            if _src == "auto"
+            else f"{_src} - {LANGS.get(_src, {}).get('name', _src)}"
+        )
+        self.dst_combo = ttk.Combobox(op, values=lang_choices(), state="readonly", width=24)
+        self.dst_combo.grid(row=1, column=3, sticky="we", padx=(4, 6), pady=(4, 2))
+        _dst = self.settings.get("dst_lang", "vi")
+        self.dst_combo.set(f"{_dst} - {LANGS.get(_dst, {}).get('name', _dst)}")
+        self.spec_combo = ttk.Combobox(
+            op,
+            values=[f"{k} - {self.t('spec_' + k)}" for k in SPECIALTIES],
+            state="readonly",
+            width=24,
+        )
+        self.spec_combo.grid(row=1, column=5, sticky="we", padx=(4, 6), pady=(4, 2))
+        _spec = self.settings.get("specialty", "general")
+        self.spec_combo.set(f"{_spec} - {self._spec_name(_spec)}")
+        # Hint theo lua chon (chi hien khi DOC KY / song ngu bat) - nhac
+        # ca khi Doc ky duoc bat tu Cai dat > Nang cao.
+        self.opts_hint = ttk.Label(op, text="", style="Muted.TLabel")
+        # R2: goi y nam CUNG HANG voi menu kieu song ngu (hang 4) - bat song ngu
+        # chi them 1 hang (truoc: 2 hang, ~66 px o 125% -> hang Ket qua bi day
+        # xuong duoi vung nhin o 1366x768).
+        self.opts_hint.grid(row=4, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 4))
+        self.opts_hint.grid_remove()
+        # Bien OCR van o day (Cai dat > Nang cao ve widget cho chung).
+        self.careful_var = tk.BooleanVar(value=self.settings.get("ocr_careful", False))
+        self.twocol_var = tk.BooleanVar(value=self.settings.get("ocr_two_column", True))
+        self.medical_var = tk.BooleanVar(value=self.settings.get("medical_glossary", True))
+        self.layout_var = tk.BooleanVar(value=self.settings.get("layout_preserve", True))
+        self.overwrite_var = tk.BooleanVar(value=self.settings.get("overwrite", False))
+        self.bilingual_var = tk.BooleanVar(value=self.settings.get("bilingual", False))
+
+        _fr_medical, _lb_medical, _cb_medical = self._mk_check(op, self.t("chk_medical"), self.medical_var)
+        _fr_medical.grid(row=3, column=0, columnspan=2, sticky="we", padx=6, pady=(2, 2))
+        _fr_layout, _lb_layout, _cb_layout = self._mk_check(op, self.t("chk_layout"), self.layout_var)
+        _fr_layout.grid(row=3, column=2, columnspan=2, sticky="we", padx=6, pady=(2, 2))
+        _fr_bilingual, _lb_bilingual, _cb_bilingual = self._mk_check(
+            op, self.t("chk_bilingual"), self.bilingual_var
+        )
+        _fr_bilingual.grid(row=3, column=4, columnspan=2, sticky="we", padx=6, pady=(2, 2))
+        self._opt_checkbuttons = [_cb_medical, _cb_layout, _cb_bilingual]
+
+        def _wrap_option_checks(_event=None):
+            # Chu checkbox dai (nhat la tieng Phap) tu xuong dong theo
+            # chieu rong cot, khong bi cat o mep phai.
+            # TRIAGE1: do THAT be rong o (grid_bbox cot 2c..2c+1) tru o tick va
+            # (o song ngu) combo kieu - truoc day uoc (w // 3) - 50 hep hon o that
+            # ~30 px -> "Dùng từ điển y khoa (…Y tế)" xuong 2 dong vo ich (+23 px).
+            w = op.winfo_width()
+            if w > 100:
+                # Be rong o tinh tu be rong the + nhan hang 1 (KHONG tu chinh chu
+                # o tick) -> khong vong lap Configure <-> wraplength.
+                _l1w = [_l.winfo_reqwidth() + 6 for _l in _row1_labels]
+                _share = max(40, (w - 4 - sum(_l1w)) // 3)
+                for _c, (_fr, _lb, _cb) in enumerate(_opt_cells):
+                    cell = _l1w[_c] + _share - 12
+                    extra = 0
+                    for _x in _fr.pack_slaves():
+                        if _x is not _lb:
+                            try:
+                                _p = _x.pack_info().get("padx", 0)
+                                _p = sum(int(v) for v in (_p if isinstance(_p, (tuple, list)) else str(_p).split()))
+                            except (tk.TclError, ValueError):
+                                _p = 0
+                            extra += _x.winfo_reqwidth() + _p
+                    _wl = max(80, cell - extra - 4)
+                    if abs(int(str(_lb.cget("wraplength") or 0) or 0) - _wl) > 2:
+                        _lb.configure(wraplength=_wl)
+                self.opts_hint.configure(wraplength=max(120, (w * 2 // 3) - 30))
+
+        _opt_cells = (
+            (_fr_medical, _lb_medical, _cb_medical),
+            (_fr_layout, _lb_layout, _cb_layout),
+            (_fr_bilingual, _lb_bilingual, _cb_bilingual),
+        )
+        self._wrap_option_checks = _wrap_option_checks
+        op.bind("<Configure>", _wrap_option_checks, add="+")
+        self.careful_var.trace_add("write", lambda *_a: self._refresh_opts_hint())
+        self.bilingual_var.trace_add("write", lambda *_a: self._refresh_opts_hint())
+        # V1 (A-23): chon kieu song ngu - chi bat khi tick song ngu.
+        self._bilingual_styles = [
+            ("side-by-side", "bilingual_style_side"),
+            ("alternating", "bilingual_style_alt"),
+            ("layers", "bilingual_style_layers"),
+        ]
+        # TRIAGE1 (CI Windows 1366x768 @125%: bat song ngu them 1 HANG ~41 px ->
+        # hang "4. Ket qua" phai cuon 19-42 px): combo kieu song ngu nam NGAY
+        # TRONG o "Xuat them ban song ngu" (cung hang 3), khong them hang nao.
+        # Nhan "Kiểu song ngữ:" bo khoi man (o tick ngay ben trai da noi ro).
+        _style_fr = ttk.Frame(_fr_bilingual)
+        self._bilingual_style_frame = _style_fr
+        self.bilingual_style_combo = ttk.Combobox(
+            _style_fr,
+            values=[self.t(k) for _k, k in self._bilingual_styles],
+            state="readonly",
+            width=16,
+        )
+        self.bilingual_style_combo.pack(side="left", padx=(6, 0))
+        _cur_style = self.settings.get("bilingual_style", "side-by-side")
+        _cur_label = dict((k, self.t(lbl)) for k, lbl in self._bilingual_styles).get(
+            _cur_style, self.t("bilingual_style_side")
+        )
+        self.bilingual_style_combo.set(_cur_label)
+        self.bilingual_var.trace_add("write", lambda *_a: self._refresh_bilingual_style_state())
+        self._refresh_bilingual_style_state()
+        # --- 3. Dich: nut chinh LON + Dung, thanh tien do, buoc hien tai,
+        # hang Google Dich gon 1 dong.
+        foot = ttk.LabelFrame(body, text=self.t("t1_run_title"))
+        foot.pack(fill="x", padx=10, pady=2)
+        self._footer = foot
+        run = ttk.Frame(foot)
+        run.pack(fill="x", padx=4, pady=(4, 2))
+        self._run_row1 = ttk.Frame(run)
+        self._run_row1.pack(side="left")
+        self.btn_start = ttk.Button(
+            self._run_row1,
+            text=self.t("btn_start"),
+            command=self._start_job,
+            style="Primary.TButton",
+        )
+        self.btn_start.pack(side="left", padx=3)
+        self.btn_pause = ttk.Button(
+            self._run_row1,
+            text=self.t("btn_pause"),
+            command=self._pause_job,
+            style="Pause.TButton",
+            state="disabled",
+        )
+        self.btn_pause.pack(side="left", padx=3)
+        self.btn_resume = ttk.Button(
+            self._run_row1,
+            text=self.t("btn_resume"),
+            command=self._resume_job,
+            style="Resume.TButton",
+            state="disabled",
+        )
+        self.btn_resume.pack(side="left", padx=3)
+        # UIC (coordinator 01:10, luat \"khong lap\"): the Tam dung dang hien -> nut
+        # Tiep tuc o hang nay AN nhung GIU CHO (khung trong cung kich thuoc) - chi
+        # con nut trong the; the khong hien -> nut hien nhu cu. Cung ham _resume_job.
+        self._resume_slot = ttk.Frame(self._run_row1)
+        self.btn_stop = ttk.Button(
+            self._run_row1,
+            text=self.t("btn_stop"),
+            command=self._stop_job,
+            style="Danger.TButton",
+        )
+        self.btn_stop.pack(side="left", padx=3)
+        self.progress = ttk.Progressbar(run, mode="determinate")
+        self.progress.pack(side="left", fill="x", expand=True, padx=(10, 3))
+        # Dong duoi: buoc hien tai (% + viec dang lam, chu dam) ben trai,
+        # trang X/Y + thoi gian con lai ben phai.
+        _st = ttk.Frame(foot)
+        _st.pack(fill="x", padx=8, pady=(0, 1))
+        self._progress_row = _st
+        self.batch_label = ttk.Label(_st, text="", style="Progress.TLabel")
+        self.batch_label.pack(side="right")
+        self.progress_label = _UserLabel(_st, text="", style="Progress.TLabel")
+        self.progress_label.pack(side="left", fill="x", expand=True)
+        foot.bind(
+            "<Configure>",
+            lambda _e: foot.winfo_width() > 100
+            and self.progress_label.configure(
+                wraplength=max(200, foot.winfo_width() - self.batch_label.winfo_reqwidth() - 40)
+            ),
+            add="+",
+        )
+        # N3 (user 22:00): the bao "Google tam khong dung duoc" - KHONG phai hop
+        # thoai chan; an cho toi khi translator hoi (xem _show_offline_decision).
+        self._run_foot = foot
+        self._offline_card = self._build_offline_card(foot)
+        # FIXE (user 2026-11-26 22:44 "Đổi chế độ là có lựa chọn trong đó đấy nhé"):
+        # the TAM DUNG (an mac dinh) - 3 lua chon che do + nut Tiep tuc dich.
+        self._pause_card = self._build_pause_card(foot)
+        self._ar_card = self._build_ar_card(foot)  # (D) tu dich tiep: the dem nguoc (an)
+        self._packwait_card = self._build_packwait_card(foot)  # FIXI-P (H-2): cho tai bo offline (an)
+        # Hang Google Dich (fix45, user 07:24/07:25).
+        self._run_row2 = self._build_google_row(foot)
+        self._run_row2.pack(fill="x", padx=4, pady=(2, 3))
+        self._run_row2.bind("<Configure>", self._fit_google_combo, add="+")
+        # --- 4. Ket qua: mo file/thu muc/bao cao (hang 1) + xuat them (hang 2).
+        # SAVE: tieu de the = "4. Ket qua" + dong tom tat lua chon "Luu & mo"
+        # dang dung + nut "Doi…" (chi tiet chi o Cai dat -> khong lap noi dung).
+        _exl = ttk.Frame(body)
+        ttk.Label(
+            _exl, text=self.t("t1_export_title"), style="TLabelframe.Label", font=_ui_font(11, bold=True)
+        ).pack(side="left")
+        # FIXF-P (banner B3): 2 nhan tom tat dung kieu KHONG vien (CardMuted/CardLink,
+        # borderwidth 0) -> tieu de the cao bang chu tieu de "4. Kết quả" (do Linux
+        # x1.25: 23 px thay vi 26 px). Truoc day vien 2 px cua TLabel lam the cao
+        # them 3 px; bat song ngu (hang chon kieu song ngu) day hang nut Ket qua ra
+        # ngoai man hinh 1366x768 @125% 1 px.
+        self._save_summary = ttk.Label(_exl, text="", style="CardMuted.TLabel")
+        self._save_summary.pack(side="left", padx=(10, 4))
+        self.btn_save_change = ttk.Label(
+            _exl, text=self.t("btn_save_change"), style="CardLink.TLabel", cursor="hand2"
+        )
+        self.btn_save_change.pack(side="left")
+        self.btn_save_change.bind("<Button-1>", lambda _e: self._goto_save_settings())
+        ex = ttk.LabelFrame(body, labelwidget=_exl)
+        ex.pack(fill="x", padx=10, pady=2)
+        self._export_card = ex
+        self._refresh_save_summary()
+        _ex_util = ttk.Frame(ex)
+        _ex_util.pack(fill="x", pady=(4, 0))
+        self.btn_open_result = ttk.Button(
+            _ex_util, text=self.t("btn_open_result"), command=self._open_result_file
+        )
+        self.btn_open_result.pack(side="left", padx=4)
+        self.btn_open_outdir = ttk.Button(
+            _ex_util, text=self.t("btn_open_outdir"), command=self._open_outdir
+        )
+        self.btn_open_outdir.pack(side="left", padx=4)
+        ttk.Button(
+            _ex_util, text=self.t("btn_report"), command=lambda: self._show_report(silent=False)
+        ).pack(
+            side="left", padx=4
+        )
+        ttk.Button(
+            _ex_util, text=self.t("btn_err_details"), command=self._show_first_error_details
+        ).pack(side="left", padx=4)
+        # fix45 E2/E6: 5 dinh dang "Xuat them" gom vao 1 nut menu cung hang
+        # (truoc: ca 1 hang nut rieng ~45px -> o 1366x768 125% hang nay nam
+        # duoi mep, phai cuon moi thay - do bang tests/test_fix45_ui.py).
+        # SAVE: ban dich chinh (PDF giu bo cuc) TU GHI sau khi dot dich xong
+        # (_after_job_outputs, theo "Luu ban dich vao") roi tu mo; truoc v1.6.7
+        # cau nay noi "da tu tao khi dich" nhung thuc te chi co khi bam Xuat
+        # them (do 2026-11-27). Xuat them dinh dang khac la viec it dung.
+        self.btn_export_more = ttk.Menubutton(
+            _ex_util, text=self.t("lbl_export_more").rstrip(" :\u00a0")
+        )  # TMenubutton tu ve mui ten ▾
+        _m = tk.Menu(self.btn_export_more, tearoff=False)
+        # SAVE: "Luu ban sao o cho khac…" (SAO CHEP file da luu, khong di chuyen).
+        _m.add_command(label=self.t("btn_save_copy"), command=lambda: self._save_copy())
+        _m.add_separator()
+        _m.add_command(label=self.t("btn_pdf_layout"), command=lambda: self._export_layout())
+        _m.add_command(label=self.t("btn_pdf_dual"), command=lambda: self._export("pdf"))
+        _m.add_command(label="DOCX", command=lambda: self._export("docx"))
+        _m.add_command(label=self.t("btn_epub"), command=lambda: self._export("epub"))
+        _m.add_command(label="TXT", command=lambda: self._export("txt"))
+        self.btn_export_more["menu"] = _m
+        self.export_menu = _m
+        self.btn_export_more.pack(side="left", padx=(12, 4))
+        _ex_util.pack_configure(pady=(3, 3))
+        # Bang trang + xem truoc (SachDich co them, giu nguyen).
+        mid = ttk.PanedWindow(body, orient="horizontal")
+        mid.pack(fill="both", expand=True, padx=10, pady=6)
+        left = ttk.Frame(mid)
+        self.page_tree = ttk.Treeview(
+            left, columns=("page", "conf", "state"), show="headings", height=7
+        )
+        self.page_tree.heading("page", text=self.t("col_page"))
+        self.page_tree.heading("conf", text=self.t("col_conf"))
+        self.page_tree.heading("state", text=self.t("col_state"))
+        self.page_tree.column("page", width=60)
+        self.page_tree.column("conf", width=96)  # FIXH-P G-6: "không cần OCR"
+        self.page_tree.column("state", width=200)
+        self.page_tree.bind("<<TreeviewSelect>>", self._on_page_select)
+        # Double-click dong trang co loi/canh bao -> mo hop Chi tiet loi (A-12).
+        self.page_tree.bind("<Double-1>", self._on_page_double_click)
+        self.tree_hint = ttk.Label(
+            left, text=self.t("hint_pages"), style="Muted.TLabel", wraplength=260
+        )
+        # fix45 E6: goi y pack o DAY truoc bang -> thieu cho thi bang co lai,
+        # chu goi y khong bi ep con 10px (do that o 1366x768).
+        self.tree_hint.pack(side="bottom", fill="x", padx=2, pady=(6, 0))
+        self.page_tree.pack(fill="both", expand=True)
+        mid.add(left, weight=1)
+        right = ttk.Frame(mid)
+        ttk.Label(right, text=self.t("lbl_orig"), style="Heading.TLabel").pack(
+            anchor="w", pady=(0, 2)
+        )
+        self.orig_text = ScrolledText(
+            right, height=5, wrap="word", font=_ui_font(11), undo=True, maxundo=-1, autoseparators=True
+        )  # G9: Ctrl+Z / Ctrl+Y
+        self.orig_text.pack(fill="both", expand=True)
+        ttk.Label(right, text=self.t("lbl_trans"), style="Heading.TLabel").pack(
+            anchor="w", pady=(4, 2)
+        )
+        self.trans_text = ScrolledText(
+            right, height=5, wrap="word", font=_ui_font(11), undo=True, maxundo=-1, autoseparators=True
+        )
+        self.trans_text.pack(fill="both", expand=True)
+        self._bind_undo(self.orig_text)
+        self._bind_undo(self.trans_text)
+        mid.add(right, weight=3)
+        self._pane_set(self.orig_text, "", "hint_orig")
+        self._pane_set(self.trans_text, "", "hint_trans")
+        self._refresh_file_list()
+        self._refresh_opts_hint()
+
+    # ------------------------------------------------------------------ TAB 2
+    def _build_tab_review(self):
+        t = self.tab_review
+        top = ttk.Frame(t)
+        top.pack(fill="x", padx=10, pady=8)
+        ttk.Label(top, text=self.t("lbl_page")).pack(side="left")
+        self.review_page = ttk.Combobox(top, state="readonly", width=10)
+        self.review_page.pack(side="left", padx=4)
+        self.review_page.bind("<<ComboboxSelected>>", lambda e: self._load_review_page())
+        ttk.Button(top, text=self.t("btn_reocr"), command=self._reocr_page).pack(
+            side="left", padx=6
+        )
+        ttk.Button(top, text=self.t("btn_apply_review"), command=self._apply_review).pack(
+            side="left", padx=6
+        )
+        ttk.Button(top, text=self.t("btn_mark_reviewed"), command=self._mark_reviewed).pack(
+            side="left", padx=6
+        )
+        # T5 (user 22:56): soat chu vang nhanh - dong rieng duoi (khong lam dai
+        # hang nut tren); F3 / Shift+F3 / F4 bat o ca cua so (xem _rv_bind_keys).
+        nav = ttk.Frame(t)
+        nav.pack(fill="x", padx=10, pady=(0, 6))
+        self.btn_rv_prev = ttk.Button(nav, text=self.t("btn_rv_prev"), command=lambda: self._rv_goto(-1))
+        self.btn_rv_prev.pack(side="left")
+        self.btn_rv_next = ttk.Button(nav, text=self.t("btn_rv_next"), command=lambda: self._rv_goto(1))
+        self.btn_rv_next.pack(side="left", padx=(6, 0))
+        self.btn_rv_ok = ttk.Button(nav, text=self.t("btn_rv_ok"), command=self._rv_mark_current)
+        self.btn_rv_ok.pack(side="left", padx=(6, 0))
+        self.rv_count_label = ttk.Label(nav, text="", style="Heading.TLabel")
+        self.rv_count_label.pack(side="left", padx=(12, 0))
+        self._rv_cur = None  # (page_idx, start, end, key) muc dang chon
+        self._rv_cache = {}
+        self._rv_bind_keys()
+        mid = ttk.PanedWindow(t, orient="horizontal")
+        mid.pack(fill="both", expand=True, padx=10, pady=(0, 6))
+        lf = ttk.Frame(mid)
+        _oi = ttk.Label(lf, text=self.t("lbl_orig_image"), style="Heading.TLabel", wraplength=300)
+        _oi.pack(anchor="w", pady=(0, 2))
+        # fix45 E6: tieu de dai (fr 125%) tu xuong dong theo be rong khung.
+        lf.bind("<Configure>", lambda e, w=_oi: w.configure(wraplength=max(120, e.width - 8)), add="+")
+        self.img_label = ttk.Label(lf, text=self.t("lbl_no_page"), wraplength=300, justify="center")
+        # final3: chu thay anh (fr 125% "(Page de texte — pas d'image scannée)")
+        # tu xuong dong theo be rong khung, khong bi cat.
+        lf.bind("<Configure>", lambda e: self.img_label.configure(wraplength=max(120, e.width - 8)), add="+")
+        self.img_label.pack(fill="both", expand=True)
+        mid.add(lf, weight=1)
+        rf = ttk.Frame(mid)
+        ttk.Label(rf, text=self.t("lbl_ocr_text"), style="Heading.TLabel").pack(
+            anchor="w", pady=(0, 2)
+        )
+        self.review_text = ScrolledText(
+            rf, wrap="word", font=_mono_font(11), undo=True, maxundo=-1, autoseparators=True
+        )  # G9
+        # T5: danh sach "Tu can xem lai" pack o DAY khung TRUOC o chu (o chu gian ra
+        # sau) - truoc day o chu chiem het chieu cao, danh sach bi day ra ngoai man
+        # 1366x768@125% (anh 03-tab-review cua SAVE khong thay danh sach).
+        self._low_list_box = ttk.Frame(rf)
+        self._low_list_box.pack(side="bottom", fill="x")
+        self.review_text.pack(fill="both", expand=True)
+        self._bind_undo(self.review_text)
+        self.review_text.tag_config("low", background="#fff3a3", foreground="#000000")
+        # T5: chu vang da soat -> bo nen vang, gach chan cham (van thay la tu tung bi
+        # gan co); chu dang chon (F3) -> nen cam dam, noi tren cung.
+        self.review_text.tag_config("lowdone", underline=True)
+        self.review_text.tag_config("lowcur", background="#ff9e3d", foreground="#000000")
+        self.review_text.tag_raise("lowcur")
+        ttk.Label(self._low_list_box, text=self.t("lbl_low_words"), style="Heading.TLabel").pack(
+            anchor="w", pady=(6, 0)
+        )
+        self.low_list = tk.Listbox(self._low_list_box, height=4)
+        self.low_list.pack(fill="x")
+        # T5: bam 1 tu trong danh sach -> nhay toi lan dau (chua soat) cua tu do.
+        self.low_list.bind("<<ListboxSelect>>", lambda _e: self._rv_goto_word())
+        mid.add(rf, weight=2)
+
+    def _refresh_review_pages(self):
+        vals = [self.t("review_page_fmt", n=p["page_no"] + 1) for p in self.pages]
+        self.review_page["values"] = vals
+        if vals and not self.review_page.get():
+            self.review_page.set(vals[0])
+            self._load_review_page()
+        self._rv_update_count()  # T5: "con N chu vang can soat" theo trang moi den
+
+    def _load_review_page(self):
+        sel = self.review_page.get()
+        if not sel:
+            return
+        idx = int(sel.split()[1]) - 1
+        if idx >= len(self.pages):
+            return
+        p = self.pages[idx]
+        self.review_text.delete("1.0", "end")
+        self.review_text.insert("1.0", p.get("orig", ""))
+        try:  # G9: trang khac -> Ctrl+Z khong quay ve chu trang truoc
+            self.review_text.edit_reset()
+            self.review_text.edit_modified(False)
+        except tk.TclError:
+            pass
+        # To vang tu tin cay thap. T5: khop NGUYEN TU (truoc: chuoi con -> to ca
+        # 'the' trong 'there'); chu da soat -> gach chan, khong nen vang.
+        low = set(p.get("low_words", []))
+        self._rv_paint(idx)
+        self.low_list.delete(0, "end")
+        for w in sorted(low):  # fix45/heavy: liet ke DU (truoc chi 80 tu dau)
+            self.low_list.insert("end", w)
+        # Anh xem truoc (neu co duong dan anh trang)
+        img_path = p.get("image")
+        if img_path and os.path.exists(img_path) and ImageTk is not None:
+            try:
+                im = Image.open(img_path)
+                im.thumbnail((520, 640))
+                self._photo = ImageTk.PhotoImage(im)
+                self.img_label.config(image=self._photo, text="")
+            except Exception:
+                self.img_label.config(text=self.t("lbl_img_unreadable"), image="")
+        else:
+            self.img_label.config(text=self.t("lbl_img_text_page"), image="")
+        self._rv_update_count()
+
+    # -- T5: soat chu vang nhanh -------------------------------------------
+    def _rv_bind_keys(self):
+        for seq, fn in (("<F3>", lambda: self._rv_goto(1)), ("<Shift-F3>", lambda: self._rv_goto(-1)),
+                        ("<F4>", self._rv_key_ok)):
+            self.bind(seq, lambda _e, f=fn: (f(), "break")[1])
+
+    def _rv_key_ok(self):
+        try:
+            on_review = self.nb.select() == str(self.tab_review)
+        except tk.TclError:
+            on_review = False
+        if on_review and self._rv_cur is not None:
+            self._rv_mark_current()
+        else:
+            self._rv_goto(1)
+
+    def _rv_review_idx(self):
+        sel = self.review_page.get() if getattr(self, "review_page", None) is not None else ""
+        try:
+            idx = int(sel.split()[1]) - 1
+        except (ValueError, IndexError, AttributeError):
+            return None
+        return idx if 0 <= idx < len(self.pages) else None
+
+    def _rv_current_items(self, idx):
+        from . import review_nav
+
+        try:
+            txt = self.review_text.get("1.0", "end-1c")
+        except tk.TclError:
+            txt = None
+        return review_nav.page_items(self.pages[idx], text=txt)
+
+    def _rv_paint(self, idx):
+        rt = self.review_text
+        for tg in ("low", "lowdone", "lowcur"):
+            rt.tag_remove(tg, "1.0", "end")
+        cur = getattr(self, "_rv_cur", None)
+        for s0, e0, _w, key, done in self._rv_current_items(idx):
+            a, b = f"1.0+{s0}c", f"1.0+{e0}c"
+            rt.tag_add("lowdone" if done else "low", a, b)
+            if cur is not None and cur[0] == idx and cur[3] == key:
+                rt.tag_add("lowcur", a, b)
+
+    def _rv_update_count(self):
+        from . import review_nav
+
+        lb = getattr(self, "rv_count_label", None)
+        if lb is None:
+            return (0, 0)
+        left, total = review_nav.counts(self.pages, getattr(self, "_rv_cache", None))
+        if total == 0:
+            txt = self.t("rv_none")
+        elif left == 0:
+            txt = self.t("rv_all_done")
+        else:
+            txt = self.t("rv_left", n=left)
+        try:
+            lb.config(text=txt)
+            st = "normal" if left else "disabled"
+            for b in (self.btn_rv_prev, self.btn_rv_next):
+                b.config(state=st)
+            self.btn_rv_ok.config(state="normal" if (left and self._rv_cur is not None) else "disabled")
+        except tk.TclError:
+            pass
+        return left, total
+
+    def _rv_select_page(self, idx):
+        vals = list(self.review_page.cget("values") or ())
+        if idx < len(vals) and self.review_page.get() != vals[idx]:
+            self.review_page.set(vals[idx])
+            self._load_review_page()
+
+    def _rv_goto(self, direction=1):
+        """F3 / Shift+F3: nhay toi chu vang CHUA soat ke tiep / truoc (qua trang,
+        vong lai dau sach), mo tab Hieu chinh OCR, to cam + chon chu."""
+        from . import review_nav
+
+        if not self.pages:
+            self._rv_update_count()
+            return None
+        try:
+            self._refresh_review_pages()
+        except tk.TclError:
+            pass
+        idx = self._rv_review_idx()
+        if idx is None:
+            idx = 0
+        cur = getattr(self, "_rv_cur", None)
+        if cur is not None and cur[0] == idx:
+            pos = cur[1]
+        else:
+            # chua chon chu nao tren trang nay -> F3 tu DAU trang, Shift+F3 tu CUOI trang
+            pos = -1 if direction >= 0 else 1 << 30
+        hit = review_nav.find_next(self.pages, idx, pos, direction, cache=self._rv_cache,
+                                   current_items=self._rv_current_items(idx))
+        try:
+            self.nb.select(self.tab_review)
+        except tk.TclError:
+            pass
+        if hit is None:
+            self._rv_cur = None
+            left, total = self._rv_update_count()
+            self.set_status(self.t("rv_all_done") if total else self.t("rv_none"))
+            return None
+        pi, it = hit
+        self._rv_select_page(pi)
+        # trang vua mo: tinh lai vi tri tren chu dang hien (khoa giu nguyen)
+        items = self._rv_current_items(pi)
+        it = next((x for x in items if x[3] == it[3]), it)
+        self._rv_cur = (pi, it[0], it[1], it[3])
+        self._rv_paint(pi)
+        a, b = f"1.0+{it[0]}c", f"1.0+{it[1]}c"
+        rt = self.review_text
+        try:
+            rt.tag_remove("sel", "1.0", "end")
+            rt.tag_add("sel", a, b)
+            rt.mark_set("insert", b)
+            rt.see(a)
+            rt.focus_set()
+        except tk.TclError:
+            pass
+        left, _t = self._rv_update_count()
+        self.set_status(self.t("rv_at", w=it[2], p=pi + 1, n=left))
+        return hit
+
+    def _rv_goto_word(self):
+        try:
+            sel = self.low_list.curselection()
+            w = self.low_list.get(sel[0]) if sel else None
+        except tk.TclError:
+            w = None
+        idx = self._rv_review_idx()
+        if not w or idx is None:
+            return None
+        items = self._rv_current_items(idx)
+        it = next((x for x in items if x[2] == w and not x[4]), None) or next(
+            (x for x in items if x[2] == w), None)
+        if it is None:
+            return None
+        self._rv_cur = (idx, it[0] - 1, it[1], None)
+        return self._rv_goto(1)
+
+    def _rv_mark_current(self):
+        """F4 / nut "Da soat": chu dang chon -> da soat (N giam 1), nhay tiep."""
+        from . import review_nav
+
+        cur = getattr(self, "_rv_cur", None)
+        if cur is None or cur[3] is None or not (0 <= cur[0] < len(self.pages)):
+            return self._rv_goto(1)
+        review_nav.mark(self.pages[cur[0]], cur[3])
+        left, total = self._rv_update_count()
+        if left == 0:
+            self._rv_cur = None
+            self._rv_paint(cur[0])
+            self._rv_update_count()
+            self.set_status(self.t("rv_all_done"))
+            self.log("✓ " + self.t("rv_all_done"))
+            return None
+        return self._rv_goto(1)
+
+    def _reocr_page(self):
+        """Chay lai OCR that cho trang dang chon (che do DOC KY: 2 engine
+        so sanh cheo), roi dich lai ngay. Chay o luong rieng de khong treo UI."""
+        sel = self.review_page.get()
+        if not sel:
+            return
+        idx = int(sel.split()[1]) - 1
+        if idx >= len(self.pages):
+            return
+        page = self.pages[idx]
+        src_path = page.get("source")
+        if not src_path or not os.path.exists(src_path):
+            messagebox.showwarning(
+                self.t("warn_no_src_title"),
+                self.t("warn_no_src_body"),
+            )
+            return
+        if not available_engines(self.tesseract_cmd):
+            messagebox.showwarning(
+                self.t("warn_no_engine_title"),
+                self.t("warn_no_engine_body"),
+            )
+            return
+        self.set_status(self.t("status_reocr", n=idx + 1))
+        self.log(self.t("log_reocr", n=idx + 1))
+        # FIXH-P (G3g G-2, duong "Chay lai OCR trang nay"): doc tuy chon tren LUONG
+        # GIAO DIEN; giu ban truoc khi OCR lai de chi dich lai khoi DOI chu (theo che
+        # do HIEN TAI, khong hoi - FIXM).
+        _opts0 = self._current_options()
+        _old_orig, _old_trans = page.get("orig"), page.get("trans")
+
+        def _run():
+            try:
+                opts = dict(_opts0)
+                opts["ocr_careful"] = True
+                pg_in_file = page.get("page_in_file")
+                if pg_in_file is not None:
+                    img = pdf_render_page(src_path, pg_in_file, dpi=scan_ocr_dpi_path(
+                        src_path, pg_in_file, int(opts.get("ocr_dpi", 300))))
+                else:
+                    img = load_image(src_path)
+                # OCRV: OCR lai 1 trang ngoai dot dich -> tu mo/dong vong doi bo
+                # doc lai (thong bao + tat llama-server khi xong); trong dot thi dung chung.
+                vlm_own = False
+                try:
+                    from . import ocr_vlm
+
+                    if not ocr_vlm.job_active():
+                        ocr_vlm.begin_job(self._vlm_notify)
+                        vlm_own = True
+                    ocr_vlm.set_page(str(idx + 1))
+                except Exception:  # noqa: BLE001
+                    ocr_vlm = None
+                try:
+                    res = ocr_page(img, opts["src_lang"], opts, self.tesseract_cmd)
+                finally:
+                    if vlm_own:
+                        try:
+                            ocr_vlm.end_job()
+                        except Exception:  # noqa: BLE001
+                            pass
+                page["orig"] = res["text"]
+                page["ocr_conf"] = res["avg_conf"]
+                page["low_words"] = res["low_conf_words"]
+                page["low_done"] = []  # T5: OCR lai -> chu vang moi, soat lai tu dau
+                page["warnings"] = list(res["warnings"])
+                _ocr_meta(page, res)
+                page["reviewed"] = False
+                self._translate_page(idx, _old_orig, _old_trans, opts=opts)
+                self.job_queue.put(("log", self.t("log_reocr_done", n=idx + 1, c=res["avg_conf"])))
+                self.job_queue.put(("reocr_done", idx))
+            except Exception as e:
+                self.job_queue.put(("log", self.t("log_reocr_error", n=idx + 1, e=_safe_err(e, self._lang))))
+                self.job_queue.put(("reocr_done", idx))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _apply_review(self):
+        sel = self.review_page.get()
+        if not sel:
+            return
+        try:
+            idx = int(sel.split()[1]) - 1
+        except (ValueError, IndexError):
+            return
+        if idx < 0 or idx >= len(self.pages):
+            messagebox.showwarning(self.t("warn_expired_title"), self.t("warn_expired_body"))
+            return
+        p = self.pages[idx]
+        new_orig = self.review_text.get("1.0", "end").strip()
+        if new_orig == p.get("orig", "").strip():
+            messagebox.showinfo(self.t("info_nochange_title"), self.t("info_nochange_body"))
+            return
+        # FIXH-P (G3g G-2): nho ban goc + ban dich TRUOC khi sua -> Ap dung chi
+        # dich lai DUNG cac khoi user da sua, khoi khong sua giu nguyen ban hien co.
+        _old_orig, _old_trans = p.get("orig", ""), p.get("trans", "")
+        p["orig"] = new_orig
+        p["reviewed"] = True
+        # Dich lai o LUONG NEN (nhu nut Chay lai OCR): dich dong bo tren
+        # UI thread se dong bang ca giao dien trong luc cho mang.
+        self.set_status(self.t("status_retrans", n=idx + 1))
+        self.log(self.t("log_retrans", n=idx + 1))
+
+        # FIXH-P: doc tuy chon tren LUONG GIAO DIEN (Tk khong an toan tu luong nen).
+        _opts = self._current_options()
+
+        def _run(idx=idx, _oo=_old_orig, _ot=_old_trans, _op=_opts):
+            try:
+                self._translate_page(idx, _oo, _ot, opts=_op)
+                self.job_queue.put(("log", self.t("log_retrans_done", n=idx + 1)))
+                self.job_queue.put(("page", None))
+            except Exception as e:
+                self.job_queue.put(("log", self.t("log_retrans_error", n=idx + 1, e=_safe_err(e))))
+            self.job_queue.put(("reapply_done", idx))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _mark_reviewed(self):
+        sel = self.review_page.get()
+        if not sel:
+            return
+        try:
+            idx = int(sel.split()[1]) - 1
+        except (ValueError, IndexError):
+            return
+        if idx < 0 or idx >= len(self.pages):
+            messagebox.showwarning(self.t("warn_expired_title"), self.t("warn_expired_body"))
+            return
+        self.pages[idx]["reviewed"] = True
+        try:  # T5: duyet ca trang = moi chu vang cua trang da soat
+            from . import review_nav
+
+            review_nav.mark_page(self.pages[idx])
+            if getattr(self, "_rv_cur", None) and self._rv_cur[0] == idx:
+                self._rv_cur = None
+            if self._rv_review_idx() == idx:
+                self._rv_paint(idx)
+        except Exception:  # noqa: BLE001
+            pass
+        self._refresh_tree()
+        self._rv_update_count()
+        self.log(self.t("log_reviewed", n=idx + 1))
+
+    # ------------------------------------------------------------------ file
+    def _add_pdf(self):
+        files = filedialog.askopenfilenames(
+            title=self.t("dlg_pdf"), filetypes=[("PDF", "*.pdf")], initialdir=self._src_initialdir()
+        )
+        if files:
+            self._remember_src_dir(files)
+            self.add_paths(files)
+
+    def _add_office(self):
+        files = filedialog.askopenfilenames(
+            title=self.t("dlg_office"),
+            initialdir=self._src_initialdir(),
+            filetypes=[
+                ("Word", "*.docx"),
+                ("Excel", "*.xlsx"),
+                ("PowerPoint", "*.pptx"),
+                (self.t("ft_all_office"), "*.docx *.xlsx *.pptx"),
+            ],
+        )
+        if files:
+            self._remember_src_dir(files)
+            self.add_paths(files)
+
+    def _add_images(self):
+        files = filedialog.askopenfilenames(
+            title=self.t("dlg_images"),
+            initialdir=self._src_initialdir(),
+            filetypes=[(self.t("ft_image"), "*.png *.jpg *.jpeg *.bmp *.tiff *.webp")],
+        )
+        if files:
+            self._remember_src_dir(files)
+            self.add_paths(files)
+
+    def _add_folder(self):
+        # B-02: nhan ca PDF/Office/anh trong thu muc (truoc day chi nhan anh,
+        # thu muc toan PDF them 0 file ma khong bao gi).
+        d = filedialog.askdirectory(title=self.t("dlg_folder"), initialdir=self._src_initialdir())
+        if not d:
+            return
+        self._remember_src_dir([d], is_dir=True)  # SAVE
+        found = scan_folder_files(d)
+        if not found:
+            messagebox.showwarning(
+                self.t("folder_no_files_title"),
+                self.t("folder_no_files_body", d=d),
+            )
+            return
+        added = self.add_paths(found)
+        if added:
+            self.set_status(self.t("folder_added", n=added))
+            self.log(self.t("folder_added", n=added))
+        else:
+            # Toan file trung: bao o thanh trang thai + log, khong bat
+            # hop thoai vo co.
+            self.set_status(self.t("folder_all_dup", n=len(found)))
+            self.log(self.t("folder_all_dup", n=len(found)))
+
+    def _remove_file(self):
+        """Xoa file dang chon trong hang doi (nut X tren tung dong goi
+        _remove_one truc tiep)."""
+        if self._selected_file and self._selected_file in self.files:
+            self._remove_one(self._selected_file)
+
+    def _remove_one(self, path):
+        if path in self.files:
+            self.files.remove(path)
+            self.file_statuses.pop(path, None)
+            self._file_progress.pop(path, None)
+            if self._selected_file == path:
+                self._selected_file = None
+            self._refresh_file_list()
+
+    def _on_page_select(self, event):
+        sel = self.page_tree.selection()
+        if not sel:
+            return
+        if sel[0] == "live":
+            # final3: dong trang dang dich / tam dung -> noi ro, khong hien
+            # chu "Chua co noi dung - hay them file" (sai voi trang thai).
+            self._show_live_preview()
+            return
+        try:
+            idx = int(self.page_tree.item(sel[0], "values")[0]) - 1
+        except (ValueError, IndexError, tk.TclError):
+            return
+        if 0 <= idx < len(self.pages):
+            if sel[0] != self._auto_sel_iid:
+                self._user_page_pick = idx  # user tu chon -> khong tu nhay trang
+            self._show_page_preview(idx)
+
+    def _show_page_preview(self, idx):
+        """final3: Ban goc / Ban dich cua trang idx. Trang co that nhung
+        khong co chu / chua co ban dich -> goi y DUNG voi trang do, khong
+        dung chu 'hay them file roi bam Bat dau' (chi danh cho luc chua co
+        dot dich nao)."""
+        p = self.pages[idx]
+        n = idx + 1
+        self._pane_set(self.orig_text, p.get("orig", "") or "", "hint_page_no_text", n=n)
+        if p.get("translate_error"):
+            _hk = "hint_page_trans_error"
+        elif p.get("blank") or not (p.get("orig") or "").strip():
+            _hk = "hint_page_no_text"
+        else:
+            _hk = "hint_page_no_trans"
+        self._pane_set(self.trans_text, p.get("trans", "") or "", _hk, n=n)
+
+    def _live_page_info(self, pages=None):
+        """(so_trang_toan_dot, stage_key_hien_thi) cua trang dang do, hoac None.
+        So trang = so trang da xong cua cac file KHAC + chi so trong file + 1
+        (cac file chay lan luot) -> dung ca khi su kien 'page' chua toi."""
+        lp = getattr(self, "_live_page", None)
+        if not lp:
+            return None
+        path, local_idx, total, stage_key = lp
+        if (total and local_idx >= total) or path not in self.files:
+            return None
+        pages = list(self.pages) if pages is None else pages
+        others = sum(1 for p in pages if p.get("source") != path)
+        mine = sum(1 for p in pages if p.get("source") == path)
+        if local_idx < mine:
+            return None  # trang nay da xong (su kien tien do toi truoc)
+        no = others + local_idx + 1
+        running = bool(self.job_thread and self.job_thread.is_alive())
+        if self._user_pause.is_set() or not running:
+            key = FILE_STATUS_PAUSED
+        elif getattr(self, "_waiting_online", None):
+            key = FILE_STATUS_WAIT_ONLINE  # N3: khop dong hang doi "Cho online"
+        elif stage_key == "ocr":
+            key = FILE_STATUS_OCR
+        else:
+            key = FILE_STATUS_TRANSLATING
+        return no, key
+
+    def _show_live_preview(self):
+        info = self._live_page_info()
+        if info is None:
+            self._pane_set(self.orig_text, "", "hint_orig")
+            self._pane_set(self.trans_text, "", "hint_trans")
+            return
+        no, key = info
+        hk = "hint_page_live_paused" if key == FILE_STATUS_PAUSED else "hint_page_live"
+        self._pane_set(self.orig_text, "", hk, n=no)
+        self._pane_set(self.trans_text, "", hk, n=no)
+
+    def _update_live_row(self):
+        """final3: chi ve lai DONG trang dang do (khong dung lai ca bang moi
+        su kien tien do - sach 500 trang van muot)."""
+        tree = getattr(self, "page_tree", None)
+        if tree is None:
+            return
+        pages = list(self.pages)
+        if tree.exists("live"):
+            tree.delete("live")
+        info = self._live_page_info(pages)
+        if info is not None:
+            no, key = info
+            tree.insert("", "end", iid="live", values=(no, "—", self.t("status_file_" + key)), tags=(key,))
+            if hasattr(self, "tree_hint"):
+                self.tree_hint.pack_forget()
+        if not tree.get_children() or (info is not None and len(tree.get_children()) == 1):
+            # chua co trang nao xong: dong dang do la noi dung duy nhat
+            if info is not None:
+                self._auto_sel_iid = "live"
+                tree.selection_set("live")
+            self._show_live_preview()
+
+    def _refresh_file_list(self):
+        """Ve lai hang doi (A-20/A-21): moi file 1 dong (badge mau + ten
+        cat ngan + chi tiet trang/dung luong + bo dem + thanh rieng +
+        nhan trang thai + nut Mo/Thu muc/X). Cap nhat tai cho (khong pha
+        het widget) de chay muot; man hinh trong khi chua co file."""
+        inner = getattr(self, "queue_inner", None)
+        if inner is None:
+            return
+        for path in list(self._queue_rows):
+            if path not in self.files:
+                self._queue_rows[path]["frame"].destroy()
+                del self._queue_rows[path]
+        for f in self.files:
+            row = self._queue_rows.get(f)
+            if row is None:
+                row = self._build_queue_row(f)
+                self._queue_rows[f] = row
+            self._update_queue_row(f, row)
+            row["frame"].pack(fill="x", padx=2, pady=2)
+        # fix45: hang doi rong -> an thanh nut tren (man hinh trong da co
+        # nut Chon file/Chon thu muc - khong hien 2 bo nut trung nhau).
+        qbar = getattr(self, "_queue_bar", None)
+        if qbar is not None:
+            if self.files and not qbar.winfo_manager():
+                # thanh cuon chi duoc pack khi can (_fit_queue_height) -> dat
+                # thanh nut truoc widget dau tien DANG duoc pack.
+                _first = self.queue_scroll if self.queue_scroll.winfo_manager() else self.queue_canvas
+                qbar.pack(fill="x", padx=4, pady=(4, 2), before=_first)
+            elif not self.files and qbar.winfo_manager():
+                qbar.pack_forget()
+        empty = getattr(self, "_queue_empty", None)
+        if not self.files:
+            if empty is None:
+                empty = self._build_queue_empty()
+                self._queue_empty = empty
+            empty.pack(fill="x", padx=8, pady=8)
+        elif empty is not None:
+            empty.pack_forget()
+        if hasattr(self, "queue_card"):
+            self.queue_card.configure(text=self.t("queue_title", n=len(self.files)))
+        inner.update_idletasks()
+        self._fit_queue_height()
+        self._refresh_start_button()
+
+    def _queue_cap(self):
+        """Chieu cao toi da vung hang doi (px): man thap (<900) ~2 dong."""
+        try:
+            return 240 if self.winfo_screenheight() >= 900 else 130
+        except tk.TclError:
+            return 240
+
+    def _fit_queue_height(self):
+        """The hang doi co gian theo noi dung: it file thi vua dung noi dung
+        (KHONG thanh cuon), nhieu hon toi da _queue_cap() thi cuon trong the.
+        Thanh cuon CHI hien khi noi dung cao hon vung nhin (realpc: truoc day
+        luon hien, ca khi chi co 1 file / chua co file). Tra ve True neu can cuon."""
+        canvas = getattr(self, "queue_canvas", None)
+        inner = getattr(self, "queue_inner", None)
+        sb = getattr(self, "queue_scroll", None)
+        if canvas is None or inner is None:
+            return False
+        try:
+            req = inner.winfo_reqheight()
+            cap = self._queue_cap()
+            want = min(max(req, 40), cap)
+            if int(float(canvas.cget("height"))) != want:
+                canvas.configure(height=want)
+            need = req > want
+            if sb is not None:
+                if need and not sb.winfo_manager():
+                    sb.pack(side="right", fill="y", padx=(0, 4), pady=(2, 4), before=canvas)
+                elif not need and sb.winfo_manager():
+                    sb.pack_forget()
+                    canvas.yview_moveto(0)
+            return need
+        except tk.TclError:
+            return False
+
+    def _build_queue_row(self, path):
+        """Tao 1 dong hang doi: badge 22 + ten/chi tiet + bo dem + thanh
+        rieng 112x6 + nhan trang thai + nut Mo/Thu muc/X (A-20/A-21)."""
+        p = self._palette()
+        row = tk.Frame(
+            self.queue_inner,
+            bg=p["surface"],
+            highlightbackground=p["border"],
+            highlightthickness=1,
+        )
+        badge = tk.Label(
+            row,
+            text="•",
+            bg=p["surface"],
+            fg=p["text"],
+            font=_ui_font(12, bold=True),
+            width=2,
+        )
+        badge.pack(side="left", padx=(6, 2), pady=8)
+        mid_f = tk.Frame(row, bg=p["surface"])
+        mid_f.pack(side="left", fill="x", expand=True, padx=2, pady=4)
+        name = tk.Label(
+            mid_f,
+            text="",
+            bg=p["surface"],
+            fg=p["text"],
+            font=_ui_font(11, bold=True),
+            anchor="w",
+        )
+        name.pack(fill="x")
+        detail = tk.Label(
+            mid_f,
+            text="",
+            bg=p["surface"],
+            fg=p["muted"],
+            font=_ui_font(9),
+            anchor="w",
+        )
+        detail.pack(fill="x")
+        counter = tk.Label(
+            row,
+            text="",
+            bg=p["surface"],
+            fg=p["text"],
+            font=_ui_font(10, bold=True),
+            width=7,
+        )
+        counter.pack(side="left", padx=4)
+        bar = tk.Canvas(row, width=112, height=6, bg=p["tree_alt"], highlightthickness=0)
+        bar.pack(side="left", padx=2)
+        bar_rect = bar.create_rectangle(0, 0, 0, 6, fill=p["accent"], outline="")
+        status = tk.Label(
+            row,
+            text="",
+            bg=p["surface"],
+            fg=p["text"],
+            font=_ui_font(10, bold=True),
+            width=self._queue_status_chars(),
+            anchor="e",
+        )
+        status.pack(side="left", padx=4)
+        open_btn = ttk.Button(
+            row,
+            text=self.t("btn_open"),
+            width=6,
+            command=lambda: self._open_file_output(path),
+        )
+        open_btn.pack(side="left", padx=2)
+        folder_btn = ttk.Button(
+            row,
+            text=self.t("btn_open_dir"),
+            width=8,
+            command=lambda: self._open_dir_for(path),
+        )
+        folder_btn.pack(side="left", padx=2)
+        x_btn = ttk.Button(row, text="✕", width=3, command=lambda: self._remove_one(path))
+        x_btn.pack(side="left", padx=2)
+        for w in (row, badge, mid_f, name, detail, counter, status):
+            w.bind("<Button-1>", lambda _e, p=path: self._select_queue_row(p))
+        row.bind("<Double-Button-1>", lambda _e, p=path: self._open_file_output(p))
+        return {
+            "frame": row,
+            "badge": badge,
+            "name": name,
+            "detail": detail,
+            "counter": counter,
+            "bar": bar,
+            "bar_rect": bar_rect,
+            "status": status,
+            "open_btn": open_btn,
+            "folder_btn": folder_btn,
+            "x_btn": x_btn,
+        }
+
+    def _update_queue_row(self, path, row):
+        """Cap nhat noi dung 1 dong theo trang thai hien tai (A-15/A-21)."""
+        p = self._palette()
+        dark = bool(self.settings.get("dark_mode", False))
+        key = self.file_statuses.get(path, FILE_STATUS_PENDING)
+        st_bg, st_fg = file_status_style(key, dark=dark)
+        row["badge"].configure(text=_STATUS_BADGE.get(key, "•"), bg=st_bg, fg=st_fg)
+        row["name"].configure(text=short_name(os.path.basename(path)))
+        row["detail"].configure(text=self._queue_detail_text(path))
+        row["status"].configure(text=self.t("status_file_" + key), fg=st_fg)
+        done, total = self._file_progress.get(path, (0, 0))
+        row["counter"].configure(text=f"{done}/{total}" if total else "")
+        frac = (done / total) if total else 0.0
+        row["bar"].coords(row["bar_rect"], 0, 0, int(112 * max(0.0, min(frac, 1.0))), 6)
+        has_out = self._output_path_for(path) is not None
+        can_open = key in (FILE_STATUS_DONE, FILE_STATUS_WARNING) or has_out
+        row["open_btn"].configure(state="normal" if (can_open and not self._locked) else "disabled")
+        row["folder_btn"].configure(state="disabled" if self._locked else "normal")
+        row["x_btn"].configure(state="disabled" if self._locked else "normal")
+        sel = path == self._selected_file
+        row["frame"].configure(
+            highlightbackground=p["accent"] if sel else p["border"],
+            highlightthickness=2 if sel else 1,
+        )
+
+    def _build_queue_empty(self):
+        """Man hinh trong cua hang doi (A-20): icon + loi keo-tha + 2 nut
+        chon file/thu muc - nguoi moi nhin vao biet ngay phai lam gi.
+        R2: bo cuc NGANG (icon trai, chu + nut phai) thay vi doc - cao
+        ~85px thay vi ~155px, nho do khung Xuat van thay duoc khong can
+        cuon o cua so nho nhat (1024x768, tieng Phap)."""
+        empty = ttk.Frame(self.queue_inner)
+        # TRIAGE1 (CI Windows 1366x768 @125%: hang "4. Ket qua" phai cuon 3-42 px):
+        # icon + tieu de + 2 nut tren CUNG 1 HANG (truoc: tieu de 1 hang, nut 1
+        # hang ben duoi -> cao ~87 px; nay ~ chieu cao 1 nut). Cung chu, cung nut.
+        ttk.Label(empty, text="📄", font=_ui_font(16)).pack(side="left", padx=(8, 8))
+        ttk.Label(empty, text=self.t("queue_empty_title"), font=_ui_font(13, bold=True)).pack(
+            side="left", padx=(0, 14)
+        )
+        btns = ttk.Frame(empty)
+        btns.pack(side="left", pady=2)
+        ttk.Button(
+            btns,
+            text=self.t("btn_choose_file"),
+            command=self._add_any_file,
+            style="Primary.TButton",
+        ).pack(side="left", padx=(0, 4))
+        ttk.Button(btns, text=self.t("btn_choose_folder"), command=self._add_folder).pack(
+            side="left", padx=4
+        )
+        # UIC: bo dong "Dich xong, ban dich tu luu va tu mo theo lua chon o muc
+        # 4. Ket qua" (queue_empty_sub) - LAP dung dong tom tat ngay o tieu de
+        # "4. Ket qua · Luu canh file goc · Xong: tu mo file  Doi…". Khoa i18n giu lai.
+        return empty
+
+    def _set_file_status(self, path, key):
+        """Cap nhat trang thai 1 file trong hang doi + ve lai danh sach (A-15)."""
+        if path not in self.files:
+            return
+        if (
+            self._user_pause.is_set()
+            and key in (FILE_STATUS_OCR, FILE_STATUS_TRANSLATING)
+            and self.file_statuses.get(path) == FILE_STATUS_PAUSED
+        ):
+            return  # dang tam dung: giu nhan "Tam dung" (final2)
+        if (
+            getattr(self, "_waiting_online", None)
+            and key in (FILE_STATUS_OCR, FILE_STATUS_TRANSLATING)
+            and self.file_statuses.get(path) == FILE_STATUS_WAIT_ONLINE
+        ):
+            return  # N3: dang cho Google -> giu nhan "Cho online"
+        self.file_statuses[path] = key
+        self._refresh_file_list()
+
+    def _file_review_only(self, path):
+        """realfix D2 (F/P-F2): True khi MOI trang cua file da dich xong va canh
+        bao DUY NHAT la "cần kiểm tra ký hiệu" (doan da dich, chi can doi chieu)."""
+        pages = [p for p in (self.pages or []) if p.get("source") == path]
+        if not pages or not any(_page_review_n(p) for p in pages):
+            return False
+        for p in pages:
+            if p.get("translate_error") or p.get("ocr_error") or p.get("offline") or p.get("failed_paras"):
+                return False
+            if not (p.get("trans") or p.get("blank")):
+                return False
+            ok_w = {self.t("warn_symbol_review", n=_page_review_n(p))} if _page_review_n(p) else set()
+            if any(w not in ok_w for w in (p.get("warnings") or [])):
+                return False
+        return True
+
+    def _file_status_for(self, path):
+        """Trang thai tong hop cua 1 file tu cac trang cua no (A-15)."""
+        return file_status_key_for_pages([p for p in self.pages if p.get("source") == path])
+
+    def _refresh_tree(self):
+        tree = self.page_tree
+        _prev = None
+        _sel = tree.selection()
+        if _sel and _sel[0] != "live":
+            try:
+                _prev = int(tree.item(_sel[0], "values")[0]) - 1
+            except (ValueError, IndexError, tk.TclError):
+                _prev = None
+        for row in tree.get_children():
+            tree.delete(row)
+        pages = list(self.pages)
+        for i, p in enumerate(pages):
+            # Trang thai tung trang theo 7 muc (A-15): mau dong + nhan chu
+            # theo trang thai; trang da duyet giu nhan "Da duyet" cu.
+            key = page_status_key(p)
+            state = self.t("status_file_" + key)
+            if p.get("reviewed"):
+                state = self.t("state_reviewed")
+            if p.get("warnings"):
+                state += self.t("state_warnings", n=len(p["warnings"]))
+            if _page_review_n(p) and not p.get("reviewed"):
+                state += self.t("state_symbol_review", n=_page_review_n(p))  # realfix D2 (F/P-F2)
+            self.page_tree.insert(
+                "", "end", iid=f"p{i}", values=(i + 1, _conf_cell(self, p), state), tags=(key,)
+            )
+        # final3: trang dang dich / dang tam dung cung co dong (kem trang thai).
+        info = self._live_page_info(pages)
+        if info is not None:
+            no, lkey = info
+            tree.insert("", "end", iid="live", values=(no, "—", self.t("status_file_" + lkey)), tags=(lkey,))
+        self._refresh_review_pages()
+        if hasattr(self, "tree_hint"):
+            if pages or info is not None:
+                self.tree_hint.pack_forget()
+            else:
+                self.tree_hint.pack(side="bottom", fill="x", padx=2, pady=(6, 0))
+        # final3: Ban goc / Ban dich luon khop bang trang. Dang co dot (chay /
+        # tam dung / mo lai sau khi tat) -> theo trang XONG moi nhat, tru khi
+        # user da tu chon 1 trang; khong co dot -> giu trang dang chon, mac
+        # dinh trang 1. Chi hien chu "hay them file roi bam Bat dau" khi that
+        # su chua co trang nao.
+        in_job = info is not None or bool(self.job_thread and self.job_thread.is_alive())
+        pick = self._user_page_pick
+        if pick is None or not (0 <= pick < len(pages)):
+            pick = None
+            if pages:
+                if in_job:
+                    pick = len(pages) - 1
+                elif _prev is not None and 0 <= _prev < len(pages):
+                    pick = _prev
+                else:
+                    pick = 0
+        if pick is not None:
+            iid = f"p{pick}"
+            self._auto_sel_iid = iid if self._user_page_pick is None else None
+            tree.selection_set(iid)
+            tree.see(iid)
+            self._show_page_preview(pick)
+        elif info is not None:
+            self._auto_sel_iid = "live"
+            tree.selection_set("live")
+            self._show_live_preview()
+        else:
+            self._auto_sel_iid = None
+            self._pane_set(self.orig_text, "", "hint_orig")
+            self._pane_set(self.trans_text, "", "hint_trans")
+
+    # ------------------------------------------------------------------ job
+    def _current_options(self):
+        s = dict(self.settings)
+        s["src_lang"] = code_of(self.src_combo.get())
+        s["dst_lang"] = code_of(self.dst_combo.get())
+        s["specialty"] = code_of(self.spec_combo.get())
+        s["ocr_engine"] = self.engine_combo.get().split(" - ")[0]
+        s["ocr_careful"] = self.careful_var.get()
+        s["ocr_two_column"] = self.twocol_var.get()
+        s["medical_glossary"] = self.medical_var.get()
+        # Checkbox "Giu nguyen bo cuc PDF goc" truoc day khong ai doc -
+        # bo chon cung khong co tac dung gi.
+        s["layout_preserve"] = self.layout_var.get()
+        # A-11 (gop): ghi de file dich da co khi xuat hang loat.
+        s["overwrite"] = self.overwrite_var.get()
+        # A-21: xuat them ban song ngu (1 trong 3 lua chon duoc nho).
+        s["bilingual"] = self.bilingual_var.get()
+        # V1 (A-23): kieu song ngu - engine doc key nay (mac dinh side-by-side).
+        s["bilingual_style"] = self._bilingual_style_key()
+        return s
+
+    def _persist_choices(self):
+        """Luu lua chon tab 1 xuong settings.json de mo lai app van giu
+        nguyen. CHI NHO 3 lua chon (A-21, hoc VI-Translate): ui_lang,
+        dst_lang, bilingual - cong them src_lang/specialty/tuy chon
+        khac (da sua o audit round 3, khong muon nguoi dung chon lai
+        moi lan). OCR CO TINH KHONG LUU: engine/doc ky/2 cot ve mac
+        dinh moi lan mo app (lua chon OCR chi co tac dung trong lan
+        chay hien tai)."""
+        opts = self._current_options()
+        for k in (
+            "src_lang",
+            "dst_lang",
+            "specialty",
+            "medical_glossary",
+            "layout_preserve",
+            "overwrite",
+            "bilingual",
+            "bilingual_style",
+        ):
+            self.settings[k] = opts[k]
+        # Ep OCR ve mac dinh truoc khi ghi (xoa ca gia tri cu neu co).
+        self.settings["ocr_engine"] = "auto"
+        self.settings["ocr_careful"] = False
+        self.settings["ocr_two_column"] = True
+        config.save_settings(self.settings)
+
+
+    # ------------------------------------------------------------------ RANGE: dich theo khoang trang (v1.6.7)
+    # O "Trang:" mac dinh "Tat ca"; "1-50", "120-130", "1,3,5-9" (app/page_range.py).
+    # Kiem hop le TRUOC khi dich; trang ngoai khoang giu nguyen ban goc trong file
+    # ket qua (KHONG tinh la "chua dich"); dich khoang khac sau do dung lai trang da
+    # dich (cung lua chon dich + cung che do) - khong OCR/dich lai.
+    _RANGE_KEY_FIELDS = ("src_lang", "dst_lang", "specialty", "medical_glossary", "glossary",
+                         "translate_provider", "ocr_engine", "ocr_careful", "ocr_two_column",
+                         "ocr_read_mode", "layout_preserve")
+
+    def _build_range_box(self, parent):
+        box = ttk.Frame(parent)
+        box.pack(side="right", padx=(6, 3))
+        self._range_frame = box
+        self._range_lbl = ttk.Label(box, text=self.t("lbl_page_range"))
+        self._range_lbl.pack(side="left", padx=(0, 4))
+        self.range_combo = ttk.Combobox(box, values=[self.t("range_all")], width=11)
+        self.range_combo.set(self.t("range_all"))
+        self.range_combo.pack(side="left")
+        self._range_from_state = None
+        for _w in (self._range_lbl, self.range_combo):
+            _w.bind("<Enter>", lambda _e: self.set_status(self._range_hint()), add="+")
+        self.range_combo.bind("<FocusIn>", lambda _e: self.set_status(self._range_hint()), add="+")
+        self.range_combo.bind("<FocusOut>", lambda _e: self._range_normalize_box(), add="+")
+        self.range_combo.bind("<Return>", lambda _e: self._range_normalize_box(), add="+")
+        return box
+
+    def _range_hint(self):
+        running = bool(self.job_thread and self.job_thread.is_alive())
+        if running and not self._user_pause.is_set():
+            return self.t("range_locked_tip")
+        return self.t("range_tip")
+
+    def _range_all_labels(self):
+        return tuple(i18n.get(lg, "range_all") for lg in ("vi", "en", "fr"))
+
+    def _range_box_text(self):
+        w = getattr(self, "range_combo", None)
+        if w is None:
+            return self.t("range_all")
+        try:
+            return str(w.get())
+        except tk.TclError:
+            return self.t("range_all")
+
+    def _range_set_box(self, spec):
+        """Hien khoang (chuoi chuan) trong o; "" -> "Tat ca" (ngon ngu giao dien)."""
+        w = getattr(self, "range_combo", None)
+        if w is None:
+            return
+        try:
+            _st = str(w.cget("state"))
+            if _st == "disabled":
+                w.configure(state="normal")
+            w.set(spec if spec else self.t("range_all"))
+            if _st == "disabled":
+                w.configure(state="disabled")
+        except tk.TclError:
+            pass
+
+    def _range_normalize_box(self):
+        """Roi o / Enter: viet lai gon ("1 - 5, 3–9" -> "1-9"); sai thi de nguyen
+        (bao khi bam Dich - khong bat loi giua luc user dang go)."""
+        from . import page_range as PR
+
+        txt = self._range_box_text()
+        try:
+            pages = PR.parse(txt, None, self._range_all_labels())
+        except PR.RangeError:
+            return
+        new = PR.to_spec(pages)
+        if (new or self.t("range_all")) != txt:
+            self._range_set_box(new)
+
+    def _range_error(self, code, **info):
+        from . import page_range as PR  # noqa: F401 - cung module voi ma loi
+
+        info.setdefault("tok", "")
+        info.setdefault("a", "")
+        info.setdefault("b", "")
+        info.setdefault("n", "")
+        info.setdefault("name", "")
+        info.setdefault("r", "")
+        try:
+            body = self.t("range_err_" + code, **info)
+        except Exception:  # noqa: BLE001
+            body = self.t("range_err_bad", **info)
+        self.set_status(body)
+        self.log("⚠ " + body)
+        messagebox.showwarning(self.t("range_err_title"), body + "\n\n" + self.t("range_err_tail"))
+        try:
+            self.range_combo.focus_set()
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _range_validate(self, files, text=None, quiet=False):
+        """Kiem o "Trang:" TRUOC khi dich. Tra ve (spec, notes) - spec "" = tat ca;
+        None = khong hop le (da bao ro vi/en/fr, KHONG bat dau)."""
+        from . import page_range as PR
+
+        text = self._range_box_text() if text is None else text
+        labels = self._range_all_labels()
+        try:
+            pages = PR.parse(text, None, labels)
+        except PR.RangeError as e:
+            if not quiet:
+                self._range_error(e.code, **e.info)
+            return None
+        if pages is None:
+            return "", []
+        pdfs = [f for f in files if str(f).lower().endswith(".pdf")]
+        others = [f for f in files if not str(f).lower().endswith(".pdf")]
+        notes = []
+        known = {}
+        for f in pdfs:
+            try:
+                known[f] = int(pdf_page_count(f))
+            except Exception:  # noqa: BLE001 - mat khau / hong: luong dich tu cat + bao
+                pass
+        if len(pdfs) == 1 and pdfs[0] in known:
+            f, n = pdfs[0], known[pdfs[0]]
+            try:
+                PR.parse(text, n, labels)
+            except PR.RangeError as e:
+                if not quiet:
+                    self._range_error(e.code, name=os.path.basename(f), **e.info)
+                return None
+        elif known:
+            empty = [(f, n) for f, n in known.items() if min(pages) >= n]
+            part = [(f, n) for f, n in known.items() if max(pages) >= n and min(pages) < n]
+            if len(empty) == len(pdfs):
+                if not quiet:
+                    self._range_error("none", r=PR.display(pages), n=max(known.values()))
+                return None
+            if empty:
+                notes.append(self.t("range_skip_note", k=len(empty), name=os.path.basename(empty[0][0]),
+                                    n=empty[0][1]))
+            if part:
+                notes.append(self.t("range_clip_note", k=len(part), name=os.path.basename(part[0][0]),
+                                    n=part[0][1]))
+        if others:
+            notes.append(self.t("range_nonpdf_note"))
+        return PR.to_spec(pages), notes
+
+    def _range_job_key(self, opts):
+        """Khoa 'cung cach dich': ngon ngu, chuyen nganh, bang thuat ngu, nha cung
+        cap, OCR, che do dich. Khac khoa -> khong dung lai trang cu."""
+        import hashlib
+
+        d = {k: (opts or {}).get(k) for k in self._RANGE_KEY_FIELDS}
+        try:
+            d["mode"] = config.translate_mode_of(opts or {})
+        except Exception:  # noqa: BLE001
+            d["mode"] = "unknown"
+        raw = json.dumps(d, sort_keys=True, ensure_ascii=False, default=str)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+    @staticmethod
+    def _range_page_ok(p, offline_only):
+        """Trang dung lai duoc: xong (co the co canh bao), khong loi, khong dang
+        doc lai do, khong phai ban offline cho nang cap; trang dich o che do (3)
+        chi dung lai khi dot moi cung o che do (3)."""
+        if not isinstance(p, dict) or p.get("translate_error") or p.get("ocr_error"):
+            return False
+        if p.get("ocr_vlm_incomplete"):
+            return False
+        if page_status_key(p) not in (FILE_STATUS_DONE, FILE_STATUS_WARNING):
+            return False
+        if p.get("offline_only_mode") and not offline_only:
+            return False
+        if p.get("offline") and not (offline_only and p.get("offline_only_mode")):
+            return False
+        return True
+
+    def _range_carry(self, files, opts, spec):
+        """Dot MOI (bam Dich): trang da dich o dot truoc (trong bo nho hoac ghi tren
+        dia sau dot theo khoang) cua cung file + cung khoa -> {path: [trang]}.
+        Ca 2 dot deu 'Tat ca' -> khong dung lai (giu hanh vi cu)."""
+        from . import page_range as PR
+
+        key = self._range_job_key(opts)
+        oo = config.translate_mode_of(opts or {}) == "offline_only"
+        pdfs = [f for f in files if str(f).lower().endswith(".pdf")]
+        mem_ok = getattr(self, "_job_key", None) == key and (spec or getattr(self, "_job_ranged", False))
+        out = {}
+        for f in pdfs:
+            got = {}
+            if spec:
+                for p in PR.done_pages_for(f, key):
+                    if self._range_page_ok(p, oo) and isinstance(p.get("page_in_file"), int):
+                        got[p["page_in_file"]] = p
+            if mem_ok:
+                for p in self.pages:
+                    if p.get("source") == f and isinstance(p.get("page_in_file"), int) and self._range_page_ok(p, oo):
+                        got[p["page_in_file"]] = p
+            if not got and not spec:
+                # dot 'Tat ca' sau 1 dot theo khoang cua phien truoc (da tat app)
+                for p in PR.done_pages_for(f, key):
+                    if self._range_page_ok(p, oo) and isinstance(p.get("page_in_file"), int):
+                        got[p["page_in_file"]] = p
+            if got:
+                out[f] = [dict(got[k]) for k in sorted(got)]
+        return out
+
+    def _range_pages_for(self, f, n, keep=()):
+        """Trang (0-based) se co trong ban dich cua file ``f`` (n trang): khoang
+        DANG chon (doi duoc khi Tam dung) + trang da xong/dung lai (``keep``).
+        None = tat ca trang. Khoang hong -> chi trang da xong (an toan)."""
+        from . import page_range as PR
+
+        spec = getattr(self, "_job_range_spec", "") or ""
+        if not spec:
+            return None
+        try:
+            sel = PR.from_spec(spec, n) or set()
+        except PR.RangeError:
+            sel = set()
+        return set(sel) | {int(p) for p in keep if 0 <= int(p) < n}
+
+    def _range_limited_files(self):
+        """[(file, so_trang_trong_ban_dich, tong_trang, set_trang)] cho file PDF cua
+        dot co trang NGOAI khoang (theo lua chon cua user)."""
+        out = []
+        if not getattr(self, "_job_ranged", False):
+            return out
+        for f, n in (getattr(self, "_job_npages", None) or {}).items():
+            got = {p.get("page_in_file") for p in self.pages if p.get("source") == f}
+            got.discard(None)
+            if n and len(got) < n:
+                out.append((f, len(got), n, got))
+        return out
+
+    def _range_done_text(self, limited):
+        from . import page_range as PR
+
+        if len(limited) == 1:
+            f, _k, n, got = limited[0]
+            return self.t("range_done_status", r=PR.display(got) or "-",
+                          rest=PR.display(PR.complement(got, n)))
+        return self.t("range_done_status_n", k=len(limited))
+
+    def _range_export_opts(self, src, opts):
+        """Xuat PDF giu bo cuc: dot vua dich theo khoang -> chi dich lai cac trang
+        co trong dot (trang ngoai khoang giu nguyen ban goc, khong gui di dich)."""
+        from . import page_range as PR
+
+        if not getattr(self, "_job_ranged", False) or src not in (getattr(self, "_job_npages", None) or {}):
+            return opts
+        n = self._job_npages[src]
+        got = {p.get("page_in_file") for p in self.pages if p.get("source") == src}
+        got.discard(None)
+        if n and len(got) >= n:
+            return dict(opts, page_range="")
+        return dict(opts, page_range=PR.to_spec(got) or "0")
+
+    def _mode3_export_opts(self, src, opts):
+        """FIXM: trang cua file ``src`` da dich o che do (3) (co ``offline_only_mode``) ->
+        opts["_mode3_pages"] (so trang, 0-based): xuat PDF giu bo cuc / muc luc dung lai ban
+        offline cho cac trang do (khoi da dich o (3) giu nguyen sau khi doi che do)."""
+        pg = sorted({int(p["page_in_file"]) for p in self.pages
+                     if p.get("source") == src and p.get("offline_only_mode")
+                     and isinstance(p.get("page_in_file"), int)})
+        return dict(opts, _mode3_pages=pg) if pg else opts
+
+    def _range_record_done(self):
+        """Dot xong (khong Dung): ghi trang da dich cua dot theo khoang (dung lai sau
+        khi tat may); dot 'Tat ca' khong dung lai gi -> xoa ghi cu cua file."""
+        from . import page_range as PR
+
+        files = list((getattr(self, "_job_npages", None) or {}).keys())
+        if not files:
+            return
+        key = getattr(self, "_job_key", None)
+        data = PR.load_done()
+        oo = config.translate_mode_of(getattr(self, "_job_opts", None) or {}) == "offline_only"
+        changed = False
+        for f in files:
+            k = os.path.abspath(f)
+            pages = [dict(p) for p in self.pages if p.get("source") == f and self._range_page_ok(p, oo)]
+            if not getattr(self, "_job_ranged", False) or not key or not pages:
+                if data.pop(k, None) is not None:
+                    changed = True
+                continue
+            data[k] = {"sig": PR.file_sig(f), "key": key, "pages": pages, "ts": time.time()}
+            changed = True
+        if changed:
+            PR.save_done(data)
+
+    def _start_job(self, resume=False, from_state=None):
+        """Bat dau dot dich. resume=True chi dung khi user bam 'Da xac minh,
+        dich tiep' o hop xac minh Google (giu co _verified_once de E27
+        khong mo lai trinh duyet vo han)."""
+        # FIXC (G3c NEW-MAJOR-4): settings.json dang bi khoa -> chua biet user
+        # chon che do gi -> KHONG dich (ke ca phim tat Ctrl+Enter): mo hop bao
+        # + de user bam Thu lai truoc.
+        if getattr(self, "_settings_locked", False) or self.settings.get("_settings_unreadable"):
+            self._show_settings_locked()
+            return
+        if not self.files:
+            messagebox.showwarning(self.t("warn_no_files_title"), self.t("warn_no_files_body"))
+            return
+        # FIXM (user 2026-11-28): dot dich lai tu dong (tu dich tiep, sau xac minh Google, sau
+        # khi tai xong bo offline...) -> trang/file da dich offline o che do (3) (co
+        # offline_only_mode) GIU NGUYEN, chi khoi chua dich / that bai moi dich lai theo che
+        # do hien tai. (User bam "Dich"/"Dich lai" tay = dot moi, resume=False -> dich lai.)
+        if resume and not from_state and not getattr(self, "_offline_only_restore", None):
+            self._offline_only_restore = {
+                (p.get("source"), p.get("page_in_file")): dict(p)
+                for p in self.pages
+                if p.get("offline") and p.get("offline_only_mode")
+                and not p.get("translate_error") and not p.get("failed_paras")
+            } or None
+        # SAVE: ban dich PDF cua dot TRUOC dang duoc ghi (tu xuat sau dot) -> chua
+        # bat dot moi (2 luong cung dung Google = de bi chan hon); bao 1 dong.
+        _lt = getattr(self, "_layout_thread", None)
+        if (not resume and from_state is None and getattr(self, "_auto_export_pending", None)
+                and _lt is not None and _lt.is_alive()):
+            self.set_status(self.t("save_busy_prev"))
+            return
+        if self.job_thread and self.job_thread.is_alive():
+            messagebox.showinfo(self.t("info_running_title"), self.t("info_running_body"))
+            return
+        # Dot bam tay moi thay the hen tu dich tiep (neu co): huy hen
+        # cu de khong chay chong 2 dot.
+        try:
+            self._cancel_auto_resume()
+        except Exception:
+            pass
+        self._ar_stop_countdown()  # (D) tu dich tiep: dot bat dau -> het dem nguoc
+        try:
+            self._hide_packwait_card()  # FIXI-P (H-2): dot bat dau -> the cho bo offline an
+        except Exception:  # noqa: BLE001
+            pass
+        if not self.tesseract_cmd and "tesseract" not in available_engines():
+            if not messagebox.askyesno(
+                self.t("ask_no_tess_title"),
+                self.t("ask_no_tess_body"),
+            ):
+                return
+        # SAVE: phong loi TRUOC khi dich - thu muc luu ghi duoc + du cho; che do
+        # "Hoi moi lan" -> hoi 1 lan cho ca dot (Huy = khong dich).
+        # RANGE: kiem o "Trang:" TRUOC khi dich (sai -> bao ro, KHONG bat dau).
+        # Tiep tuc dot cu: o van la khoang cua dot (hien luc mo lai) -> dung dung
+        # khoang da luu; user sua o roi Tiep tuc -> khoang moi (trang da xong giu).
+        # Tu dich lai (resume=True: sau xac minh / nang cap / hen gio) -> giu
+        # khoang cua dot vua chay (o co the da bi sua sau do).
+        _range_notes = []
+        if resume and not from_state:
+            _range_spec = getattr(self, "_job_range_spec", "") or ""
+        elif from_state and self._range_box_text() == (getattr(self, "_range_from_state", None) or object()):
+            _range_spec = str((from_state.get("opts") or {}).get("page_range") or "")
+        else:
+            _rv = self._range_validate(list(self.files))
+            if _rv is None:
+                return
+            _range_spec, _range_notes = _rv
+        if not self._precheck_save(resume=bool(resume or from_state)):
+            return
+        # V1: dot bam tay moi thi 'de xac minh sau' cua dot cu het tac dung
+        # (chi xoa co, KHONG xoa cooldown Google - van chan goi vo ich
+        # den khi het thoi gian cho) + reset co E27.
+        if not resume:
+            self._clear_provider_notice()
+            self._verified_once = False
+            self._auto_resume_attempts = 0
+            self._auto_resume_failures_before = 0
+            try:
+                if self.translator.verification_deferred:
+                    self.translator.clear_verification_defer()
+            except Exception:
+                pass
+            # fix44: dot bam tay moi -> cooldown cu khong chan im lang (thu
+            # that 1 lan moi dich vu) + thu lai trinh duyet Google.
+            try:
+                self.translator.reset_batch_flags()
+            except Exception:
+                pass
+        # URL xac minh cua dot cu khong duoc roi sang dot moi - tin hieu
+        # CAPTCHA o cuoi dot phai la cua dot nay.
+        try:
+            self.translator.last_verification_url = None
+        except Exception:
+            pass
+        self.job_stop.clear()
+        self._job_pause.clear()
+        self._user_pause.clear()
+        # realfix D2 (B2 API): lenh Dung/Tam dung cua dot truoc khong cat dot
+        # nay (ke ca "Tiep tuc dich" tu trang thai da luu, khong qua
+        # reset_batch_flags) + nut Dung duoc thay trong MOI lan cho cua
+        # translator (cho xac minh Google toi 600 s, cho mat mang, cho N3).
+        self._bw_offline_chosen = False
+        self._wire_translator_waits()
+        self._paused_at = None
+        self._install_pause_gate()
+        self._verify_offered_url = None
+        self._verify_restart_pending = False
+        self._job_paused = False
+        opts = self._current_options()
+        # OCRV: muc Kỹ nhất ma chua tai mo hinh nao -> moi tai (dot van chay voi OCR Chuẩn).
+        self._vlm_best_ready()
+        # Nho lua chon lan nay de lan sau mo app khoi chon lai.
+        self._persist_choices()
+        restored = None
+        if from_state:
+            # final2: tiep tuc dot tam dung/dung: dung lai DUNG lua chon dich
+            # cua dot cu (khoa TM gom ngon ngu/chuyen nganh/nha cung cap ->
+            # doan da dich lay lai tu TM, khong goi dich vu lan 2).
+            # (D): "page_range" = cho san cho RANGE (khoang trang cua dot) - khong co thi bo qua.
+            for _k in ("src_lang", "dst_lang", "specialty", "medical_glossary", "translate_provider",
+                       "ocr_engine", "ocr_careful", "ocr_two_column", "layout_preserve", "glossary",
+                       "page_range"):
+                if _k in (from_state.get("opts") or {}):
+                    opts[_k] = from_state["opts"][_k]
+            restored = self._restorable_pages(from_state) or None
+            opts["page_range"] = _range_spec  # RANGE: khoang dang chon (xem tren)
+            _n_rest = sum(len(v) for v in (restored or {}).values())
+            self.log(self.t("log_resumed", done=_n_rest, total=from_state.get("total") or "?"))
+        else:
+            self._clear_resume_state()
+        # RANGE: dot MOI -> dung lai trang da dich (cung file + cung cach dich) cua
+        # dot truoc (theo khoang) - khong OCR/dich lai; gop vao trang da xong.
+        opts["page_range"] = _range_spec
+        if not from_state and not resume:
+            _carry = self._range_carry(list(self.files), opts, _range_spec)
+            if _carry:
+                restored = _carry
+                self.log(self.t("log_range_reuse", n=sum(len(v) for v in _carry.values())))
+        elif resume and not from_state and getattr(self, "_job_ranged", False):
+            # tu dich lai cung dot (sau xac minh / nang cap): giu trang xong cua dot
+            _carry = self._range_carry(list(self.files), opts, _range_spec or "")
+            if _carry:
+                restored = _carry
+        self._job_range_spec = _range_spec
+        self._job_npages = {}
+        self._job_key = self._range_job_key(opts)
+        self._job_ranged = bool(_range_spec) or bool(restored and any(
+            str(f).lower().endswith(".pdf") for f in (restored or {})))
+        if from_state and str((from_state.get("opts") or {}).get("page_range") or ""):
+            self._job_ranged = True
+        self._range_from_state = None
+        self._range_set_box(_range_spec)
+        self._job_paused = False
+        self._job_opts = opts
+        self._job_files = list(self.files)
+        self._attn_done_sent = False  # T5: moi dot (ke ca dich tiep) bao xong 1 lan o cuoi
+        self._attn_batch = None
+        self.pages = []
+        self._live_page = None
+        self._user_page_pick = None
+        self._waiting_online = None
+        self._hide_pause_card()  # FIXE
+        self._hide_offline_card()
+        self._tm_job_start_check()
+        self._refresh_tree()
+        # Dat lai trang thai tat ca file ve "cho" truoc khi chay dot moi.
+        self.file_statuses = {f: FILE_STATUS_PENDING for f in self.files}
+        self._file_progress = {}
+        self._refresh_file_list()
+        # A-22: chua biet so trang -> thanh cho (indeterminate) trong
+        # luc chuan bi; co so trang roi moi chuyen sang determinate.
+        self._update_batch_progress(0, 0, "preparing")
+        self._set_running_locked(True)
+        _args = (list(self.files), opts) if not restored else (list(self.files), opts, restored)
+        self._cancel_idle_release()  # PERF G3: dot moi -> giu mo hinh
+        self.job_thread = threading.Thread(target=self._run_job, args=_args, daemon=True)
+        self.job_thread.start()
+        self._speed_tick(force=True)  # P5: muc uu tien cua dot ap ngay tu dau
+        # Nut chinh tat ngay khi dot dang chay (khong doi event dau tien).
+        self._refresh_start_button()
+        self.set_status(self.t("status_scanning") + "".join(" · " + _n for _n in _range_notes[:1]))
+        if _range_spec:
+            from . import page_range as _PR
+
+            self.log(self.t("log_range", r=_PR.display(_PR.parse(_range_spec))))
+        for _n in _range_notes:
+            self.log("ⓘ " + _n)
+        self.log(
+            self.t(
+                "log_start",
+                n=len(self.files),
+                s=opts["src_lang"],
+                d=opts["dst_lang"],
+                sp=opts["specialty"],
+                e=opts["ocr_engine"],
+                c=self.t("log_careful_on") if opts["ocr_careful"] else "",
+            )
+        )
+
+    def _wire_translator_waits(self, tr=None):
+        """realfix D2: noi translator voi nut Dung (should_stop) va xoa lenh
+        Dung/Tam dung cu cua lan cho (resume_online_wait). Translator cu
+        khong co API -> bo qua, khong bao gio lam hong viec bat dau dot."""
+        tr = tr if tr is not None else self.translator
+        if tr is None:
+            return
+        try:
+            fn = getattr(tr, "resume_online_wait", None)
+            if callable(fn):
+                fn()
+        except Exception:
+            pass
+        try:
+            tr.should_stop = self._translator_should_stop
+        except Exception:
+            pass
+
+    def _translator_should_stop(self):
+        """Goi tu luong nen cua translator. Chi True khi user bam Dung (hoac
+        dong app) TRONG LUC dot dang chay: lenh Dung cua dot da xong khong duoc
+        cat ngang viec Xuat PDF giu bo cuc / nang cap offline chay sau do."""
+        if not self.job_stop.is_set():
+            return False
+        th = getattr(self, "job_thread", None)
+        return bool(th is not None and th.is_alive())
+
+    def _translator_call(self, name):
+        """Goi 1 API cat-ngang-lan-cho cua translator (B2); khong co / loi -> False."""
+        try:
+            fn = getattr(self.translator, name, None)
+            if callable(fn):
+                fn()
+                return True
+        except Exception as e:  # noqa: BLE001
+            try:
+                self.log("ⓘ translator." + name + ": " + _safe_err(e))
+            except Exception:
+                pass
+        return False
+
+    def _stop_job(self):
+        self.job_stop.set()
+        self._hide_pause_card()  # FIXE
+        self._vlm_call("cancel")  # OCRV: cat ngay request doc lai + tat llama-server
+        # realfix D2: lan cho Google dang chay (xac minh toi 600 s, mat mang,
+        # N3) ket thuc NGAY (<= 1 s) thay vi o ranh gioi doan ke tiep.
+        self._translator_call("stop_online_wait")
+        # Dang tam dung: nha co de luong thoat ngay (cong tam dung thay
+        # job_stop -> dung, KHONG goi dich vu).
+        self._user_pause.clear()
+        # Huy hen tu dich tiep: user da chu dong dung thi khong tu
+        # chay lai nua.
+        try:
+            self._cancel_auto_resume()
+        except Exception:
+            pass
+        # Nut "Tiep tuc dich" bat khi dot ket thuc (dich tiep tu cho dung).
+        self._job_paused = True
+        self.set_status(self.t("status_stopping"))
+        self._refresh_start_button()
+
+    # ------------------------------------------------------------------ tam dung / tiep tuc (final2)
+    def _install_pause_gate(self, tr=None):
+        """Boc translate_paragraph/prefetch_google cua translator (moi duong
+        goi dich vu cua dot dich + xuat PDF giu bo cuc deu qua 2 ham nay) bang
+        cong tam dung: dang tam dung thi CHO truoc khi goi - khong 1 request
+        nao di ra trong luc tam dung; doan dang goi do thi cho xong."""
+        tr = tr if tr is not None else self.translator
+        if tr is None or getattr(tr, "_sd_pause_gated", False):
+            return
+        for name in ("translate_paragraph", "prefetch_google"):
+            orig = getattr(tr, name, None)
+            if not callable(orig):
+                continue
+
+            def _gated(*a, _orig=orig, **k):
+                self._pause_gate()
+                return _orig(*a, **k)
+
+            try:
+                setattr(tr, name, _gated)
+            except Exception:
+                return
+        try:
+            tr._sd_pause_gated = True
+        except Exception:
+            pass
+
+    def _pause_gate(self):
+        """Goi tu luong nen truoc moi lan goi dich vu. Tam dung -> cho; bam
+        Dung trong luc tam dung -> JobStopped (khong goi dich vu nua).
+        realfix D2: da bam Dung (dot dang chay, goi tu CHINH luong dot) ->
+        JobStopped truoc moi request moi: sau Dung khong doan nao duoc gui di
+        nua (doan da dich nam trong bo nho dich, "Tiep tuc dich" lay lai)."""
+        if (
+            self.job_stop.is_set()
+            and threading.current_thread() is getattr(self, "job_thread", None)
+            and self._translator_should_stop()
+        ):
+            raise JobStopped()
+        if threading.current_thread() is not threading.main_thread():
+            # P5: diem an toan GIUA 2 khoi dich -> ap toc do da hen (so luong;
+            # khoi dang dich giu so luong cu). Khong doi ket qua.
+            try:
+                from . import perf_policy
+
+                perf_policy.checkpoint()
+            except Exception:  # noqa: BLE001
+                pass
+        if not self._user_pause.is_set():
+            return
+        if threading.current_thread() is threading.main_thread():
+            return  # khong bao gio treo giao dien
+        self.job_queue.put(("paused_idle", None))
+        while self._user_pause.is_set() and not self.job_stop.is_set():
+            time.sleep(0.05)
+        if self.job_stop.is_set():
+            raise JobStopped()
+
+    def _pause_job(self):
+        """Nut Tam dung: chi co tac dung khi dot dang chay."""
+        if not (self.job_thread and self.job_thread.is_alive()) or self._user_pause.is_set():
+            return False
+        self._user_pause.set()
+        # OCRV: dang doc lai 1 trang -> doc xong trang do roi tat llama-server;
+        # khong doc -> tat ngay (giai phong ~3,2 GB RAM trong luc tam dung).
+        self._vlm_call("request_pause")
+        # realfix D2: lan cho Google dang chay dung TAI CHO ngay (<= 1 s), luong
+        # dich giu nguyen doan dang do; "Tiep tuc dich" gui lai DUNG doan do.
+        self._translator_call("pause_online_wait")
+        try:
+            done = int(self.progress["value"])
+            total = int(self.progress["maximum"])
+        except (tk.TclError, ValueError):
+            done, total = 0, 0
+        self._paused_at = (done, total)
+        f = self._active_file
+        if f in self.files:
+            self.file_statuses[f] = FILE_STATUS_PAUSED
+            row = self._queue_rows.get(f)
+            if row is not None:
+                self._update_queue_row(f, row)
+        self._show_paused_status()
+        self._save_resume_state()
+        self._update_live_row()  # final3: dong trang dang do -> "Tam dung"
+        self.log(self.t("log_paused_saved", done=done, total=total or "?"))
+        self._refresh_start_button()
+        return True
+
+    def _show_paused_status(self):
+        done, total = self._paused_at or (0, 0)
+        msg = self.t("status_paused", done=done, total=total or "?")
+        # final2: dang tam dung -> bo "con khoang N phut" (dong ho dung) va
+        # do lai toc do tu luc tiep tuc (thoi gian tam dung khong tinh).
+        self._eta_state = None
+        try:
+            self.progress_label.config(text=msg)
+            if total:
+                self.batch_label.config(text=self.t("progress_pages", done=done, total=total))
+        except (tk.TclError, AttributeError):
+            pass
+        # FIXE (user 2026-11-26 22:27): goi y NGAN - dang tam dung co the doi che
+        # do dich (nut "Chế độ: …" ngay ben phai) roi bam Tiep tuc.
+        # Coord 22:52: the tam dung (3 radio + Tiep tuc) hien thi chinh no la goi y
+        # -> thanh trang thai chi con "Đã tạm dừng — trang x/y" (khong lap chu);
+        # khong hien duoc the thi thanh trang thai mang cau goi y.
+        if self._user_pause.is_set() and self._job_active():
+            self._show_pause_card(done, total)
+        _card = getattr(self, "_pause_card", None)
+        try:
+            _shown = _card is not None and _card.winfo_manager() != ""
+        except tk.TclError:
+            _shown = False
+        self.set_status(msg if _shown else msg + " · " + self.t("pause_mode_hint"))
+
+    def _resume_job(self):
+        """Nut Tiep tuc dich: (1) dot dang tam dung -> mo cong, luong dich
+        chay tiep DUNG cho cu (khong dich lai, khong bo trang); (2) khong co
+        dot chay nhung co dot do dang (Dung / tam dung roi tat app) -> chay
+        lai, trang da xong lay lai tu trang thai da luu, doan da dich lay tu
+        bo nho dich (TM) -> khong goi lai dich vu cho phan da xong."""
+        running = bool(self.job_thread and self.job_thread.is_alive())
+        if running:
+            if not self._user_pause.is_set():
+                # FIXC (G3c NEW-MINOR-1): dot dang chay, khong tam dung, nhung bo
+                # doc lai bi ngat mach / thieu RAM -> "Tiep tuc" chi bat lai Kỹ
+                # nhat (clear_pause), dot van chay binh thuong (khong dich lai,
+                # khong doi trang thai tam dung).
+                try:
+                    from . import ocr_vlm as _ov
+
+                    _dis = getattr(getattr(_ov, "MANAGER", None), "disabled", None)
+                except Exception:  # noqa: BLE001
+                    _dis = None
+                if _dis in ("circuit", "ram"):
+                    self._vlm_call("clear_pause")
+                    self.log(self.t("log_vlm_resumed"))
+                    self._refresh_start_button()
+                    return True
+                return False
+            # RANGE: dang Tam dung ma user sua o "Trang:" -> kiem truoc; sai thi bao
+            # va VAN tam dung; dung thi phan con lai dich theo khoang moi (trang da
+            # dich giu nguyen trong ban dich).
+            _rv = self._range_validate(list(getattr(self, "_job_files", None) or self.files))
+            if _rv is None:
+                return False
+            _new = _rv[0]
+            _old = getattr(self, "_job_range_spec", "") or ""
+            if _new != _old:
+                from . import page_range as _PR
+
+                self._job_range_spec = _new
+                if isinstance(getattr(self, "_job_opts", None), dict):
+                    self._job_opts["page_range"] = _new
+                if _new:
+                    self._job_ranged = True
+                _all = self.t("range_all")
+                self.log(self.t("log_range_changed", old=_PR.display(_PR.parse(_old)) if _old else _all,
+                                new=_PR.display(_PR.parse(_new)) if _new else _all))
+                self._range_set_box(_new)
+            done, total = self._paused_at or (0, 0)
+            self._user_pause.clear()
+            self._hide_pause_card()  # FIXE
+            self._vlm_call("clear_pause")  # OCRV: Tiep tuc -> bo doc lai duoc mo lai khi can
+            self._translator_call("resume_online_wait")  # realfix D2: gui lai DUNG doan dang do
+            f = self._active_file
+            if f in self.files and self.file_statuses.get(f) == FILE_STATUS_PAUSED:
+                self.file_statuses[f] = FILE_STATUS_TRANSLATING
+                row = self._queue_rows.get(f)
+                if row is not None:
+                    self._update_queue_row(f, row)
+            self.set_status(self.t("status_resumed", done=done, total=total or "?"))
+            self.log(self.t("log_resumed", done=done, total=total or "?"))
+            self._paused_at = None
+            self._update_live_row()  # final3: dong trang dang do -> "Dang dich"
+            self._refresh_start_button()
+            return True
+        if not self._can_resume():
+            return False
+        st = self._resume_state
+        if not st and self._job_paused:
+            st = self._snapshot_state()
+        self._start_job(from_state=st)
+        return True
+
+
+    # ------------------------------------------------------------------ (D) tu dich tiep sau khoi dong lai
+    # app/auto_resume.py: dang ky HKCU\...\Run (--resume) khi con dot DANG CHAY;
+    # lan dang nhap sau: mo thu nho, dem nguoc 60 s (Huy duoc), dich tiep dung cho.
+    _AR_CHECKPOINT_MIN_S = 10.0
+
+    def _ar_flag(self):
+        """True = dot dang chay that (khong Tam dung/Dung) hoac dang hen dich lai do
+        loi Google / dang dem nguoc -> neu mat dien bay gio thi lan sau tu dich tiep."""
+        try:
+            th = self.job_thread
+            running = bool(th and th.is_alive()) and not self.job_stop.is_set() and not self._user_pause.is_set()
+            pending = (getattr(self, "_auto_resume_after_id", None) is not None
+                       and getattr(self, "_auto_resume_action", None) == "job")
+            counting = getattr(self, "_ar_count_id", None) is not None
+            return bool(running or pending or counting)
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _ar_boot_fields(self):
+        b = getattr(self, "_ar_boot_info", None) or {}
+        return {k: b[k] for k in ("ar_boots", "ar_boot_done") if k in b}
+
+    def _ar_want(self):
+        """None = khong dung toi dang ky (cai dat chua doc duoc / chua san sang)."""
+        if not getattr(self, "_ar_ready", False):
+            return None
+        if getattr(self, "_settings_locked", False) or self.settings.get("_settings_unreadable"):
+            return None  # khong biet lua chon cua user -> giu nguyen nhu dang co
+        if not self.settings.get("auto_resume_reboot", True):
+            return False
+        if getattr(self, "_ar_session_end", False):
+            return True
+        return self._ar_flag()
+
+    def _ar_sync(self):
+        """Dang ky / go HKCU Run theo trang thai THAT (chi goi registry khi doi)."""
+        try:
+            want = self._ar_want()
+            if want is None or want == getattr(self, "_ar_reg", None):
+                return
+            from . import auto_resume as _ar
+
+            self._ar_reg = want
+            if want:
+                ok = _ar.register()
+                if not ok and _ar.available() and not getattr(self, "_ar_warned", False):
+                    self._ar_warned = True
+                    self.log("ⓘ " + self.t("ar_reg_failed"))
+            else:
+                _ar.unregister()
+                _ar.mark_state(config.BASE_DIR, False)
+        except Exception:  # noqa: BLE001 - khong bao gio vo vong lap giao dien
+            pass
+
+    def _ar_checkpoint(self, force=False):
+        """Ghi paused_job.json DINH KY khi dot dang chay (khong doi self._resume_state
+        -> nut Tiep tuc khong doi trong phien). Mat dien giua trang -> lan sau tiep
+        tu trang xong cuoi (doan da dich lay tu bo nho dich)."""
+        try:
+            if not self.settings.get("auto_resume_reboot", True):
+                return False
+            if not self._ar_flag():
+                return False
+            now = time.monotonic()
+            last = getattr(self, "_ar_ck_last", None)
+            gap = max(self._AR_CHECKPOINT_MIN_S, 20.0 * getattr(self, "_ar_ck_cost", 0.0))
+            try:
+                _key = (id(self.job_thread), int(self.progress["value"]))
+            except (tk.TclError, ValueError):
+                _key = None
+            # Moi trang XONG (so trang doi) -> ghi ngay; ngoai ra toi da 1 lan / gap giay.
+            if not force and _key == getattr(self, "_ar_ck_key", None) and last is not None and now - last < gap:
+                return False
+            self._ar_ck_key = _key
+            from . import auto_resume as _ar
+
+            t0 = time.monotonic()
+            ok = _ar.write_state(config.BASE_DIR, self._snapshot_state())
+            self._ar_ck_cost = time.monotonic() - t0
+            self._ar_ck_last = now
+            return ok
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _ar_session_ending(self):
+        """Windows sap tat may / khoi dong lai: luu tien do (co tu dich tiep) + giu dang ky."""
+        try:
+            running = bool(self.job_thread and self.job_thread.is_alive()) and not self.job_stop.is_set()
+            if not running or self._user_pause.is_set() or not self.settings.get("auto_resume_reboot", True):
+                return
+            self._ar_session_end = True
+            from . import auto_resume as _ar
+
+            _ar.write_state(config.BASE_DIR, self._snapshot_state())
+            if getattr(self, "_ar_ready", False) and not (
+                    getattr(self, "_settings_locked", False) or self.settings.get("_settings_unreadable")):
+                self._ar_reg = _ar.register() or None
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _build_ar_card(self, parent):
+        """The dem nguoc (cung cho voi the tam dung, chi 1 hang): cau + 2 nut."""
+        card = ttk.Frame(parent)
+        self._ar_card_msg = _UserLabel(card, text="", style="Heading.TLabel", justify="left")
+        self._ar_card_msg.pack(side="left", fill="x", expand=True, padx=(2, 8))
+        self.btn_ar_cancel = ttk.Button(card, text=self.t("btn_ar_cancel"), command=self._ar_cancel)
+        self.btn_ar_cancel.pack(side="right", padx=2)
+        self.btn_ar_now = ttk.Button(card, text=self.t("btn_ar_now"), command=self._ar_fire,
+                                     style="Resume.TButton", padding=(10, 1))
+        self.btn_ar_now.pack(side="right", padx=2)
+        card.bind("<Configure>", lambda _e: card.winfo_width() > 100 and self._ar_card_msg.configure(
+            wraplength=max(160, card.winfo_width() - self.btn_ar_now.winfo_reqwidth()
+                           - self.btn_ar_cancel.winfo_reqwidth() - 30)), add="+")
+        return card
+
+    def _build_packwait_card(self, parent):
+        """FIXI-P (G3h H-2): the 'cho tai bo dich offline' (an mac dinh) - trang
+        dich o che do (3) con doan chua dich vi THIEU bo offline: KHONG hen gio
+        tu dich tiep (khong co duong nao dich duoc, Google bi cam), noi that +
+        nut Tai bo dich offline (mo Cai dat > Dich offline). Tai xong -> tu dich
+        tiep (chi offline). Cung cho voi the N3/tam dung (thay dong tien do)."""
+        card = ttk.Frame(parent)
+        self._packwait_msg = _UserLabel(card, text="", style="Warn.TLabel", justify="left")
+        self._packwait_msg.pack(side="left", fill="x", expand=True, padx=(4, 8))
+        self.btn_packwait_get = ttk.Button(card, text=self.t("btn_lookup_get_offline"),
+                                           command=self._goto_offline_settings, style="Resume.TButton",
+                                           padding=(10, 1))
+        self.btn_packwait_get.pack(side="right", padx=2)
+        card.bind("<Configure>", lambda _e: card.winfo_width() > 100 and self._packwait_msg.configure(
+            wraplength=max(160, card.winfo_width() - self.btn_packwait_get.winfo_reqwidth() - 30)), add="+")
+        return card
+
+    def _offline_bound_page(self, p):
+        """Trang chi duoc dich OFFLINE: FIXM - CHI khi DANG o che do (3) (doi sang
+        (1)/(2) -> trang chua dich / that bai dich online binh thuong)."""
+        return _translate_mode_of(self) == "offline_only"
+
+    def _packwait_what(self, missing):
+        try:
+            if isinstance(missing, list) and missing:
+                return ", ".join(dict.fromkeys(self._ms_name(it, short=True) for it in missing))
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            _s = code_of(self.src_combo.get())
+            if _s == "auto":
+                _s = self._job_src_guess()  # FIXJ-P (M-1): khong bao gio hien "auto→vi"
+            if _s == "auto" or not (isinstance(_s, str) and _LANG_CODE_RE.match(_s)):
+                return code_of(self.dst_combo.get())
+            return f"{_s}→{code_of(self.dst_combo.get())}"
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _packwait_check(self, trust_flags=True):
+        """Cuoi dot con trang loi: trang loi chi dich offline duoc + THIEU bo
+        offline -> hien the cho tai bo. Tra True khi MOI trang loi deu nhu vay
+        (nguoi goi KHONG hen 'Se tu dich tiep luc ...' - khong co duong nao dich
+        duoc); False khi khong ap dung / con trang khac dich duoc (van hen)."""
+        # FIXI-P2: + trang Office con doan giu goc (failed_paras) - file Office khong
+        # dat translate_error khi chi 1 phan doan loi.
+        failed = [p for p in self.pages if p.get("translate_error")
+                  or (p.get("office") and int(p.get("failed_paras") or 0) > 0)]
+        bound = [p for p in failed if self._offline_bound_page(p)]
+        if not bound:
+            return False
+        try:
+            missing = self._ms_missing_for_job()
+        except Exception:  # noqa: BLE001
+            missing = None
+        # FIXK-P (G3j F11): MO LAI app (trust_flags=False, tu _packwait_restore) -> chi tin
+        # bo offline THAT hien co (model_store): biet chac da du bo (missing == []) ->
+        # KHONG hien the cho du trang luu co co offline_missing CU (bo da tai sau do) -
+        # nut Tiep tuc dich offline. Khong kiem duoc (None) moi dua vao co da luu.
+        # Cuoi dot DANG CHAY (trust_flags=True): co offline_missing vua xay ra trong dot
+        # (engine bao thieu bo) van tinh nhu cu.
+        if not trust_flags and missing == []:
+            return False
+        _flags = any(p.get("offline_missing") for p in bound) and (trust_flags or missing is None)
+        if not (missing or _flags):
+            return False
+        what = self._packwait_what(missing)
+        n = len(bound)
+        self._packwait_active = True
+        self._packwait_n = n
+        self.after_idle(self._refresh_run_buttons)
+        try:
+            self._packwait_msg.configure(text=self.t("packwait_card_msg", what=what, n=n))
+            card = self._packwait_card
+            if not card.winfo_manager():
+                _pr = getattr(self, "_progress_row", None)
+                if _pr is not None and _pr.winfo_manager():
+                    _pr.pack_forget()
+                card.pack(fill="x", padx=6, pady=(0, 2), before=self._run_row2)
+        except (tk.TclError, AttributeError):
+            pass
+        if len(bound) == len(failed):
+            self.log("⚠ " + self.t("log_wait_offline_pack", what=what, n=n))
+            self.set_status(self.t("status_wait_offline_pack", what=what, n=n))
+            return True
+        self.log("⚠ " + self.t("log_packwait_partial", what=what, n=n))
+        return False
+
+    def _hide_packwait_card(self):
+        self._packwait_active = False
+        try:
+            self.after_idle(self._refresh_run_buttons)
+        except (tk.TclError, AttributeError):
+            pass
+        card = getattr(self, "_packwait_card", None)
+        try:
+            if card is not None and card.winfo_manager():
+                card.pack_forget()
+                _pr = getattr(self, "_progress_row", None)
+                if _pr is not None and not _pr.winfo_manager():
+                    _pr.pack(fill="x", padx=8, pady=(0, 1), before=self._run_row2)
+        except tk.TclError:
+            pass
+
+    def _review_packwait(self):
+        """FIXJ-P3: sau Ap dung / Chay lai OCR trong o soat (ngoai dot dich): con trang
+        (che do (3)) giu chu vi THIEU bo offline -> hien the "cần tải bộ dịch offline" + nut
+        Tai (cung the FIXI-P H-2; tai xong tu dich tiep, chi offline). Tra True khi the hien."""
+        try:
+            if self.job_thread and self.job_thread.is_alive():
+                return False
+            idx = {i for i, p in enumerate(self.pages) if p.get("offline_missing") and self._offline_bound_page(p)}
+            if not idx:
+                return False
+            shown = bool(self._packwait_check())
+            if shown:
+                # tai xong bo -> dich lai DUNG cac trang nay (giu chu user da sua), chi offline
+                self._packwait_review_idx = set(getattr(self, "_packwait_review_idx", None) or ()) | idx
+            return shown
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _packwait_on_pack_ready(self):
+        """Vua tai xong 1 bo offline: dang cho bo + cap cua dot da du -> tu dich
+        tiep (che do (3): chi offline). Con thieu -> giu the."""
+        if not getattr(self, "_packwait_active", False):
+            return False
+        try:
+            missing = self._ms_missing_for_job()
+        except Exception:  # noqa: BLE001
+            missing = None
+        # FIXJ-P (M-1): "unroutable" (kho khong biet cap nay) khong phai "con thieu bo"
+        # -> thu dich tiep (che do (3): chi offline - vo hai); lai thieu -> the hien lai.
+        if missing and missing != "unroutable":
+            return False
+        self._hide_packwait_card()
+        self.log("✓ " + self.t("log_packwait_resume"))
+        # FIXJ-P3: the hien tu o soat (Ap dung / Chay lai OCR, ngoai dot dich, khong co tien
+        # do dang do) -> dich lai DUNG cac trang do tu chu user da sua (theo che do hien tai;
+        # (3): chi offline/TM). Truoc day _start_job(resume=True) doc lai file goc -> mat chu da sua.
+        _rv = sorted(getattr(self, "_packwait_review_idx", None) or ())
+        self._packwait_review_idx = set()
+        _busy = bool(self.job_thread and self.job_thread.is_alive())
+        _has_state = False
+        try:
+            _has_state = os.path.exists(self._resume_state_path())
+        except Exception:  # noqa: BLE001
+            _has_state = True
+        if _rv and not _busy and not _has_state:
+            self._review_retry_offline(_rv)
+            return True
+        if self.files and not _busy:
+            self._start_job(resume=True)
+        return True
+
+    def _review_retry_offline(self, idxs):
+        """FIXJ-P3: dich lai (luong nen) cac trang o soat con giu chu vi thieu bo offline."""
+        opts = self._current_options()  # doc combo Tk tren LUONG GIAO DIEN
+
+        def _run():
+            for idx in idxs:
+                try:
+                    if not (0 <= idx < len(self.pages)) or not self._offline_bound_page(self.pages[idx]):
+                        continue
+                    self._translate_page(idx, opts=opts)
+                    self.job_queue.put(("log", self.t("log_retrans_done", n=idx + 1)))
+                    self.job_queue.put(("page", None))
+                except Exception as e:  # noqa: BLE001
+                    self.job_queue.put(("log", self.t("log_retrans_error", n=idx + 1, e=_safe_err(e))))
+                self.job_queue.put(("reapply_done", idx))
+
+        threading.Thread(target=_run, daemon=True, name="sachdich-review-offline").start()
+
+    def _ar_show_card(self):
+        card = getattr(self, "_ar_card", None)
+        if card is None:
+            return
+        try:
+            self._hide_pause_card()
+            _pr = getattr(self, "_progress_row", None)
+            if _pr is not None and _pr.winfo_manager():
+                _pr.pack_forget()
+            if not card.winfo_manager():
+                card.pack(fill="x", padx=6, pady=(0, 2), before=self._run_row2)
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _ar_hide_card(self):
+        card = getattr(self, "_ar_card", None)
+        try:
+            if card is not None and card.winfo_manager():
+                card.pack_forget()
+                _pr = getattr(self, "_progress_row", None)
+                if _pr is not None and not _pr.winfo_manager():
+                    _pr.pack(fill="x", padx=8, pady=(0, 1), before=self._run_row2)
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _ar_title(self, left=None):
+        try:
+            base = getattr(self, "_ar_base_title", None)
+            if base is None:
+                base = self._ar_base_title = self.title()
+            self.title(base if left is None else self.t("ar_title", n=left))
+        except tk.TclError:
+            pass
+
+    def _ar_boot(self, plan):
+        """Lan mo --resume (main): -> "exit" (khong co gi, dong im) | "countdown" | "show"."""
+        from . import auto_resume as _ar
+
+        plan = dict(plan or {})
+        self._ar_boot_info = {"ar_boots": int(plan.get("boots") or 0)}
+        st = getattr(self, "_resume_state", None) or {}
+        if "ar_boot_done" in st:
+            self._ar_boot_info["ar_boot_done"] = st.get("ar_boot_done")
+        if getattr(self, "_settings_locked", False) or self.settings.get("_settings_unreadable"):
+            # khong biet che do dich user chon -> KHONG tu dich (ke ca offline), giu dang ky
+            self._ar_notice(self.t("ar_locked"))
+            return "show"
+        if not self.settings.get("auto_resume_reboot", True) or plan.get("kind") == "exit":
+            _ar.unregister()
+            _ar.mark_state(config.BASE_DIR, False)
+            return "exit"
+        kind = plan.get("kind")
+        if kind == "countdown" and not st:
+            kind = "missing"  # tep nguon mat sau preflight / doc lai hong
+        if kind != "countdown":
+            _ar.unregister()
+            _ar.mark_state(config.BASE_DIR, False)
+            names = ", ".join(os.path.basename(f) for f in plan.get("missing") or []) or "?"
+            msg = {"corrupt": self.t("ar_corrupt"), "loop": self.t("ar_loop", n=plan.get("boots") or 0)}.get(
+                kind, self.t("ar_missing", names=names))
+            self._ar_notice(msg)
+            return "show"
+        if plan.get("missing"):
+            names = ", ".join(os.path.basename(f) for f in plan["missing"])
+            self.log("⚠ " + self.t("ar_missing_some", names=names))
+        try:
+            self.iconify()  # mo thu nho: khong chen ngang user vua dang nhap
+        except tk.TclError:
+            pass
+        self._ar_start_countdown()
+        return "countdown"
+
+    def _ar_notice(self, msg):
+        """Bao ro (khong im lang): nhat ky + thanh trang thai, cua so mo binh thuong."""
+        try:
+            self.log("⚠ " + msg)
+            self.set_status(msg)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _ar_start_countdown(self, seconds=None):
+        from . import auto_resume as _ar
+
+        self._ar_stop_countdown()
+        self._ar_left = int(_ar.COUNTDOWN_S if seconds is None else seconds)
+        self._ar_show_card()
+        self._ar_render()
+        self._ar_count_id = self.after(1000, self._ar_count_tick)
+        try:
+            self.log(self.t("ar_log_countdown", n=self._ar_left))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _ar_render(self):
+        try:
+            self._ar_card_msg.configure(text=self.t("ar_countdown", n=self._ar_left))
+            self.set_status(self.t("ar_countdown", n=self._ar_left))
+        except (tk.TclError, AttributeError):
+            pass
+        self._ar_title(self._ar_left)
+
+    def _ar_count_tick(self):
+        self._ar_count_id = None
+        self._ar_left = int(getattr(self, "_ar_left", 0)) - 1
+        if self._ar_left <= 0:
+            self._ar_fire()
+            return
+        self._ar_render()
+        self._ar_count_id = self.after(1000, self._ar_count_tick)
+
+    def _ar_stop_countdown(self):
+        aid = getattr(self, "_ar_count_id", None)
+        self._ar_count_id = None
+        if aid is not None:
+            try:
+                self.after_cancel(aid)
+            except Exception:  # noqa: BLE001
+                pass
+        if getattr(self, "_ar_base_title", None) is not None:
+            self._ar_title(None)
+        self._ar_hide_card()
+
+    def _ar_cancel(self):
+        """User bam Huy: khong tu dich nua, tien do VAN GIU (Tiep tuc dich bang tay)."""
+        from . import auto_resume as _ar
+
+        was = getattr(self, "_ar_count_id", None) is not None
+        self._ar_stop_countdown()
+        _ar.mark_state(config.BASE_DIR, False)
+        if isinstance(getattr(self, "_resume_state", None), dict):
+            self._resume_state["auto_resume"] = False
+        if getattr(self, "_ar_ready", False):
+            _ar.unregister()
+            self._ar_reg = False
+        if was:
+            self._show_pause_card()
+            msg = self.t("ar_cancelled")
+            self.log(msg)
+            self.set_status(msg)
+
+    def _ar_fire(self):
+        """Het dem nguoc / bam Dich tiep ngay: kiem lai roi Tiep tuc DUNG CHO."""
+        self._ar_stop_countdown()
+        if getattr(self, "_settings_locked", False) or self.settings.get("_settings_unreadable"):
+            self._ar_notice(self.t("ar_locked"))
+            return False
+        if self.job_thread and self.job_thread.is_alive():
+            return False  # user da bat dot khac
+        st = getattr(self, "_resume_state", None) or {}
+        try:
+            active = st.get("active") or (st.get("files") or ["?"])[0]
+            self.log(self.t("ar_started", name=os.path.basename(str(active)), done=int(st.get("done") or 0),
+                            total=int(st.get("total") or 0) or "?"))
+        except Exception:  # noqa: BLE001
+            pass
+        # FIXF-P (G3e-M5): dot tu dich tiep (khong ai ngoi may) -> PDF can mat
+        # khau KHONG hoi (khong ai tra loi), bo rieng file do + bao cuoi dot.
+        self._ar_unattended = True
+        ok = bool(self._resume_job())
+        if not ok:
+            self._ar_unattended = False
+            self._show_pause_card()
+        return ok
+
+    # -- luu / doc dot tam dung -----------------------------------------
+    @staticmethod
+    def _resume_state_path():
+        return os.path.join(config.BASE_DIR, "paused_job.json")
+
+    def _snapshot_state(self):
+        try:
+            done = int(self.progress["value"])
+            total = int(self.progress["maximum"])
+        except (tk.TclError, ValueError):
+            done, total = 0, 0
+        opts = getattr(self, "_job_opts", None) or self._current_options()
+        return {
+            "version": 1,
+            "files": list(getattr(self, "_job_files", None) or self.files),
+            "opts": {k: v for k, v in opts.items() if isinstance(v, (str, int, float, bool, list, dict))
+                     or v is None},
+            "pages": [dict(p) for p in list(self.pages)],
+            "done": done,
+            "total": total,
+            "active": self._active_file,
+            "ts": time.time(),
+            # (D) tu dich tiep: True = dot bi NGAT khi dang chay (khong phai user
+            # Tam dung/Dung) -> lan dang nhap sau duoc tu dich tiep.
+            "auto_resume": self._ar_flag(),
+            **self._ar_boot_fields(),
+        }
+
+    def _save_resume_state(self):
+        """Ghi dot dang do ra dia (tat app / mat dien van dich tiep duoc).
+        Ghi file tam roi doi ten (khong bao gio de file hong nua chung)."""
+        st = self._snapshot_state()
+        self._resume_state = st
+        path = self._resume_state_path()
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(st, fh, ensure_ascii=False, default=str)
+            os.replace(tmp, path)
+        except Exception as e:  # noqa: BLE001 - luu loi khong duoc vo dot dich
+            try:
+                self.log(self.t("log_error", e=_safe_err(e)))
+            except Exception:
+                pass
+        return st
+
+    def _clear_resume_state(self):
+        self._resume_state = None
+        try:
+            os.remove(self._resume_state_path())
+        except OSError:
+            pass
+
+    def _load_resume_state(self):
+        """Mo app: con dot tam dung tu lan truoc -> dua file vao hang doi,
+        bat nut 'Tiep tuc dich' + bao ro tren thanh trang thai."""
+        path = self._resume_state_path()
+        try:
+            with open(path, encoding="utf-8") as fh:
+                st = json.load(fh)
+        except (OSError, ValueError):
+            return None
+        # FIXK-P (G3j F9/F10): du lieu tam dung HONG (sai kieu: pages la chuoi, phan tu
+        # la, files la chuoi, lang rac...) -> lam sach, bao ro 1 lan; phan hong bo qua
+        # (trang do dich lai tu dau), khong crash nut Tiep tuc, khong hien nhan rac.
+        st, _bad = App._sanitize_resume_state(st)
+        if st is None:
+            self._resume_corrupt_notice(path, rename=True)
+            return None
+        if _bad:
+            self._resume_corrupt_notice(path)
+        files = [f for f in st.get("files", []) if isinstance(f, str) and os.path.isfile(f)]
+        if not files:
+            self._clear_resume_state()
+            return None
+        st["files"] = files
+        self._resume_state = st
+        new = [f for f in files if f not in self.files]
+        if new:
+            try:
+                self.add_paths(new)
+            except Exception:
+                self.files.extend(new)
+        for f in files:
+            if self.file_statuses.get(f) in (None, FILE_STATUS_PENDING):
+                self.file_statuses[f] = FILE_STATUS_PAUSED
+        done, total = int(st.get("done") or 0), int(st.get("total") or 0)
+        active = st.get("active") if st.get("active") in files else files[0]
+        # RANGE: o "Trang:" hien khoang cua dot dang do (Tiep tuc = dung khoang do).
+        _rspec = str((st.get("opts") or {}).get("page_range") or "")
+        self._range_set_box(_rspec)
+        self._range_from_state = self._range_box_text()
+        if _rspec:
+            self._job_range_spec = _rspec
+        try:
+            self._job_key = self._range_job_key(st.get("opts") or {})
+            self._job_ranged = bool(_rspec)
+        except Exception:  # noqa: BLE001
+            pass
+        self._refresh_file_list()
+        # final3: mo lai phan mem -> bang trang hien lai cac trang DA XONG cua
+        # dot tam dung + dong trang dang do ("Tam dung"), Ban goc/Ban dich hien
+        # trang xong moi nhat (truoc day bang trong + chu "hay them file").
+        try:
+            _shown = []
+            for _p in st.get("pages") or []:
+                if isinstance(_p, dict) and _p.get("source") in files:
+                    _q = dict(_p)
+                    _q["page_no"] = len(_shown)
+                    _shown.append(_q)
+            if not self.pages:
+                self.pages = _shown
+            _mine = sum(1 for _p in self.pages if _p.get("source") == active)
+            try:
+                _n_active = pdf_page_count(active) if active.lower().endswith(".pdf") else 1
+            except Exception:
+                _n_active = None
+            self._live_page = (active, _mine, _n_active, "translating") if (not total or done < total) else None
+            if _n_active and _rspec:
+                # RANGE: bo dem theo so trang trong khoang (+ trang da xong)
+                from . import page_range as _PR
+
+                try:
+                    _sel = _PR.from_spec(_rspec, _n_active) or set()
+                except _PR.RangeError:
+                    _sel = set()
+                _sel |= {_p.get("page_in_file") for _p in self.pages if _p.get("source") == active
+                         and isinstance(_p.get("page_in_file"), int)}
+                _n_active = len(_sel) or _n_active
+            if _n_active:
+                # dong hang doi hien lai bo dem "1/2" + thanh rieng nhu luc tam dung
+                self._file_progress[active] = (_mine, _n_active)
+                self._refresh_file_list()
+            self._user_page_pick = None
+            self._refresh_tree()
+        except (tk.TclError, AttributeError, TypeError, ValueError):
+            pass
+        try:
+            if total:
+                self.progress.configure(mode="determinate", maximum=total)
+                self.progress["value"] = done
+            msg = self.t("resume_saved_status", name=os.path.basename(active), done=done, total=total or "?")
+            self.progress_label.config(text=msg)
+            self.set_status(msg)
+        except tk.TclError:
+            pass
+        self._refresh_start_button()
+        # FIXE (user 22:44): mo lai app con dot tam dung -> the tam dung voi 3
+        # lua chon che do (danh dau che do da luu) + nut Tiep tuc dich.
+        self._show_pause_card(done, total)
+        self._packwait_restore(st)  # FIXJ-P2 (RS2)
+        return st
+
+    def _packwait_restore(self, st):
+        """FIXJ-P2 (G3i RS2): mo lai app / nap dot dang do -> SUY RA lai the 'cho tai
+        bo dich offline' tu chinh du lieu da luu (khong luu co rieng): dot da di HET
+        cac trang (done >= total) + con trang loi chi dich offline duoc (che do
+        (3)) + may THIEU bo cho cap ngon ngu THAT (page['lang']) -> hien the +
+        trang thai noi that (thay the tam dung); tai bo xong -> tu dich tiep (chi
+        offline). Khong du dieu kien -> giu the tam dung nhu cu. Khong bao gio raise."""
+        try:
+            done, total = int(st.get("done") or 0), int(st.get("total") or 0)
+            if not total or done < total:
+                return False  # dot dung giua chung -> the tam dung (Tiep tuc) la dung
+            if not self._packwait_check(trust_flags=False):  # FIXK-P F11: bo offline THAT
+                return False
+            self._hide_pause_card()
+            # _hide_pause_card dat lai hang tien do -> the cho bo da thay cho no
+            # (nhu _packwait_check): an lai, khong chong 2 hang (ui_audit 02t, 125%).
+            try:
+                _pr = getattr(self, "_progress_row", None)
+                if _pr is not None and _pr.winfo_manager() and self._packwait_card.winfo_manager():
+                    _pr.pack_forget()
+            except (tk.TclError, AttributeError):
+                pass
+            for p in self.pages:
+                src = p.get("source")
+                if src in self.files and (p.get("translate_error") or int(p.get("failed_paras") or 0) > 0) \
+                        and self.file_statuses.get(src) == FILE_STATUS_PAUSED:
+                    self.file_statuses[src] = FILE_STATUS_WARNING
+            try:
+                self._refresh_file_list()
+                self.progress_label.config(text=self.status_var.get())
+            except (tk.TclError, AttributeError):
+                pass
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    @staticmethod
+    def _sanitize_resume_state(st):
+        """FIXK-P (G3j F9/F10): (ban sach, co_hong). Khong phai dict -> (None, True).
+        files / pages / opts sai kieu, trang khong phai dict, lang / source / so
+        trang rac -> bo phan do (trang bi bo = dich lai). Khong bao gio raise."""
+        if not isinstance(st, dict):
+            return None, True
+        bad = False
+        st = dict(st)
+        f = st.get("files", [])
+        if not isinstance(f, list):
+            st["files"], bad = [], True
+        else:
+            ok = [x for x in f if isinstance(x, str) and x.strip()]
+            bad = bad or len(ok) != len(f)
+            st["files"] = ok
+        pg = st.get("pages", [])
+        if not isinstance(pg, list):
+            st["pages"], bad = [], True
+        else:
+            keep = []
+            for p in pg:
+                if not isinstance(p, dict) or not isinstance(p.get("source"), str):
+                    bad = True
+                    continue
+                q = dict(p)
+                lg = q.get("lang")
+                if lg is not None and not (isinstance(lg, str) and _LANG_CODE_RE.match(lg)):
+                    q.pop("lang", None)
+                    bad = True
+                pif = q.get("page_in_file")
+                if pif is not None and not (isinstance(pif, int) and not isinstance(pif, bool) and pif >= 0):
+                    q.pop("page_in_file", None)
+                    bad = True
+                for k in ("orig", "trans"):
+                    if q.get(k) is not None and not isinstance(q.get(k), str):
+                        q[k] = ""
+                        bad = True
+                if not isinstance(q.get("warnings", []), list):
+                    q["warnings"] = []
+                    bad = True
+                keep.append(q)
+            st["pages"] = keep
+        if not isinstance(st.get("opts", {}), dict):
+            st["opts"], bad = {}, True
+        for k in ("done", "total"):
+            v = st.get(k)
+            if v is not None and not (isinstance(v, int) and not isinstance(v, bool) and v >= 0):
+                try:
+                    st[k] = max(0, int(v))
+                except (TypeError, ValueError):
+                    st[k] = 0
+                bad = True
+        a = st.get("active")
+        if a is not None and not isinstance(a, str):
+            st.pop("active", None)
+            bad = True
+        return st, bad
+
+    def _resume_corrupt_notice(self, path, rename=False):
+        """Bao ro (1 lan / phien) du lieu tam dung hong; khong doc duoc gi -> doi ten
+        file sang .corrupt-<gio> (khong xoa) de Bat dau lai sach."""
+        if rename:
+            try:
+                q = path + ".corrupt-" + time.strftime("%Y%m%d-%H%M%S")
+                os.replace(path, q)
+            except OSError:
+                pass
+        if getattr(self, "_resume_corrupt_told", False):
+            return
+        self._resume_corrupt_told = True
+        msg = self.t("paused_state_corrupt")
+        try:
+            self.log("⚠ " + msg)
+            self.set_status(msg)
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    def _restorable_pages(state):
+        """{duong_dan: [trang da XONG lien tiep tu dau file]} tu trang thai da
+        luu - trang loi/dang do thi dich lai (doan da dich lay tu TM).
+        FIXK-P (G3j F9): pages / phan tu sai kieu -> bo qua (khong AttributeError)."""
+        out = {}
+        stopped = set()
+        _pages = (state or {}).get("pages", []) if isinstance(state, dict) else []
+        if not isinstance(_pages, list):
+            _pages = []
+        for p in _pages:
+            if not isinstance(p, dict):
+                continue
+            src = p.get("source")
+            if not isinstance(src, str):
+                continue
+            if not src or src in stopped:
+                continue
+            ok = page_status_key(p) in (FILE_STATUS_DONE, FILE_STATUS_WARNING) and not p.get(
+                "translate_error"
+            ) and not p.get("ocr_error")
+            # RANGE: dot theo khoang khong bat dau tu trang 1 -> chi can so trang
+            # TANG dan (truoc day bat buoc 0,1,2...; dot 'Tat ca' van y nhu cu).
+            _prev = out.get(src) or []
+            _pg = p.get("page_in_file")
+            if _pg is None:  # FIXM: trang Office/anh luu page_in_file=None -> vi tri thu tu
+                _pg = len(_prev)
+            _last = _prev[-1].get("page_in_file", len(_prev) - 1) if _prev else -1
+            if ok and isinstance(_pg, int) and _pg > _last:
+                out.setdefault(src, []).append(p)
+            else:
+                stopped.add(src)
+        return out
+
+    # ------------------------------------------------------------------ tu dich tiep (v1.6.6)
+    def _auto_resume_delay_s(self):
+        """Thoi gian cho truoc khi tu dich tiep: uu tien cho het
+        cooldown cua provider (Google 600s
+        quota ngay) - dich lai som chi bi chan tiep. Khong co
+        cooldown (vd: mat mang) thi thu lai sau 60s, tang dan toi
+        600s neu nhieu lan lien tiep khong tien trien."""
+        try:
+            _rems = []
+            for _p in ("google", "argos"):
+                if self.translator.cooldown.is_blocked(_p):
+                    _rems.append(self.translator.cooldown.remaining(_p))
+            if _rems:
+                return max(5, int(min(_rems)))
+        except Exception:
+            pass
+        return min(60 * (2 ** min(self._auto_resume_attempts, 3)), 600)
+
+    def _schedule_auto_resume(self, action, failed_count):
+        """Hen gio tu chay lai viec dang do (action 'job' = dich tiep
+        dot, 'layout' = xuat lai PDF giu bo cuc). Trang thai luon hien
+        ro se tu lam tiep luc may - user bam Dung de huy."""
+        if not failed_count:
+            return
+        # Tien trien so voi lan hen truoc (so loi giam) -> reset backoff.
+        if failed_count < getattr(self, "_auto_resume_failures_before", 0):
+            self._auto_resume_attempts = 0
+        self._auto_resume_failures_before = failed_count
+        _delay = self._auto_resume_delay_s()
+        self._cancel_auto_resume()
+        self._auto_resume_action = action
+        self._auto_resume_at = time.time() + _delay
+        self._auto_resume_after_id = self.after(int(_delay * 1000), self._auto_resume_tick)
+        self._refresh_run_buttons()  # final2: Dung bat de huy hen
+        _when = _fmt_local_hhmm(self._auto_resume_at) or "--:--"
+        try:
+            self.set_status(self.t("status_auto_resume", time=_when))
+        except Exception:
+            pass
+        try:
+            self.log(self.t("log_auto_resume", time=_when, n=failed_count))
+        except Exception:
+            pass
+
+    def _offline_upgradable_pages(self):
+        """FIXC (G3c NEW-MAJOR-1): so trang co doan dich offline DUOC TU NANG
+        CAP len Google - trang dich o che do (3) \"Chi dich offline\"
+        (offline_only_mode) KHONG dem: giu nguyen ban offline, chi dich lai khi user
+        BAM RO RANG dich lai file do."""
+        # FIXN (G3l M-2): file co trang (3) -> ca file ghi "offline_only", khong tu nang cap
+        # (khong hen, khong hua) - user bam Dich lai neu muon ban Google.
+        m3 = _mode3_sources(self.pages)
+        return sum(1 for p in self.pages if p.get("offline") and not p.get("offline_only_mode")
+                   and p.get("source") not in m3)
+
+    def _schedule_offline_upgrade(self, action, n):
+        """Do trung thuc (v1.6.6): con khoi/trang dich OFFLINE thi KHONG coi
+        la ban cuoi - hen tu dich lai bang dich vu online (TM luu ban offline
+        o khoa rieng nen lan sau goi online that). Bat 'Chỉ dịch offline' thi
+        khong hen (user chu dong chon offline; canh bao van hien)."""
+        if not n or self.settings.get("offline_only"):
+            return
+        if getattr(self, "_auto_resume_action", None) in ("job", "layout"):
+            return  # dang co hen dich tiep do loi - uu tien, khong de len
+        self._schedule_auto_resume(action, n)
+        try:
+            self.log(self.t("log_offline_upgrade", n=n))
+        except Exception:
+            pass
+
+    def _cancel_auto_resume(self):
+        _aid = getattr(self, "_auto_resume_after_id", None)
+        self._auto_resume_after_id = None
+        self._auto_resume_action = None
+        if _aid is not None:
+            try:
+                self.after_cancel(_aid)
+            except Exception:
+                pass
+        try:
+            self._refresh_run_buttons()
+        except Exception:
+            pass
+
+    def _auto_resume_tick(self):
+        """Het hen tu dich tiep: chay lai viec dang do. Hop xac minh
+        dang mo (user dang lam tay) hoac dot dang chay thi doi them
+        60s, khong chen ngang."""
+        self._auto_resume_after_id = None
+        if self._verify_dialog_open() or getattr(self, "_browser_wait_dialog", None):
+            self._auto_resume_after_id = self.after(60000, self._auto_resume_tick)
+            return
+        if self.job_thread and self.job_thread.is_alive():
+            self._auto_resume_after_id = self.after(60000, self._auto_resume_tick)
+            return
+        if self._auto_resume_action in ("offline_job", "offline_layout"):
+            # MINORFIX-C A5(2): luong nang cap KHO (translator._upgrade_thread) hoac xuat bo
+            # cuc dang chay -> KHONG chay dot nang cap song song (2 luong cung ghi 1 file ->
+            # bao nham "khong tu nang cap vi file da sua"). Doi no xong roi chay.
+            if self._gui_busy():
+                self._auto_resume_after_id = self.after(60000, self._auto_resume_tick)
+                return
+            # MINORFIX-C A5(7): bo dem su co Google (GOOGLE_OUTAGE) da het kien nhan va dang
+            # trong khoang nghi -> moi doan se bi tu choi ngay -> chay dot luc nay la vo ich.
+            # Hen lai DUNG luc het khoang nghi (+1 s), giu nguyen viec.
+            _wait = _google_outage_pause_left()
+            if _wait > 0:
+                _ms = int((_wait + 1.0) * 1000)
+                self._auto_resume_due = time.time() + _ms / 1000.0
+                self._auto_resume_after_id = self.after(_ms, self._auto_resume_tick)
+                return
+        action = self._auto_resume_action
+        self._auto_resume_action = None
+        if action in ("offline_job", "offline_layout"):
+            n = getattr(self, "_auto_resume_failures_before", 0) or 1
+            if self.settings.get("offline_only"):
+                return
+            try:
+                online = self.translator._online_possible()
+            except Exception:
+                online = True
+            if not online:
+                # Dich vu online van dang bi chan -> hen lai, khong chay vo ich.
+                self._auto_resume_attempts += 1
+                self._schedule_offline_upgrade(action, n)
+                return
+            self._auto_resume_attempts += 1
+            self.log(self.t("log_offline_upgrade_start", n=n))
+            if action == "offline_layout":
+                targets = getattr(self, "_pending_offline_layout", None)
+                self._pending_offline_layout = None
+                if targets:
+                    self._offline_upgrade_run = True
+                    self._run_layout_export(targets, force_overwrite=True)
+                return
+            if self.files:
+                # FIXC (G3c NEW-MAJOR-1): hen nang cap chi chay vi co trang dich
+                # offline o che do cho phep online - trang dich o (3) giu nguyen
+                # nhu cu (khong gui len Google) khi dich lai ca dot.
+                self._offline_only_restore = {
+                    (p.get("source"), p.get("page_in_file")): dict(p)
+                    for p in self.pages
+                    if p.get("offline") and p.get("offline_only_mode")
+                } or None
+                # MINORFIX-C A5(1): nho so doan offline (che do (2)) TRUOC dot nang cap -
+                # dot xong bao "✓ Đã nâng cấp N" ca khi kho khong co gi de bao (file Office
+                # do chinh dot nay ghi lai -> kho tra 0 -> truoc day KHONG co dong nao).
+                self._tick_upgrade_before = self._n3_offline_paras()
+                self._tick_upgraded = 0
+                self._upgrade_reported = False
+                self._start_job(resume=True)
+            return
+        self._auto_resume_attempts += 1
+        if action == "layout":
+            targets = getattr(self, "_pending_layout_targets", None)
+            self._pending_layout_targets = None
+            if targets:
+                self._run_layout_export(targets)
+            return
+        # Mac dinh: dich tiep dot (resume) - TM bo qua phan da dich xong.
+        if self.files:
+            self._start_job(resume=True)
+
+    def _poll_queue(self):
+        try:
+            while True:
+                kind, payload = self.job_queue.get_nowait()
+                if kind == "call_ui":
+                    # HARDEN G3: hop mat khau PDF yeu cau tu luong nen
+                    try:
+                        payload()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    continue
+                if kind == "progress":
+                    # (da_xong, tong, stage_key, chi_tiet, provider) - A-22.
+                    done, total, stage_key, detail, provider = payload
+                    self._update_batch_progress(done, total, stage_key, detail, provider)
+                    self._ar_checkpoint()  # (D) luu tien do dinh ky (mat dien / khoi dong lai)
+                    _bt = self.t("progress_pages", done=done, total=total) if total else ""
+                    _eta = self._eta_text(done, total) if total and not self._waiting_online else ""
+                    self.batch_label.config(text=_bt + (f"  ·  {_eta}" if _eta else ""))
+                    if self._user_pause.is_set():
+                        # trang dang do vua xong truoc khi dung -> cap nhat moc
+                        self._paused_at = (done, total)
+                        self._show_paused_status()
+                elif kind == "paused_idle":
+                    # final2: luong dich da dung han (khong con request nao) ->
+                    # "Da tam dung - trang X/Y" + luu tien do ra dia.
+                    if self._user_pause.is_set() and self.job_thread and self.job_thread.is_alive():
+                        self._show_paused_status()
+                        self._save_resume_state()
+                elif kind == "file_progress":
+                    # (duong_dan, da_xong, tong, stage_key) - tien do tung file.
+                    path, done, total, stage_key = payload
+                    self._update_file_progress(path, done, total, stage_key)
+                    self._queue_ensure_visible(path)
+                    # final3: trang dang xu ly = trang ke tiep cua file nay.
+                    self._live_page = (path, done, total, stage_key) if (not total or done < total) else None
+                    self._update_live_row()
+                elif kind == "stage":
+                    # (stage_key, chi_tiet, provider) - chi doi nhan stage.
+                    stage_key, detail, provider = payload
+                    stage_text = self.t("stage_" + stage_key, provider=provider or "")
+                    if self._progress_indeterminate:
+                        self.progress_label.config(
+                            text=stage_text + (f" — {detail}" if detail else "")
+                        )
+                    else:
+                        pct = (
+                            100
+                            * int(self.progress["value"])
+                            // max(int(self.progress["maximum"]), 1)
+                        )
+                        self.progress_label.config(
+                            text=f"{pct}% — {stage_text}" + (f" — {detail}" if detail else "")
+                        )
+                    self.set_status(stage_text)
+                    if self._user_pause.is_set():
+                        self._show_paused_status()
+                elif kind == "file_status":
+                    # Luong nen bao trang thai tung file (A-15).
+                    self._set_file_status(payload[0], payload[1])
+                elif kind == "page":
+                    self._refresh_tree()
+                elif kind == "log":
+                    self.log(payload)
+                elif kind == "offline_active":
+                    # Da tu chuyen sang dich offline: bao ro (log + status).
+                    # FIXH-P (G-3): che do (3) -> KHONG hua "tu dich lai bang Google".
+                    self.log(self.t("log_offline_mode3_active" if payload == "mode3" else "log_offline_active"))
+                    self.set_status(self.t("stage_offline"))
+                elif kind == "provider_notice":
+                    self._show_provider_notice(*payload)
+                elif kind == "offline_decision":
+                    self._show_offline_decision(*payload)
+                elif kind == "ms_progress":
+                    self._ms_on_progress(*payload)
+                elif kind == "ms_done":
+                    self._ms_on_done(*payload)
+                elif kind == "vlm_notice":
+                    self._vlm_on_notice(*payload)  # OCRV: bo doc lai (Kỹ nhất)
+                elif kind == "ocrm_progress":
+                    self._ocrm_on_progress(*payload)
+                elif kind == "ocrm_done":
+                    self._ocrm_on_done(*payload)
+                elif kind == "online_wait":
+                    self._show_offline_decision(*payload, prompt=False)
+                elif kind == "online_back":
+                    self._on_online_back()
+                elif kind == "offline_upgraded":
+                    self._on_offline_upgraded(payload)
+                elif kind == "pending_upgrade_done":
+                    self._on_pending_upgrade_done(payload)
+                elif kind == "upgrade_skipped":
+                    self._on_upgrade_skipped(payload)
+                elif kind == "offline_dl":
+                    _pair, _got, _total = payload
+                    if _got < 0:
+                        # Moi nguon tai deu loi (offline_mt.download_pair).
+                        self.log(self.t("offline_dl_all_failed", pair=_pair, n=_total))
+                    elif _total and _got >= _total:
+                        self.log(self.t("log_offline_dl_done", pair=_pair))
+                    elif _got == 0:
+                        self.log(self.t("log_offline_dl_start", pair=_pair))
+                    else:
+                        self.set_status(
+                            self.t(
+                                "log_offline_dl_progress",
+                                pair=_pair,
+                                got=_got // 1_000_000,
+                                total=max(_total // 1_000_000, 1),
+                            )
+                        )
+                elif kind == "reocr_done":
+                    idx = payload
+                    if 0 <= idx < len(self.pages):
+                        self._user_page_pick = idx  # final3: giu dung trang vua sua
+                    self._refresh_tree()
+                    self._load_review_page()
+                    if 0 <= idx < len(self.pages):
+                        p = self.pages[idx]
+                        self._pane_set(self.orig_text, p.get("orig", ""), "hint_orig")
+                        self._pane_set(self.trans_text, p.get("trans", ""), "hint_trans")
+                    self.set_status(self.t("status_reocr_done"))
+                    self._review_packwait()  # FIXJ-P3
+                elif kind == "reapply_done":
+                    idx = payload
+                    if 0 <= idx < len(self.pages):
+                        self._user_page_pick = idx  # final3: giu dung trang vua sua
+                    self._refresh_tree()
+                    self._load_review_page()
+                    if 0 <= idx < len(self.pages):
+                        p = self.pages[idx]
+                        self._pane_set(self.orig_text, p.get("orig", ""), "hint_orig")
+                        self._pane_set(self.trans_text, p.get("trans", ""), "hint_trans")
+                    self.set_status(self.t("status_retrans_done"))
+                    # FIXJ-P3: khoi (3) giu chu vi thieu bo offline -> the "cần tải bộ
+                    # dịch offline" + nut Tai (FIXI-P H-2) thay cho hop "Đã dịch lại".
+                    if not self._review_packwait():
+                        messagebox.showinfo(
+                            self.t("info_done_title"), self.t("info_retrans_done", n=idx + 1)
+                        )
+                elif kind == "quick_ocr_done":
+                    res = payload
+                    self.quick_in.delete("1.0", "end")
+                    self.quick_in.insert("1.0", res["text"])
+                    self.log(self.t("log_quick_done", e=res["engine"], c=res["avg_conf"]))
+                    self.set_status(self.t("status_quick_done"))
+                    self._quick_translate_text()
+                elif kind == "quick_ocr_error":
+                    self.quick_in.delete("1.0", "end")
+                    self.set_status(self.t("status_quick_error"))
+                    messagebox.showerror(
+                        self.t("err_ocr_title"),
+                        self.t("err_ocr_body", e=payload),
+                    )
+                elif kind == "layout_done":
+                    self._layout_thread = None  # luong xuat da xong (dat layout_done cuoi cung)
+                    self.set_status(self.t("status_done"))
+                    _upgrading = getattr(self, "_offline_upgrade_run", False)
+                    self._offline_upgrade_run = False
+                    # G3a MAJOR-5: bao cao cho nguoi dung khong ma loi / ma doan.
+                    payload = self._user_report_text(payload)
+                    if self._online_only():  # G3a: bao cao ghi ro che do
+                        payload = self.t("mode_online_only") + "\n" + payload
+                    _auto = self._auto_export_pending
+                    self._auto_export_pending = None
+                    if _auto is not None and not _upgrading:
+                        # SAVE: ban dich chinh TU GHI sau khi bam Dich -> khong bat
+                        # them hop thoai (bao cao chat luong da hien); ghi ra -> tu mo.
+                        self.log(payload)
+                        self._finish_auto_export(_auto, payload)
+                    elif not _upgrading:
+                        self._open_layout_done_dialog(payload)  # UIC E7
+                    else:
+                        self.log(payload)
+                    _off_t = getattr(self, "_pending_offline_layout", None) or []
+                    # G3a BLOCKER-2: file da ghi vao danh sach nang cap (PendingUpgrades
+                    # - co kiem file user da sua/xoa) -> nang cap qua duong do, KHONG xuat
+                    # lai de len file (duong cu chi con cho file khong ghi duoc danh sach).
+                    # FIXC (G3c NEW-MAJOR-1): lay CA viec offline_only trong kho de loai
+                    # khoi danh sach xuat lai bang Google - list() mac dinh (FIXB) BO
+                    # viec offline_only nen file "chi offline" truoc day LOT QUA bo loc
+                    # nay va bi xuat lai bang Google.
+                    try:
+                        from .online_policy import PendingUpgrades as _PU
+
+                        _pend_dst = {
+                            os.path.abspath(j.get("dst") or "")
+                            for j in _PU().list(include_offline_only=True)
+                        }
+                    except Exception:
+                        _pend_dst = set()
+                    _off_t = [t for t in _off_t if os.path.abspath(t[1]) not in _pend_dst]
+                    self._pending_offline_layout = _off_t or None
+                    if _off_t and not self.job_stop.is_set():
+                        self._schedule_offline_upgrade("offline_layout", len(_off_t))
+                    if _pend_dst and not self.job_stop.is_set():
+                        self._schedule_pending_upgrade(1.0)
+                elif kind == "layout_blocked":
+                    self._layout_thread = None
+                    # Xuat PDF giu bo cuc bi chan vi nha cung cap loi
+                    # (AllProvidersBlocked / de xac minh): KHONG chet o
+                    # day - bao user ngay neu Google can xac minh (mo
+                    # hop nhu cuoi dot) + hen gio tu xuat lai.
+                    _exc = payload
+                    try:
+                        # FIXB (MINOR-6/MAJOR-7): ly do theo ngon ngu giao dien, khong ma tho.
+                        self.log(self.t("log_layout_blocked", e=self._user_warn(str(_exc))))
+                    except Exception:
+                        pass
+                    self._maybe_offer_verification()
+                    _n = len(getattr(self, "_pending_layout_targets", None) or [])
+                    if _n and not self.job_stop.is_set():
+                        self._schedule_auto_resume("layout", _n)
+                elif kind == "update_state":
+                    # Luong kiem tra ban moi gui ve (A-26) - ve pill o header.
+                    self._apply_update_state(payload)
+                elif kind == "update_staged":
+                    # Ban moi da tai + giai nen xong - pill doi sang "bam de cai".
+                    self._update_downloading = False
+                    self._apply_update_state(
+                        {"status": "staged", "tag": payload, "url": "", "size": 0}
+                    )
+                elif kind == "update_error":
+                    self._update_downloading = False
+                    self.log(self.t("update_error", e=payload))
+                elif kind == "done":
+                    # GUARD G2: dot ket thuc vi loi bat ngo -> TAM DUNG co the
+                    # Tiep tuc (khong xoa tien do, khong "100%", khong hen tu chay).
+                    try:
+                        from . import crash_guard as _cg
+
+                        if _cg.take_job_crash(self):
+                            _cg.finish_crashed_job(self)
+                            self._attn_notify("error")  # T5: dot dung vi loi -> can ban bam Tiep tuc
+                            continue
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self._cleanup_job_temp()  # HARDEN G5
+                    try:
+                        self._tick_upgrade_finish()  # MINORFIX-C A5(1)
+                    except Exception:  # noqa: BLE001 - chi la thong bao
+                        pass
+                    # Luong nen da xong viec (no dat "done" cuoi cung) nen
+                    # xoa job_thread truoc khi mo khoa - neu khong nut
+                    # Dich van thay thread con song va giu trang thai tat.
+                    self.job_thread = None
+                    self._hide_pause_card()  # FIXE
+                    self._user_pause.clear()
+                    self._paused_at = None
+                    # realfix D2: lenh Dung/Tam dung cua lan cho chi thuoc dot
+                    # vua xong -> xoa, de Xuat PDF giu bo cuc / nang cap offline
+                    # chay sau do khong bi cat ngang.
+                    self._translator_call("resume_online_wait")
+                    # final3: het dot -> khong con trang dang do; bang chi con
+                    # cac trang da xong (Ban goc/Ban dich giu trang dang xem).
+                    self._live_page = None
+                    _stopped_waiting = bool(self._waiting_online) and self.job_stop.is_set()
+                    self._waiting_online = None
+                    self._oo_card_dismissed = False
+                    self._hide_offline_card()
+                    try:
+                        self._refresh_tree()
+                    except tk.TclError:
+                        pass
+                    # final2: dot bi Dung giua chung -> luu de "Tiep tuc dich"
+                    # (ca sau khi tat app); dot chay het -> xoa trang thai cu.
+                    if self.job_stop.is_set() and not getattr(self, "_verify_restart_pending", False):
+                        self._save_resume_state()
+                    else:
+                        self._clear_resume_state()
+                    if self._progress_indeterminate:
+                        self.progress.stop()
+                        self._progress_indeterminate = False
+                    self.progress.configure(mode="determinate")
+                    # Tom tat cuoi dot (A-15): x/y xong · p mot phan · e loi.
+                    _done_n = sum(1 for s in self.file_statuses.values() if s == FILE_STATUS_DONE)
+                    _part_n = sum(
+                        1 for s in self.file_statuses.values() if s == FILE_STATUS_WARNING
+                    )
+                    # realfix D2 (F/P-F2): file da dich DU, canh bao DUY NHAT la
+                    # "cần kiểm tra ký hiệu" -> KHONG phai "còn phần chưa dịch"
+                    # (bao rieng o duoi: "N đoạn cần kiểm tra ký hiệu y khoa").
+                    _rv_only = sum(
+                        1 for f, s in self.file_statuses.items()
+                        if s == FILE_STATUS_WARNING and self._file_review_only(f)
+                    )
+                    _done_n += _rv_only
+                    _part_n -= _rv_only
+                    _err_n = sum(
+                        1
+                        for s in self.file_statuses.values()
+                        if s in (FILE_STATUS_OCR_ERROR, FILE_STATUS_TRANSLATE_ERROR)
+                    )
+                    # v1.6.6 (11:26): CHI ghi 'Hoan thanh 100%' khi that su
+                    # 100% file xong. Con file mot phan/loi thi ghi ro
+                    # 'Chua xong hoan toan' + so file - KHONG duoc hien
+                    # 100% trong khi con doan chua dich.
+                    # RANGE: dot theo khoang -> "Xong khoang da chon (trang x-y) · trang
+                    # con lai chua dich theo lua chon cua ban" - KHONG BAO GIO "100%" cho
+                    # ca cuon; trang ngoai khoang khong tinh la loi chua dich.
+                    _rlim = self._range_limited_files() if not self.job_stop.is_set() else []
+                    if not self.job_stop.is_set():
+                        try:
+                            self._range_record_done()
+                        except Exception:  # noqa: BLE001 - chi mat phan dung lai
+                            pass
+                    # FIXF-P (G3e-M5): file PDF can mat khau chua dich (khong ai tra
+                    # loi) -> dot KHONG phai 100%, noi ro ten file.
+                    _pw_files = [f for f, s in self.file_statuses.items() if s == FILE_STATUS_NEED_PASSWORD]
+                    _pw_n = len(_pw_files)
+                    if _part_n + _err_n + _pw_n == 0 and _rlim:
+                        self.progress["value"] = self.progress["maximum"]
+                        _rtxt = self._range_done_text(_rlim)
+                        self.progress_label.config(text=_rtxt)
+                        self.set_status(_rtxt)
+                    elif _part_n + _err_n + _pw_n == 0:
+                        self.progress["value"] = self.progress["maximum"]
+                        self.progress_label.config(text="100% — " + self.t("status_done"))
+                        self.set_status(self.t("status_done"))
+                    else:
+                        _not_done_txt = self.t(
+                            "batch_not_complete",
+                            x=_done_n,
+                            t=len(self.files),
+                            p=_part_n,
+                            e=_err_n,
+                        )
+                        if _pw_n:
+                            _pw_txt = self.t("batch_pw_note", n=_pw_n,
+                                             name=os.path.basename(_pw_files[0]))
+                            _not_done_txt = (_not_done_txt + " · " + _pw_txt) if _part_n + _err_n else _pw_txt
+                        self.progress_label.config(text=_not_done_txt)
+                        self.set_status(_not_done_txt)
+                    self._set_title_progress(None)
+                    self._set_running_locked(False)
+                    # T5: so lieu de bao xong 1 lan (sau khi tu luu + tu mo).
+                    self._attn_batch = (_done_n, len(self.files), _part_n, _err_n)
+                    self._attn_pw = list(_pw_files)  # FIXF-P (G3e-M5)
+                    self._attn_range = self._range_done_text(_rlim) if _rlim else None  # RANGE
+                    if self._online_only() and self.job_stop.is_set():
+                        self._report_online_only_stop(_stopped_waiting)
+                    # G3a BLOCKER-2: het dot -> con doan offline da xuat (ke ca khi
+                    # Google co lai giua dot) thi tu nang cap len ban Google.
+                    if not self.job_stop.is_set():
+                        self._schedule_pending_upgrade(2.0)
+                    # fix45 (user 07:22): dot xong KHONG dong cua so Google -
+                    # cua so mo mai den khi user tu tay dong. Chi an thong
+                    # bao cho xac minh (neu con mo).
+                    self._hide_browser_wait_notice()
+                    self.batch_label.config(
+                        text=self.t(
+                            "batch_summary",
+                            x=_done_n,
+                            t=len(self.files),
+                            p=_part_n,
+                            e=_err_n,
+                        )
+                    )
+                    # realfix D2 (F/P-F2): doan co ky hieu y khoa can kiem tra ->
+                    # noi ro trong tom tat cuoi dot + thanh trang thai + nhat ky.
+                    _rv_tot = sum(_page_review_n(p) for p in self.pages)
+                    if _rv_tot:
+                        _rv_txt = self.t("batch_symbol_review", n=_rv_tot)
+                        try:
+                            self.batch_label.config(text=self.batch_label.cget("text") + _rv_txt)
+                        except tk.TclError:
+                            pass
+                        self.set_status(self.status_var.get() + _rv_txt)
+                        self.log("⚑ " + self.t("log_symbol_review", n=_rv_tot))
+                    self._refresh_tree()
+                    # R2: user vua xac minh giua dot -> dot moi (resume)
+                    # dich lai khoi loi thay vi hien bao cao giua chung.
+                    if getattr(self, "_verify_restart_pending", False):
+                        self._verify_restart_pending = False
+                        self._start_job(resume=True)
+                    else:
+                        # fix44: hop xac minh Google TRUOC bao cao (quy tac:
+                        # bao NGAY khi Google can xac minh - truoc day bao cao
+                        # modal hien truoc, nguoi dung chi thay "loi").
+                        self._maybe_offer_verification()
+                        self._show_report(silent=False)
+                        # v1.6.6 (11:26/11:30): con trang chua dich do loi
+                        # provider thi KHONG dung o day - hen gio tu dich
+                        # tiep (sau cooldown / het quota). User bam Dung
+                        # thi huy hen (xem _stop_job).
+                        _failed_pages = sum(1 for p in self.pages if p.get("translate_error"))
+                        if not _failed_pages and not self.job_stop.is_set():
+                            # SAVE: luong chinh "chon file -> Dich -> tu mo ban dich":
+                            # dot xong DU -> ghi PDF giu bo cuc theo "Luu ban dich vao"
+                            # (truoc day Dich KHONG ghi file PDF nao - AUDIT S5).
+                            self._after_job_outputs()
+                        _office_left = any(p.get("office") and int(p.get("failed_paras") or 0) > 0
+                                           and self._offline_bound_page(p) for p in self.pages)
+                        if (_failed_pages or _office_left) and not self.job_stop.is_set() \
+                                and self._packwait_check():
+                            # FIXI-P (G3h H-2): moi trang loi chi dich OFFLINE duoc ma may
+                            # THIEU bo -> khong hen "Se tu dich tiep luc ..." (khong co duong
+                            # nao dich duoc); the cho tai bo + tu dich tiep khi tai xong.
+                            # FIXJ-P2 (RS2): dot CHUA xong (con doan (3) chua dich) ->
+                            # GIU tien do (paused_job.json - dinh dang co san, khong them
+                            # truong moi; auto_resume=False: khong tu chay sau khoi dong lai)
+                            # -> mo lai app suy ra lai the tu chinh cac trang (_packwait_restore).
+                            self._save_resume_state()
+                        elif _failed_pages and not self.job_stop.is_set():
+                            self._schedule_auto_resume("job", _failed_pages)
+                            self._ar_checkpoint(force=True)  # (D) hen dich lai -> khoi dong lai van tiep
+                        elif not self.job_stop.is_set():
+                            # Con trang dich OFFLINE -> hen tu dich lai online.
+                            # FIXC (NEW-MAJOR-1): chi dem trang KHONG phai (3).
+                            _off_pages = self._offline_upgradable_pages()
+                            self._schedule_offline_upgrade("offline_job", _off_pages)
+        except queue.Empty:
+            pass
+        # R2: giua dot, translator vua bao can xac minh Google (ke ca
+        # 429) -> tam dung dot + mo hop NGAY, khong doi toi cuoi dot.
+        self._check_mid_job_verification()
+        self._keep_awake_tick()  # T5: giu / tha may thuc theo trang thai dot
+        self._speed_tick()  # P5: Nhuong may / Toan luc (kiem 1 lan/giay)
+        if not getattr(self, "_destroying", False):  # dang dong -> khong hen lai
+            self.after(200, self._poll_queue)
+
+    def _run_job(self, files, opts, restored=None):
+        restored = restored or {}
+        # OCRV: 1 dot = 1 vong doi bo doc lai (thong bao 1 lan/loai, tat server o cuoi)
+        try:
+            from . import ocr_vlm
+
+            ocr_vlm.begin_job(self._vlm_notify)
+        except Exception:  # noqa: BLE001
+            ocr_vlm = None
+        try:
+            self._run_job_inner(files, opts, restored)
+        finally:
+            self._ar_unattended = False  # FIXF-P (G3e-M5): chi dung cho 1 dot tu dich tiep
+            # FIXC (G3c NEW-MAJOR-1): ban do trang (3) giu lai chi co tac dung
+            # trong dot nang cap vua chay - xoa de dot sau khong giu nham.
+            self._offline_only_restore = None
+            if ocr_vlm is not None:
+                try:
+                    ocr_vlm.end_job()
+                except Exception:  # noqa: BLE001
+                    pass
+            # PERF G3: hen giai phong mo hinh sau 10 phut ranh (luong chinh).
+            try:
+                self.after(0, self._arm_idle_release)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _run_job_inner(self, files, opts, restored):
+        self._job_ran = True  # SAVE: "done" nay den tu 1 dot dich THAT -> duoc tu ghi ban dich
+        # RANGE: goi truc tiep (khong qua _start_job, vd test/script) -> khoang lay tu opts.
+        if not isinstance(getattr(self, "_job_npages", None), dict) or getattr(self, "_job_opts", None) is not opts:
+            self._job_npages = {}
+            if "page_range" in (opts or {}):
+                self._job_range_spec = str(opts.get("page_range") or "")
+        try:
+            self.job_queue.put(("stage", ("preparing", "", None)))
+            total_pages = 0
+            plan = []
+            # FIXF-P (G3e-M5): PDF can mat khau KHONG hoi o buoc lap ke hoach (truoc
+            # day: hop hoi ngay day, ca dot dung cho vo han khi vang nguoi) - xep
+            # CUOI dot, hoi khi TOI file do (file khac dich truoc).
+            _locked = []
+            self._job_pw_skipped = []
+            self._job_pw_stopped = None  # FIXG-P (G3f-M5-e)
+            for f in files:
+                # File hong / ma hoa / da bi xoa: BO QUA + ghi log,
+                # khong duoc giet ca dot dich (cac file tot van chay).
+                try:
+                    if f.lower().endswith(".pdf"):
+                        from . import pdf_password  # HARDEN G3
+
+                        if pdf_password.needs_password(f):
+                            _locked.append(f)
+                            continue
+                        pdf_password.unlock(f)  # file thuong: chi cai hook mo file
+                        n = pdf_page_count(f)
+                        # RANGE: chi tinh trang trong khoang (+ trang da xong).
+                        self._job_npages[f] = n
+                        _keep = {p.get("page_in_file", i) for i, p in enumerate(restored.get(f) or [])}
+                        _sel = self._range_pages_for(f, n, _keep)
+                        if _sel is not None and not _sel:
+                            # file ngan hon khoang: khong co trang nao -> bo qua (da bao 1 dong)
+                            self._job_npages.pop(f, None)
+                            self.job_queue.put(("file_status", (f, FILE_STATUS_SKIPPED)))
+                            continue
+                        total_pages += n if _sel is None else len(_sel)
+                        plan.append(("pdf", f, n))
+                    elif f.lower().endswith((".docx", ".xlsx", ".pptx")):
+                        total_pages += 1
+                        plan.append(("office", f, 1))
+                    else:
+                        total_pages += 1
+                        plan.append(("img", f, 1))
+                except Exception as e:
+                    self.job_queue.put(
+                        ("log", self.t("log_skip_file", name=os.path.basename(f),
+                                       e=_safe_err(e, getattr(self, "_lang", "vi"))))
+                    )
+                    # File khong doc duoc: danh dau loi de hang doi hien do.
+                    self.job_queue.put(("file_status", (f, FILE_STATUS_TRANSLATE_ERROR)))
+            for f in _locked:  # FIXF-P (G3e-M5): so trang chua biet -> tinh tam 1
+                total_pages += 1
+                plan.append(("pdf_locked", f, 0))
+            done = 0
+
+            def _range_total():
+                # RANGE: tong trang cua dot tinh lai (khoang doi duoc khi Tam dung)
+                _t = 0
+                for _k, _f, _n in plan:
+                    if _k != "pdf":
+                        _t += 1
+                        continue
+                    _kp = {p.get("page_in_file", i) for i, p in enumerate(restored.get(_f) or [])}
+                    _s = self._range_pages_for(_f, _n, _kp)
+                    _t += _n if _s is None else len(_s)
+                return _t
+
+            for kind, f, n in plan:
+                if kind == "pdf_locked":
+                    # FIXF-P (G3e-M5): TOI file can mat khau -> hoi bay gio (co han).
+                    _ul = self._unlock_deferred_pdf(f, restored)
+                    if _ul is None:
+                        continue
+                    n, _sel0 = _ul
+                    plan[plan.index(("pdf_locked", f, 0))] = ("pdf", f, n)
+                    total_pages += (n if _sel0 is None else len(_sel0)) - 1
+                    kind = "pdf"
+                saved = restored.get(f) or []
+                # RANGE: trang da xong tra theo SO TRANG (khoang co the khong bat dau tu 1)
+                _saved_by = {}
+                for _i, _p in enumerate(saved):
+                    _saved_by.setdefault(_p.get("page_in_file", _i), _p)
+                if kind != "pdf" and saved and not self.job_stop.is_set():
+                    # final2: file Office/anh da xong o dot truoc -> giu nguyen.
+                    self.pages.extend(saved[:1])
+                    done += 1
+                    self.job_queue.put(("progress", (done, total_pages, "translating",
+                                                     os.path.basename(f), None)))
+                    self.job_queue.put(("file_progress", (f, 1, 1, "translating")))
+                    self.job_queue.put(("page", None))
+                    self.job_queue.put(("file_status", (f, self._file_status_for(f))))
+                    continue
+                # FIXC (G3c NEW-MAJOR-1): file Office/anh dich o che do (3) "Chi
+                # dich offline" -> giu nguyen khi hen nang cap dich lai dot.
+                _oo = (getattr(self, "_offline_only_restore", None) or {}).get((f, None)) if kind != "pdf" else None
+                if _oo is not None and not self.job_stop.is_set():
+                    _sp = dict(_oo)
+                    _sp["page_no"] = len(self.pages)
+                    self.pages.append(_sp)
+                    done += 1
+                    self.job_queue.put(("progress", (done, total_pages, "translating",
+                                                     os.path.basename(f), None)))
+                    self.job_queue.put(("file_progress", (f, 1, 1, "translating")))
+                    self.job_queue.put(("page", None))
+                    self.job_queue.put(("file_status", (f, self._file_status_for(f))))
+                    continue
+                if kind != "pdf" and not self.job_stop.is_set():
+                    # final2: dong hang doi hien "Dang dich" NGAY khi file bat
+                    # dau (truoc day Office/anh giu "Cho dich" toi luc xong).
+                    self.job_queue.put(("file_status", (f, FILE_STATUS_TRANSLATING)))
+                    self.job_queue.put(("file_progress", (f, 0, 1, "translating")))
+                if kind == "pdf":
+                    _processed = set()
+                    while True:
+                        if self.job_stop.is_set():
+                            break
+                        # RANGE: trang ke tiep CHUA xu ly trong khoang DANG chon (doi khi
+                        # Tam dung -> trang moi them truoc vi tri hien tai cung duoc dich).
+                        _sel = self._range_pages_for(f, n, _saved_by.keys())
+                        _order = range(n) if _sel is None else sorted(_sel)
+                        pg = next((p for p in _order if p not in _processed), None)
+                        if pg is None:
+                            break
+                        _processed.add(pg)
+                        if _sel is not None:
+                            total_pages = _range_total()
+                        # FIXC (G3c NEW-MAJOR-1): trang dich o che do (3) "Chi
+                        # dich offline" -> giu nguyen khi hen nang cap dich lai dot.
+                        _oo = (getattr(self, "_offline_only_restore", None) or {}).get((f, pg))
+                        if _oo is not None:
+                            _sp = dict(_oo)
+                            _sp["page_no"] = len(self.pages)
+                            self.pages.append(_sp)
+                            done += 1
+                            self.job_queue.put(("progress", (done, total_pages, "translating",
+                                                             f"{os.path.basename(f)} • {pg + 1}/{n}", None)))
+                            self.job_queue.put(("file_progress", (f, len(_processed), n if _sel is None else len(_sel),
+                                                                  "translating")))
+                            self.job_queue.put(("page", None))
+                            continue
+                        if pg in _saved_by and not _saved_by[pg].get("ocr_vlm_incomplete"):
+                            # final2: trang da XONG o dot truoc (tam dung / tat
+                            # app) -> lay lai nguyen, khong OCR/dich lai.
+                            # OCRV: trang bi Dung GIUA luc doc lai (Kỹ nhất) -> doc lai.
+                            _sp = dict(_saved_by[pg])
+                            _sp["page_no"] = len(self.pages)
+                            self.pages.append(_sp)
+                            done += 1
+                            self.job_queue.put(("progress", (done, total_pages, "translating",
+                                                             f"{os.path.basename(f)} • {pg + 1}/{n}", None)))
+                            self.job_queue.put(("file_progress", (f, len(_processed), n if _sel is None else len(_sel),
+                                                                  "translating")))
+                            # final3: trang lay lai cung hien NGAY trong bang trang.
+                            self.job_queue.put(("page", None))
+                            continue
+                        # R2: diem dung an toan giua cac trang - Google
+                        # doi xac minh thi tam dung dot tai day.
+                        self._pause_point()
+                        if self.job_stop.is_set():
+                            break
+                        # final2: dong hang doi hien "Dang dich" + thanh rieng
+                        # pg/n NGAY khi trang bat dau (khong doi trang xong).
+                        self.job_queue.put(("file_progress", (f, len(_processed) - 1,
+                                                              n if _sel is None else len(_sel), "translating")))
+                        self._process_pdf_page(f, pg, opts, n)
+                        done += 1
+                        self.job_queue.put(
+                            (
+                                "progress",
+                                (
+                                    done,
+                                    total_pages,
+                                    "translating",
+                                    f"{os.path.basename(f)} • {pg + 1}/{n}",
+                                    None,
+                                ),
+                            )
+                        )
+                        self.job_queue.put(("file_progress", (f, len(_processed), n if _sel is None else len(_sel),
+                                                              "translating")))
+                        self.job_queue.put(("page", None))
+                    # Xong 1 file PDF: chot trang thai tong hop cua no.
+                    self.job_queue.put(("file_status", (f, self._file_status_for(f))))
+                elif kind == "office":
+                    if self.job_stop.is_set():
+                        break
+                    self._pause_point()
+                    if self.job_stop.is_set():
+                        break
+                    self._process_office_file(f, opts)
+                    done += 1
+                    self.job_queue.put(
+                        (
+                            "progress",
+                            (done, total_pages, "translating", os.path.basename(f), None),
+                        )
+                    )
+                    self.job_queue.put(("file_progress", (f, 1, 1, "translating")))
+                    self.job_queue.put(("page", None))
+                    self.job_queue.put(("file_status", (f, self._file_status_for(f))))
+                else:
+                    if self.job_stop.is_set():
+                        break
+                    self._pause_point()
+                    if self.job_stop.is_set():
+                        break
+                    self._process_image_file(f, opts)
+                    done += 1
+                    self.job_queue.put(
+                        (
+                            "progress",
+                            (done, total_pages, "translating", os.path.basename(f), None),
+                        )
+                    )
+                    self.job_queue.put(("file_progress", (f, 1, 1, "translating")))
+                    self.job_queue.put(("page", None))
+                    self.job_queue.put(("file_status", (f, self._file_status_for(f))))
+            self.job_queue.put(("done", None))
+        except Exception as e:
+            # GUARD G2: truoc day loi bat ngo chi thanh 1 dong nhat ky roi dot bi
+            # xu ly nhu XONG (xoa paused_job.json, co the hien "100%"). Gio: ghi
+            # log day du + dot vao TAM DUNG (luu tien do, "Tiep tuc dich").
+            _crashed = False
+            if not isinstance(e, (JobStopped, _OnlineWaitStopped)) and not self.job_stop.is_set():
+                try:
+                    from . import crash_guard
+
+                    _crashed = crash_guard.job_crashed(self, e) is not None
+                except Exception:  # noqa: BLE001
+                    _crashed = False
+            if not _crashed:
+                self.job_queue.put(("log", self.t("log_error", e=_safe_err(e))))
+            self.job_queue.put(("done", None))
+
+    def _process_pdf_page(self, path, pg, opts, total_pages=None):
+        src = opts["src_lang"]
+        n = total_pages or 1
+        page = {
+            "page_no": len(self.pages),
+            "file": os.path.basename(path),
+            "source": path,
+            "page_in_file": pg,
+            "orig": "",
+            "trans": "",
+            "ocr_conf": 0,
+            "reviewed": False,
+            "warnings": [],
+            "low_words": [],
+            "image": "",
+        }
+        # A-08: dung chung decide_page_ocr() voi duong xuat PDF (khong
+        # tu so nguong rieng) - che do "off" thi khong OCR trang nao,
+        # "forced" thi OCR ca trang da co text, "auto" thi OCR khi
+        # trang co it hon 40 ky tu VA co anh scan phu kin trang
+        # (trang text ngan co hinh nho thi giu duong text - A-16, A5).
+        _page_text = pdf_page_text(path, pg)
+        if not _page_text.strip() and pdf_page_is_blank(path, pg):
+            # Trang trang that su (khong chu/anh/net ve): khong co gi de
+            # OCR hay dich -> danh dau 'blank' = da xong, khong OCR (OCR
+            # se cho canh bao 'do tin cay 0%' gia lam ca file bi bao chua
+            # xong - loi CI run #27).
+            page["blank"] = True
+            page["ocr_conf"] = None  # FIXH-P (G-6): khong OCR -> khong co do tin cay
+            page["no_ocr"] = True
+            self.pages.append(page)
+            return
+        _needs_ocr, _ocr_reason = decide_page_ocr(
+            _page_text, opts, has_scan_image=pdf_page_has_scan_image(path, pg)
+        )
+        if _needs_ocr:
+            # Trang scan: bao file dang OCR (A-15); loi OCR thi danh dau
+            # ocr_error de bang trang/bang file hien do, khong chi warning.
+            self.job_queue.put(("file_status", (path, FILE_STATUS_OCR)))
+            # A-22: stage OCR + bo dem tung file truoc khi OCR trang nay.
+            self.job_queue.put(("file_progress", (path, pg, n, "ocr")))
+            self.job_queue.put(("stage", ("ocr", os.path.basename(path), None)))
+            try:
+                img = pdf_render_page(path, pg, dpi=scan_ocr_dpi_path(path, pg, int(opts.get("ocr_dpi", 300))))
+                self._vlm_page_label(f"{pg + 1} ({os.path.basename(path)})")
+                res = ocr_page(img, src, opts, self.tesseract_cmd)
+                page["orig"] = res["text"]
+                page["ocr_conf"] = res["avg_conf"]
+                page["low_words"] = res["low_conf_words"]
+                page["warnings"].extend(res["warnings"])
+                _ocr_meta(page, res)
+                self.job_queue.put(
+                    (
+                        "log",
+                        self.t(
+                            "log_ocr_page",
+                            p=pg + 1,
+                            e=res["engine"],
+                            c=res["columns"],
+                            cf=res["avg_conf"],
+                            steps="; ".join(res["prep"]["steps"]),
+                        ),
+                    )
+                )
+            except Exception as e:
+                page["ocr_error"] = True
+                page["warnings"].append(self.t("warn_ocr_scan", e=_safe_err(e, self._lang)))
+                self.job_queue.put(("log", self.t("log_ocr_scan_error", p=pg + 1, e=_safe_err(e, self._lang))))
+        else:
+            self.job_queue.put(("file_status", (path, FILE_STATUS_TRANSLATING)))
+            # A-22: stage phan tich bo cuc + bo dem tung file.
+            self.job_queue.put(("file_progress", (path, pg, n, "layout")))
+            self.job_queue.put(("stage", ("layout", os.path.basename(path), None)))
+            # FIXT (cong PC that 2026-11-30): DOAN theo khoi chu (truoc day get_text
+            # 'text' khong co dong trong giua doan -> ca trang = 1 doan, 1 gia tri lech
+            # la bo ca trang). Loi doc khoi -> lui ve chu tho nhu cu.
+            try:
+                page["orig"] = pdf_page_paragraphs(path, pg) or _page_text
+            except Exception:  # noqa: BLE001
+                page["orig"] = _page_text
+            # FIXH-P (G3g G-6): trang co lop chu KHONG qua OCR -> khong co do tin
+            # cay OCR (truoc day 100.0 gia -> "100% XUẤT SẮC" cho file chua OCR).
+            page["ocr_conf"] = None
+            page["no_ocr"] = True
+        if page["orig"].strip():
+            self._translate_page_data(page, opts)
+        self.pages.append(page)
+
+    def _office_report_text(self, rep):
+        """FIXB (G3b MAJOR-7): tom tat file Office theo NGON NGU GIAO DIEN (truoc day
+        office.format_office_report in chuoi tieng Viet khong dau ca o en/fr);
+        canh bao qua _user_warn (dung mau warn_i18n, khong ma loi tho)."""
+        kind = {"docx": "Word", "xlsx": "Excel", "pptx": "PowerPoint"}.get(rep.get("kind"), rep.get("kind"))
+        lines = [
+            self.t("office_rep_file", kind=kind, name=rep.get("file", "")),
+            self.t("office_rep_counts", t=rep.get("translated", 0), s=rep.get("skipped", 0)),
+        ]
+        warns = list(rep.get("warnings") or [])
+        if warns:
+            lines.append(self.t("office_rep_warns", n=len(warns)))
+            lines += ["  - " + self._user_warn(w) for w in warns[:10]]
+        return "\n".join(lines)
+
+    def _office_lang(self, opts):
+        """FIXJ-P (M-1): ngon ngu goc that translator dung cho file Office (khi 'auto')."""
+        if (opts or {}).get("src_lang") != "auto":
+            return None
+        _lg = getattr(self.translator, "last_src_lang", None)
+        return _lg if isinstance(_lg, str) and _lg and _lg != "auto" else None
+
+    def _process_office_file(self, path, opts):
+        """Dich file Office (DOCX/XLSX/PPTX) giu nguyen dinh dang.
+        File dich luu canh file goc voi hau to -vi; loi thi ghi log
+        va di tiep chu khong dung ca dot."""
+        from .office import office_output_path, translate_office
+
+        # SAVE (AUDIT S3): truoc day vao thu muc exports cua app va GHI DE file
+        # cu. Gio: theo "Luu ban dich vao" (kiem ghi duoc + lui + bao) va ten
+        # moi khong trung ((2), (3)...).
+        # Dot TU dich tiep / nang cap cua CUNG dot (resume) -> ghi lai dung file
+        # app vua ghi cho file nay, CHI KHI file do chua bi user sua/xoa (so
+        # mtime+co); khong thi ten moi (khong ghi de).
+        _prev = (getattr(self, "_auto_exported", None) or {}).get(path)
+        _st = (getattr(self, "_written_stat", None) or {}).get(_prev)
+        if getattr(self, "_job_is_resume", False) and _prev and _st and _file_stat(_prev) == _st:
+            dst, _snote = _prev, None
+        else:
+            dst, _snote = self._plan_output(path, ext=os.path.splitext(path)[1], from_thread=True)
+        if dst is None:
+            dst = office_output_path(path, "")  # chi de bao loi ro (khong ghi gi)
+            raise_nowhere = True
+        else:
+            raise_nowhere = False
+        # A-22: stage dich + bo dem tung file (Office tinh 1 trang).
+        self.job_queue.put(("file_progress", (path, 0, 1, "translating")))
+        self.job_queue.put(("stage", ("translating", os.path.basename(path), None)))
+        try:
+            self.translator.last_src_lang = None
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if raise_nowhere:
+                raise OSError(self.t("save_nowhere_short"))
+            rep = translate_office(path, dst, self.translator, opts)
+            self._output_paths[path] = dst  # SAVE: nut Mo file / Mo thu muc
+            self._job_outputs.append(dst)
+            if getattr(self, "_auto_exported", None) is None:
+                self._auto_exported = {}
+            self._auto_exported[path] = dst
+            if getattr(self, "_written_stat", None) is None:
+                self._written_stat = {}
+            self._written_stat[dst] = _file_stat(dst)
+            self.pages.append(
+                {
+                    "page_no": len(self.pages),
+                    "file": os.path.basename(path),
+                    "source": path,
+                    "page_in_file": None,
+                    "orig": self.t("page_office_done", name=os.path.basename(path)),
+                    "trans": self._office_report_text(rep)
+                    + "\n"
+                    + self.t("page_office_saved", path=dst),
+                    "ocr_conf": None,  # FIXH-P (G-6): file Office khong qua OCR
+                    "no_ocr": True,
+                    "office": True,
+                    # FIXI-P2 (G3h H-3): 'trans' cua trang Office la CAU TOM TAT -> bao
+                    # cao chat luong tinh do bao phu theo ky tu goc that cua file
+                    # (doan dich/ghi loi = chua dich) + dem doan that bai.
+                    "office_src_chars": int(rep.get("src_chars") or 0),
+                    "office_ok_chars": int(rep.get("ok_chars") or 0),
+                    "failed_paras": int(rep.get("failed_blocks") or 0),
+                    "failure_reasons": dict(rep.get("failure_reasons") or {}),
+                    "offline_missing": bool(rep.get("offline_missing")),
+                    "reviewed": False,
+                    "warnings": list(rep["warnings"]),
+                    "offline": rep.get("offline_blocks", 0),
+                    # FIXC (G3c NEW-MAJOR-1) / FIXM: file Office co doan dich OFFLINE
+                    # o che do (3) -> giu nguyen, khong tu dich lai online khi hen gio.
+                    "offline_only_mode": bool(rep.get("mode3_offline_file")),
+                    "lang": self._office_lang(opts),  # FIXJ-P (M-1)
+                    "low_words": [],
+                    "image": "",
+                }
+            )
+            self.job_queue.put(("log", self.t("log_office_done", path=dst)))
+        except Exception as e:
+            self.job_queue.put(
+                ("log", self.t("log_office_error", name=os.path.basename(path), e=_safe_err(e)))
+            )
+            self.pages.append(
+                {
+                    "page_no": len(self.pages),
+                    "file": os.path.basename(path),
+                    "source": path,
+                    "page_in_file": None,
+                    "orig": self.t("page_office_file", name=os.path.basename(path)),
+                    "trans": self.t("page_office_error", e=_safe_err(e)),
+                    "ocr_conf": None,  # FIXH-P (G-6)
+                    "no_ocr": True,
+                    "office": True,  # FIXI-P2 (H-3/H-4): trang Office (ca file loi)
+                    "reviewed": False,
+                    "warnings": [_safe_err(e)],  # FIXJ-P (I-6): khong cau tho / duong dan
+                    "translate_error": True,
+                    "lang": self._office_lang(opts),  # FIXJ-P (M-1)
+                    "low_words": [],
+                    "image": "",
+                }
+            )
+
+    def _process_image_file(self, path, opts):
+        src = opts["src_lang"]
+        page = {
+            "page_no": len(self.pages),
+            "file": os.path.basename(path),
+            "source": path,
+            "page_in_file": None,
+            "orig": "",
+            "trans": "",
+            "ocr_conf": 0,
+            "reviewed": False,
+            "warnings": [],
+            "low_words": [],
+            "image": path,
+        }
+        # A-22: stage OCR + bo dem tung file (anh tinh 1 trang).
+        self.job_queue.put(("file_progress", (path, 0, 1, "ocr")))
+        self.job_queue.put(("stage", ("ocr", os.path.basename(path), None)))
+        try:
+            img = load_image(path)
+            self._vlm_page_label(os.path.basename(path))
+            res = ocr_page(img, src, opts, self.tesseract_cmd)
+            page["orig"] = res["text"]
+            page["ocr_conf"] = res["avg_conf"]
+            page["warnings"] = list(res["warnings"])
+            page["low_words"] = res["low_conf_words"]
+            _ocr_meta(page, res)
+        except Exception as e:
+            page["ocr_error"] = True
+            page["warnings"].append(self.t("warn_ocr_image", e=_safe_err(e, self._lang)))
+            self.job_queue.put(
+                ("log", self.t("log_ocr_image_error", name=os.path.basename(path), e=_safe_err(e, self._lang)))
+            )
+        if page["orig"].strip():
+            self._translate_page_data(page, opts)
+        self.pages.append(page)
+
+    def _apply_rejected(self, page, items, exc):
+        """FIXT: cau/doan GIU GOC vi ban dich bi kiem tra loai (so / lieu / thuat ngu
+        bao ve lech) -> luu page["rejected"] (cau + ma), to vang dung cau do (qua
+        low_words -> tab Hieu chinh + F3), 1 canh bao co ly do that. KHONG dat
+        translate_error (khong tu gui lai) - lop bao cao dem la doan chua dich."""
+        old = [str(r.get("text") or "") for r in (page.get("rejected") or []) if isinstance(r, dict)]
+        low = [w for w in (page.get("low_words") or []) if w not in old]
+        _pref = self.t("warn_rejected_kept", n=0, e="").split("0", 1)[0]
+        page["warnings"] = [w for w in (page.get("warnings") or []) if not (_pref and w.startswith(_pref))]
+        rej = []
+        for it in items or []:
+            try:
+                txt, code = str(it[0]), str(it[1])
+            except (TypeError, IndexError):
+                continue
+            if txt.strip() and txt not in [r["text"] for r in rej]:
+                rej.append({"text": txt, "code": code})
+        if not rej:
+            page.pop("rejected", None)
+            page["low_words"] = low
+            return
+        page["rejected"] = rej
+        page["low_words"] = low + [r["text"] for r in rej if r["text"] not in low]
+        page["warnings"].append(self.t("warn_rejected_kept", n=len(rej), e=_safe_err(exc or "")))
+
+    def _translate_page_data(self, page, opts, explicit=False):
+        src = opts["src_lang"]
+        dst = opts["dst_lang"]
+        glossary = dict(opts.get("glossary", {}))
+        try:
+            # A-22: stage request - dang cho ban dich tu provider (ten
+            # provider trong nhan, vi SachDich co 4 provider).
+            # FIXJ-P (G3i I-8): dang o che do (3) -> KHONG ghi "Đang chờ bản dịch tu
+            # Google" (khong dung mang) - nhan "Đang dịch offline".
+            _st_m3 = _translate_mode_of(self) == "offline_only"
+            self.job_queue.put(
+                (
+                    "stage",
+                    ("offline_mode3", "", "") if _st_m3 else (
+                        "request",
+                        "",
+                        PROVIDER_SHORT.get(opts.get("translate_provider", "google"), "Google"),
+                    ),
+                )
+            )
+            _off0 = _offline_count(self.translator)
+            _rv0 = _review_count(self.translator)
+            # FIXE/FIXM: so doan dich OFFLINE o che do (3) truoc trang nay (user doi
+            # che do GIUA trang / giua luc tam dung -> doan dich o (3) van nhan ra).
+            _o3_0 = int(getattr(self.translator, "offline3_count", 0) or 0)
+            page.pop("offline", None)
+            page.pop("needs_review", None)
+            page.pop("offline_only_mode", None)
+            self.translator.last_src_lang = None
+            try:
+                page["trans"] = self.translator.translate_text(
+                    page["orig"], src, dst, glossary, opts["specialty"]
+                )
+            finally:
+                # FIXJ-P (AUDIT M-1): ngon ngu goc THAT (ca khi dich loi / thieu bo)
+                _lg = getattr(self.translator, "last_src_lang", None)
+                if src == "auto" and isinstance(_lg, str) and _lg and _lg != "auto":
+                    page["lang"] = _lg
+            _off_n = _offline_count(self.translator) - _off0
+            _rv_n = _review_count(self.translator) - _rv0
+            # FIXC (G3c NEW-MAJOR-1) / FIXM: trang co doan dich OFFLINE khi che do (3)
+            # co hieu luc -> khoi do giu nguyen: khong dem vao so trang cho nang cap,
+            # khong tu dich lai online khi hen gio (chi offline du phong cua (2)).
+            _oo_now = int(getattr(self.translator, "offline3_count", 0) or 0) > _o3_0
+            if _oo_now:
+                page["offline_only_mode"] = True
+            if _rv_n > 0:
+                # realfix D2 (F/P-F2): doan online co ky hieu y khoa lech ban goc
+                # (khong chen lai duoc chac chan) -> doan van giu, bao ro "can
+                # kiem tra" o bang trang / dong file / tom tat cuoi dot / bao cao.
+                page["needs_review"] = _rv_n
+                page["warnings"].append(self.t("warn_symbol_review", n=_rv_n))
+            page.pop("failed_paras", None)
+            page.pop("failed_chars", None)
+            page.pop("offline_missing", None)
+            _fail_n = int(getattr(self.translator, "last_failed_paragraphs", 0) or 0)
+            App._apply_rejected(self, page, getattr(self.translator, "last_rejected_items", None) or [],
+                                getattr(self.translator, "last_rejection", None))
+            if _fail_n > 0:
+                # fix44: 1 so doan loi (cac doan khac da dich) - giu ban goc
+                # TAM THOI cho doan loi, dem trung thuc, danh dau loi de dot
+                # sau tu dich lai dung cac doan nay (khong lam ca trang 0%).
+                page["failed_paras"] = _fail_n
+                page["failed_chars"] = int(getattr(self.translator, "last_failed_chars", 0) or 0)
+                page["translate_error"] = True
+                if getattr(getattr(self.translator, "last_failure", None), "offline_missing", False):
+                    page["offline_missing"] = True  # FIXI-P (H-2): thieu bo offline
+                page["warnings"].append(
+                    self.t(
+                        "warn_partial_failed",
+                        n=_fail_n,
+                        e=_safe_err(getattr(self.translator, "last_failure", None) or ""),
+                    )
+                )
+            else:
+                page.pop("translate_error", None)
+            if _off_n > 0:
+                # Do trung thuc: doan dich offline -> danh dau ro + trang KHONG
+                # tinh xong 100% + tu dich lai online khi dich vu tro lai.
+                page["offline"] = _off_n
+                # FIXH-P (G3g G-3): doan dich offline o che do (3) KHONG hua "tu dich
+                # lai bang Google" - noi dung: dich offline theo che do (3).
+                page["warnings"].append(self.t("warn_mode3_offline_block" if _oo_now else "warn_offline_block",
+                                               n=_off_n))
+        except (JobStopped, _OnlineWaitStopped):
+            # final2: user bam Dung trong luc tam dung - khong phai loi dich vu:
+            # trang chua xong (Tiep tuc dich se dich lai, doan da xong lay tu TM).
+            # realfix D2: cung vay khi bam Dung giua luc cho Google (B2).
+            page["trans"] = ""
+            page["translate_error"] = True
+            page["warnings"].append(self.t("warn_stopped_page"))
+            return
+        except Exception as e:
+            _rtxt = getattr(self.translator, "last_rejected_text", None)
+            if _is_content_reject(e) and isinstance(_rtxt, str) and _rtxt.strip():
+                # FIXT: MOI doan bi kiem tra loai (khong phai loi mang) -> giu goc +
+                # to vang + bao ly do; KHONG danh dau loi dich (khong tu gui lai
+                # y het moi ~2 phut - cung ban goc ra cung ket qua, chi them 429).
+                page["trans"] = _rtxt
+                page.pop("translate_error", None)
+                page.pop("failed_paras", None)
+                page.pop("failed_chars", None)
+                App._apply_rejected(self, page, getattr(self.translator, "last_rejected_items", None) or [], e)
+                return
+            page["trans"] = ""
+            page["translate_error"] = True
+            if getattr(e, "offline_missing", False):
+                page["offline_missing"] = True  # FIXI-P (H-2): thieu bo offline
+                # FIXI-P2: cau ro "can tai bo dich offline" theo ngon ngu, khong ma loi tho
+                page["warnings"].append(_safe_err(e, getattr(self, "_lang", "vi")))
+            else:
+                page["warnings"].append(self.t("warn_translate_error", e=_safe_err(e)))
+            return
+        # FIXT: CUNG cach tach doan voi translate_text (r"\n\s*\n", bo doan rong) -
+        # truoc day split("\n\n") o ban goc / ban dich khac nhau -> bao "so doan
+        # lech" + so sanh ca trang goc voi doan dich dau (thieu so gia).
+        orig_paras = [x for x in re.split(r"\n\s*\n", page["orig"]) if x.strip()]
+        trans_paras = [x for x in re.split(r"\n\s*\n", page["trans"]) if x.strip()]
+        # Dich vu co the gop/tach doan lam lech so luong - zip() se cat
+        # ngam, canh bao chat luong bi lech/thieu. Bao ro thay vi im lang.
+        if len(orig_paras) != len(trans_paras):
+            page["warnings"].append(
+                self.t("warn_para_mismatch", a=len(orig_paras), b=len(trans_paras))
+            )
+        for o_para, t_para in zip(orig_paras, trans_paras):
+            page["warnings"].extend(check_paragraph(o_para, t_para, src, dst))
+
+    def _translate_page(self, idx, old_orig=None, old_trans=None, opts=None):
+        # "Dịch lại" / Áp dụng RO RANG cua user -> theo che do HIEN TAI, khong hoi
+        # (FIXM: ke ca trang co khoi dich o (3) - dang o (1)/(2) thi dich online).
+        # FIXH-P (G3g G-2): co ban truoc khi sua -> CHI dich lai cac khoi DA SUA.
+        opts = opts or self._current_options()
+        page = self.pages[idx]
+        if old_orig is not None and App._retranslate_edited(self, page, opts, old_orig, old_trans):
+            return
+        self._translate_page_data(page, opts, explicit=True)
+
+    def _retranslate_edited(self, page, opts, old_orig, old_trans):
+        """FIXH-P (G3g G-2): Ap dung trong o soat -> dich lai DUNG cac khoi da sua.
+
+        - Khoi khong sua: giu NGUYEN ban hien co (ke ca khoi dang giu chu goc) -
+          khong gui di dau.
+        - Khoi da sua: theo che do HIEN TAI (FIXM: khong hoi, khong co rieng tu).
+        Tra False khi khong doi chieu duoc tung khoi (so khoi goc / dich lech)."""
+        import difflib
+
+        old_p = str(old_orig or "").split("\n\n")
+        old_t = str(old_trans or "").split("\n\n")
+        new_p = str(page.get("orig") or "").split("\n\n")
+        _old_failed = int(page.get("failed_paras") or 0)
+        if not str(old_trans or "").strip():
+            # Trang chua co ban dich (loi ca trang): moi khoi dang giu chu goc.
+            old_t = list(old_p)
+            _old_failed = sum(1 for q in old_p if q.strip())
+        if len(old_p) != len(old_t):
+            return False
+        src, dst = opts["src_lang"], opts["dst_lang"]
+        glossary = dict(opts.get("glossary", {}))
+        _o3_0 = int(getattr(self.translator, "offline3_count", 0) or 0)
+        sm = difflib.SequenceMatcher(None, [q.strip() for q in old_p], [q.strip() for q in new_p], autojunk=False)
+        mapped, replaced_from = {}, {}
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            if tag == "equal":
+                for k in range(i2 - i1):
+                    mapped[j1 + k] = i1 + k
+            elif tag == "replace":
+                for k in range(j2 - j1):
+                    replaced_from[j1 + k] = old_p[i1 + min(k, i2 - i1 - 1)]
+        out, n_edit, n_fail, n_off = [], 0, 0, 0
+        _miss_pack = False
+        unedited_failed = 0
+        _fchars = 0
+        _old_off = int(page.get("offline") or 0)
+        _letters = re.compile(r"[A-Za-zÀ-ỹ\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+        for j, para in enumerate(new_p):
+            if j in mapped:
+                i = mapped[j]
+                out.append(old_t[i])
+                if _old_failed and _letters.search(old_p[i]) and old_t[i].strip() == old_p[i].strip():
+                    unedited_failed += 1
+                    _fchars += len(old_p[i])
+                continue
+            if not para.strip() or not _letters.search(para):
+                out.append(para)
+                continue
+            n_edit += 1
+            _off0 = _offline_count(self.translator)
+            try:
+                res = self.translator.translate_text(para, src, dst, glossary, opts["specialty"])
+                failed = int(getattr(self.translator, "last_failed_paragraphs", 0) or 0) > 0
+                if failed and getattr(getattr(self.translator, "last_failure", None), "offline_missing", False):
+                    _miss_pack = True  # FIXJ-P3: khoi thieu bo offline -> the tai bo
+            except Exception as e:  # noqa: BLE001 - khoi loi: giu chu goc, dem trung thuc
+                res, failed = para, True
+                if getattr(e, "offline_missing", False):
+                    _miss_pack = True
+                self.job_queue.put(("log", self.t("log_retrans_error", n=page.get("page_no", 0) + 1,
+                                                  e=_safe_err(e))))
+            if _offline_count(self.translator) > _off0:
+                n_off += 1
+            if failed:
+                n_fail += 1
+                _fchars += len(para)
+            out.append(res)
+        page["trans"] = "\n\n".join(out)
+        # Co trang thai: khoi khong sua giu so cu, khoi sua dem lai.
+        _fail_total = min(unedited_failed, _old_failed) + n_fail
+        _off_total = min(_old_off, len(mapped)) + n_off
+        _kw = (self.t("warn_offline_block", n=_old_off), self.t("warn_mode3_offline_block", n=_old_off),
+               self.t("warn_offline_block_manual", n=_old_off))  # FIXN (G3l M-2)
+        _pf = self.t("warn_partial_failed", n=_old_failed, e="").rsplit(" - ", 1)[0]
+        page["warnings"] = [w for w in (page.get("warnings") or [])
+                            if w not in _kw and not (_old_failed and w.startswith(_pf))]
+        _old_miss = page.pop("offline_missing", None)
+        if _fail_total:
+            page["failed_paras"] = _fail_total
+            page["failed_chars"] = _fchars
+            page["translate_error"] = True
+            if _miss_pack or (_old_miss and unedited_failed):
+                page["offline_missing"] = True  # FIXJ-P3 (= FIXI-P H-2): the "cần tải bộ" + nut Tai
+            page["warnings"].append(self.t("warn_partial_failed", n=_fail_total,
+                                           e=_safe_err(getattr(self.translator, "last_failure", None) or "")))
+        else:
+            for k in ("failed_paras", "failed_chars", "translate_error"):
+                page.pop(k, None)
+        # FIXM: khoi offline cua trang: khoi cu khong sua giu co cu; khoi sua dich
+        # offline o (3) -> trang mang co offline_only_mode (khong tu nang cap N3).
+        if int(getattr(self.translator, "offline3_count", 0) or 0) > _o3_0:
+            page["offline_only_mode"] = True
+        elif not min(_old_off, len(mapped)):
+            page.pop("offline_only_mode", None)
+        if _off_total:
+            page["offline"] = _off_total
+            page["warnings"].append(self.t("warn_mode3_offline_block" if page.get("offline_only_mode")
+                                           else "warn_offline_block", n=_off_total))
+        else:
+            page.pop("offline", None)
+            page.pop("offline_only_mode", None)
+        for j, para in enumerate(new_p):
+            if j not in mapped and j < len(out):
+                page["warnings"].extend(check_paragraph(para, out[j], src, dst))
+        return True
+
+    # ------------------------------------------------------------------ xuat
+    def _export(self, kind):
+        if not self.pages:
+            messagebox.showwarning(self.t("warn_nothing_title"), self.t("warn_nothing_body"))
+            return
+        title = "SachDichPro"
+        if self.files:
+            title = os.path.splitext(os.path.basename(self.files[0]))[0]
+        ext = {"pdf": ".pdf", "docx": ".docx", "epub": ".epub", "txt": ".txt"}[kind]
+        # SAVE: goi y thu muc theo "Luu ban dich vao" (da kiem ghi duoc, tu lui
+        # + bao) va ten CHUA ton tai ((2), (3)... - khong ghi de ban cu).
+        from . import save_open
+
+        if self.files:
+            outdir, _snote = save_open.resolve_dir(self.files[0], self.settings, self._job_ask_dir)
+            self._report_save_note(_snote)
+        else:
+            outdir = self.settings.get("output_dir") or config.EXPORTS_DIR
+        if not outdir:
+            outdir = config.EXPORTS_DIR
+        try:
+            os.makedirs(outdir, exist_ok=True)
+        except OSError as e:
+            messagebox.showerror(
+                self.t("err_outdir_title"),
+                self.t("err_outdir_body", d=outdir, e=_safe_err(e)),
+            )
+            return
+        _init = save_open.unique_path(
+            os.path.join(outdir, config.win_safe_filename(f"{title}-vi{ext}")), reserve=False
+        )
+        path = filedialog.asksaveasfilename(
+            title=self.t("dlg_save_export"),
+            initialdir=outdir,
+            initialfile=os.path.basename(_init),  # realfix D2 (C/D8) + SAVE
+            filetypes=[(kind.upper(), f"*{ext}")],
+            defaultextension=ext,
+        )
+        if not path:
+            return
+        dst = code_of(self.dst_combo.get())
+        src = code_of(self.src_combo.get())
+        try:
+            from . import outdest
+
+            outdest.check_dest(path)  # FIXJ-P2: thiet bi / thu muc / pipe / CON, NUL... -> chan truoc khi ghi
+            try:
+                from . import pdf_password  # HARDEN G3
+
+                _locked = [f for f in self.files if pdf_password.output_policy(f) == "keep"]
+            except Exception:  # noqa: BLE001
+                _locked = []
+            if kind in ("docx", "epub", "txt") and _locked and not messagebox.askyesno(
+                    self.t("dlg_pw_title"), self.t("dlg_pw_export_plain", k=kind.upper()), default="no"):
+                return
+            if kind == "pdf":
+                path, warn = export_bilingual_pdf(path, title, self.pages, dst, src)
+                if _locked:
+                    pdf_password.protect_output(path, _locked[0])  # AES-256, kiem lai; loi -> xoa + raise
+                if warn:
+                    messagebox.showwarning(self.t("warn_font_title"), _user_text(warn, self._lang))
+            elif kind == "docx":
+                export_docx(path, title, self.pages, dst, src)
+            elif kind == "epub":
+                export_epub(path, title, self.pages, dst)
+            else:
+                export_txt(path, title, self.pages)
+            self.log(self.t("log_exported", path=path))
+            messagebox.showinfo(self.t("info_done_title"), self.t("info_exported", path=path))
+        except Exception as e:
+            # FIXJ-P (G3i I-6): truoc day str(e) tho ("[Errno 2] ... .sachdich-export-xxx.tmp")
+            try:
+                self.log(self.t("log_error", e=_safe_err(e)))
+            except Exception:  # noqa: BLE001
+                pass
+            messagebox.showerror(self.t("err_export_title"), _safe_err_box(e, self._lang, ctx="export"))
+
+    def _export_layout(self):
+        """Xuat PDF dich GIU NGUYEN bo cuc goc (dich de len vi tri cu)."""
+        # Checkbox "Giu nguyen bo cuc" da tat thi nut nay khong co tac
+        # dung - bao ro thay vi im lang dich bo cuc (truoc day checkbox
+        # khong duoc doc nen nut luon dich bo cuc bat ke lua chon).
+        if not self.layout_var.get():
+            messagebox.showinfo(
+                self.t("info_layout_off_title"),
+                self.t("info_layout_off_body"),
+            )
+            return
+        pdfs = [f for f in self.files if f.lower().endswith(".pdf")]
+        if not pdfs:
+            messagebox.showwarning(
+                self.t("warn_no_pdf_title"),
+                self.t("warn_no_pdf_body"),
+            )
+            return
+        from . import save_open
+
+        _ldir, _snote = save_open.resolve_dir(pdfs[0], self.settings, self._job_ask_dir)
+        self._report_save_note(_snote)
+        _ldir = _ldir or config.EXPORTS_DIR
+        if len(pdfs) == 1:
+            stem = os.path.splitext(os.path.basename(pdfs[0]))[0]
+            _init = save_open.unique_path(
+                os.path.join(_ldir, config.win_safe_filename(f"{stem}-vi-layout.pdf")), reserve=False
+            )
+            path = filedialog.asksaveasfilename(
+                title=self.t("dlg_save_layout_pdf"),
+                initialdir=_ldir,  # SAVE
+                initialfile=os.path.basename(_init),  # realfix D2 (C/D8) + SAVE: khong trung
+                filetypes=[("PDF", "*.pdf")],
+                defaultextension=".pdf",
+            )
+            targets = [(pdfs[0], path)] if path else []
+        else:
+            d = filedialog.askdirectory(title=self.t("dlg_save_layout_dir"), initialdir=_ldir)
+            if not d:
+                return
+            targets = [
+                (p, os.path.join(d, config.win_safe_filename(os.path.splitext(os.path.basename(p))[0] + "-vi-layout.pdf")))
+                for p in pdfs
+            ]
+        if not targets:
+            return
+        # FIXJ-P2: dich khong phai file thuong -> bao ro NGAY, khong dich / gui gi.
+        from . import outdest
+
+        for _s, _d in targets:
+            try:
+                outdest.check_dest(_d)
+            except outdest.OutputDestError as _e:
+                self.log("⚠ " + _safe_err(_e, self._lang))
+                messagebox.showerror(self.t("err_export_title"), _safe_err_box(_e, self._lang, ctx="export"))
+                return
+        self.set_status(self.t("status_layout"))
+        self.log(self.t("log_layout_start", n=len(targets)))
+        self._run_layout_export(targets)
+
+    def _run_layout_export(self, targets, force_overwrite=False):
+        """Chay xuat PDF giu bo cuc o luong nen (co the goi lai khi tu
+        thu lai sau khi bi chan). Nha cung cap loi giua luc xuat thi
+        giu lai targets + bao 'layout_blocked' de GUI hen gio tu xuat
+        lai, KHONG chet o buoc xuat."""
+        opts = self._current_options()
+        if force_overwrite:
+            # Nang cap ban offline -> online: ghi de dung file app da xuat.
+            opts = dict(opts, overwrite=True)
+
+        def _run():
+            try:
+                from .error_codes import (
+                    AllProvidersBlocked,
+                    GoogleVerificationNeeded,
+                    VerificationDeferredError,
+                )
+                from .pdf_tools import PDFError
+                from .pdf_translate import format_layout_report, translate_pdf_layout
+
+                summaries = []
+                offline_targets = []
+                # UIC E7: so lieu cho dong ket luan hop "Xuat xong"
+                _meta = {"files": 0, "skipped": 0, "errors": 0, "attn": 0}
+                for src, dst in targets:
+                    # FIXC (G3c NEW-MAJOR-1): chup che do LUC BAT DAU xuat file
+                    # nay - user co the doi che do GIUA luc file dang xuat (vd
+                    # bam "Che do" trong luc xuat); doc che do SAU KHI xuat xong
+                    # se thay che do MOI va vo tinh dua file (3) vao danh sach
+                    # tu xuat lai bang Google. File bat dau o che do (3) / khi
+                    # chua biet che do KHONG vao danh sach du user doi sau do.
+                    _mode_at_start = _translate_mode_of(self)
+                    # A-22: stage xuat PDF; A-21: file bi bo qua (da co
+                    # ban dich + khong ghi de) thi hien ro "Da bo qua".
+                    self.job_queue.put(("stage", ("saving", os.path.basename(src), None)))
+                    try:
+                        # RANGE: dot theo khoang -> chi dich lai trang co trong dot
+                        _ropts = self._range_export_opts(src, opts)
+                        _ropts = self._mode3_export_opts(src, _ropts)  # FIXM
+                        rep = translate_pdf_layout(src, dst, self.translator, _ropts, self.tesseract_cmd)
+                    except PDFError as _fe:  # HARDEN G3/G5: mat khau sai/Bo qua, o day -> bo RIENG file nay
+                        _m = _safe_err(_fe, getattr(self, "_lang", "vi"))
+                        summaries.append(f"{os.path.basename(src)}: {_m}")
+                        _meta["errors"] += 1
+                        self.job_queue.put(("file_status", (src, FILE_STATUS_TRANSLATE_ERROR)))
+                        self.job_queue.put(("log", "⚠ " + _m))
+                        continue
+                    summaries.append(self._layout_report_text(rep, format_layout_report))  # B5 + AE
+                    if rep.get("status") == "skipped":
+                        _meta["skipped"] += 1
+                    else:
+                        _meta["files"] += 1
+                        if self._layout_rep_needs_attention(rep):
+                            _meta["attn"] += 1
+                    from .online_policy import MAX_STALLS, pending_blocks
+
+                    # B2: doan offline + doan giu goc vi dich loi deu cho Google.
+                    _pend = pending_blocks(rep) if rep.get("status") != "skipped" else 0
+                    # OCRV: duong du phong nay cung ngung sau MAX_STALLS luot tu xuat
+                    # lai lien tiep khong giam doan cho (khong dich lai ca file mai mai).
+                    _stl = getattr(self, "_layout_stalls", None)
+                    if _stl is None:
+                        _stl = self._layout_stalls = {}
+                    if not getattr(self, "_offline_upgrade_run", False):
+                        _stl[dst] = (_pend, 0)  # user tu xuat (lai) -> dem lai tu 0
+                    elif _pend:
+                        _prev = _stl.get(dst)
+                        _cnt = (_prev[1] + 1) if _prev and _pend >= _prev[0] else 0
+                        _stl[dst] = (_pend, _cnt)
+                        if _cnt >= MAX_STALLS:
+                            _pend = 0
+                            _stl.pop(dst, None)
+                            from .warn_i18n import wmsg
+
+                            self.job_queue.put(("upgrade_skipped", wmsg(
+                                "offline_upgrade_gave_up", f=os.path.basename(dst),
+                                n=pending_blocks(rep), k=MAX_STALLS)))
+                    if _pend:
+                        # FIXC (G3c NEW-MAJOR-1): che do LUC BAT DAU XUAT FILE
+                        # nay quyet dinh - file bat dau o che do (3) "Chi dich
+                        # offline" (hoac khi chua biet che do vi settings.json
+                        # dang bi khoa) KHONG vao danh sach tu xuat lai bang
+                        # Google, ke ca khi user doi sang (1) truoc khi dot
+                        # xong. Chi file bat dau o che do cho phep online moi
+                        # duoc tu nang cap.
+                        if _mode_at_start not in ("offline_only", "unknown"):
+                            offline_targets.append((src, dst))
+                    if rep.get("status") == "skipped":
+                        self.job_queue.put(("file_status", (src, FILE_STATUS_SKIPPED)))
+                    else:
+                        # HARDEN G4: duong dan dai -> pdf_translate co the da rut ten
+                        self._output_paths[src] = rep.get("output_path") or dst
+                        if rep.get("output_path") and rep["output_path"] != dst:
+                            self._real_out[dst] = rep["output_path"]
+                    self.job_queue.put(("log", self.t("log_layout_done", path=rep.get("output_path") or dst)))
+                # File co khoi dich offline (bat dau xuat o che do cho phep online):
+                # giu lai de tu xuat lai (ghi de dung file app vua xuat) khi dich
+                # vu online tro lai. (FIXC: khong xoa ca danh sach o cuoi dot nua
+                # - moi file da duoc xet rieng luc bat dau xuat o tren; xoa o cuoi
+                # dot se vo tinh bo ca file bat dau luc con online.)
+                self._pending_offline_layout = offline_targets or None
+                self._layout_done_meta = _meta
+                self.job_queue.put(("layout_done", "\n\n".join(summaries)))
+            except (AllProvidersBlocked, VerificationDeferredError, GoogleVerificationNeeded) as e:
+                # Nha cung cap loi: giu targets de tu thu lai sau khi
+                # het chan / xac minh xong (xem handler layout_blocked).
+                self._pending_layout_targets = list(targets)
+                self.job_queue.put(("layout_blocked", e))
+            except Exception as e:
+                try:
+                    from . import crash_guard
+
+                    crash_guard.log_exception(e, where="export")  # GUARD: traceback vao log
+                except Exception:  # noqa: BLE001
+                    pass
+                self._layout_done_meta = None  # loi -> hop chi hien cau loi
+                self.job_queue.put(("layout_done", self.t("log_layout_error", e=_safe_err(e))))
+
+        # G3a: giu luong xuat de biet "dang ban" (khong chay nang cap offline
+        # song song tren cung translator).
+        self._layout_thread = threading.Thread(target=_run, daemon=True)
+        self._layout_thread.start()
+
+    def _layout_report_text(self, rep, fmt):
+        """Bao cao xuat 1 file (format_layout_report theo giao dien) + AE: dong
+        muc luc (bookmark) CHI khi PDF co muc luc - dat ngay truoc dong canh bao."""
+        format_layout_report = fmt  # pdf_translate.format_layout_report (truyen vao: nap tre)
+        text = format_layout_report(rep, getattr(self, "_lang", "vi"))  # ngon ngu giao dien
+        ol = rep.get("outline") or {}
+        try:
+            n = int(ol.get("entries") or 0)
+        except (TypeError, ValueError, AttributeError):
+            n = 0
+        if n <= 0:
+            return text
+        k = int(ol.get("kept") or 0)
+        if k:
+            line = self.t("report_outline_partial", a=int(ol.get("translated") or 0) + int(ol.get("no_text") or 0),
+                          n=n, k=k)
+        else:
+            line = self.t("report_outline_ok", n=n)
+        lines = text.split("\n")
+        heads = (self.t("lrep_nowarn"), self.t("lrep_warn", n=len(rep.get("warnings") or [])))
+        idx = next((i for i, ln in enumerate(lines) if ln in heads), len(lines))
+        lines.insert(idx, line)
+        return "\n".join(lines)
+
+    @staticmethod
+    def _layout_rep_needs_attention(rep):
+        """File xuat xong nhung co dieu user nen xem (offline, doan can kiem tra,
+        so lech, giu nguyen vi loi, loi kiem chung, canh bao)."""
+        try:
+            return bool(
+                rep.get("offline_blocks") or rep.get("review_blocks") or rep.get("num_fallback_blocks")
+                or rep.get("num_kept_blocks") or rep.get("failure_reasons")
+                or (rep.get("audit") or {}).get("errors") or rep.get("warnings")
+                or rep.get("status") not in ("ok", "skipped", None)
+            )
+        except AttributeError:
+            return True
+
+    @staticmethod
+    def _split_layout_report(text):
+        """Bao cao xuat -> (tom tat, chi tiet, so muc chi tiet). Tom tat = moi
+        dong khong thut le (ten file, so trang, trang thai, so doan, tieu de
+        nhom co dem so); chi tiet = cac dong '  - ...' kem ten file + tieu de
+        nhom cua chung. Khong bao gio lam mat dong nao."""
+        summary, details, n = [], [], 0
+        file_line = head = None
+        for ln in text.split("\n"):
+            if ln.startswith("  "):
+                if file_line is not None:
+                    details.append(file_line)
+                    file_line = None
+                if head is not None:
+                    details.append(head)
+                    head = None
+                details.append(ln)
+                n += 1
+                continue
+            summary.append(ln)
+            if not ln.strip():
+                file_line = head = None
+                if details and details[-1] != "":
+                    details.append("")
+            elif file_line is None and head is None and (not summary[:-1] or not summary[-2].strip()):
+                file_line, head = ln, None  # dong dau moi khoi = ten file
+            else:
+                head = ln
+        while details and not details[-1].strip():
+            details.pop()
+        return "\n".join(summary).strip("\n"), "\n".join(details), n
+
+    def _open_layout_done_dialog(self, text, written=None, wanted=None):
+        """Hop "Xuat PDF giu nguyen bo cuc xong" kieu E7 (UIC): DONG KET LUAN
+        truoc, tom tat tung file, chi tiet canh bao GAP sau nut '▸ Xem canh bao
+        chi tiet (N)'; Sao chep (ca bao cao) + Dong. Truoc: messagebox dai."""
+        meta = getattr(self, "_layout_done_meta", None)
+        self._layout_done_meta = None
+        old = getattr(self, "_layout_done_dialog", None)
+        try:
+            if old is not None and old.winfo_exists():
+                old.destroy()
+        except tk.TclError:
+            pass
+        summary, details, n_det = self._split_layout_report(text)
+        if written is not None and wanted is not None and written < wanted:
+            verdict, good = self.t("layout_verdict_write_fail", k=written, n=wanted), False
+        elif isinstance(meta, dict):
+            nf = int(meta.get("files") or 0)
+            if meta.get("errors"):
+                verdict, good = self.t("layout_verdict_errors", n=nf, e=int(meta["errors"])), False
+            elif meta.get("attn"):
+                verdict, good = self.t("layout_verdict_attn", n=nf, a=int(meta["attn"])), False
+            elif nf:
+                verdict, good = self.t("layout_verdict_ok", n=nf), True
+            else:
+                verdict, good = self.t("layout_verdict_skipped", k=int(meta.get("skipped") or 0)), True
+        else:
+            verdict, good = None, True
+        pal = self._palette()
+        win = tk.Toplevel(self)
+        self._layout_done_dialog = win
+        self._layout_done_text = text
+        self._layout_done_verdict = verdict
+        win.title(self.t("info_layout_done_title"))
+        win.transient(self)
+        try:
+            win.configure(bg=pal["surface"])
+        except (tk.TclError, KeyError):
+            pass
+        sh = max(360, self.winfo_screenheight() - 120)
+        sw = max(480, self.winfo_screenwidth() - 80)
+        _sc = self._ui_scale()
+        win.geometry(f"{min(int(640 * _sc), sw)}x{min(int(420 * _sc), sh)}")
+        win.minsize(min(440, sw), min(280, sh))
+        btns = ttk.Frame(win)  # nut pack TRUOC -> luon thay du o cua so nho
+        btns.pack(side="bottom", fill="x", padx=12, pady=(4, 12))
+        ttk.Button(btns, text=self.t("report_close"), command=win.destroy).pack(side="right", padx=4)
+
+        def _copy():
+            try:
+                self.clipboard_clear()
+                self.clipboard_append(((verdict + "\n\n") if verdict else "") + text)
+                self.set_status(self.t("report_copied"))
+            except tk.TclError:
+                pass
+
+        ttk.Button(btns, text=self.t("report_copy"), command=_copy).pack(side="right", padx=4)
+        ttk.Label(win, text=self.t("info_layout_done_title"), font=_ui_font(13, bold=True)).pack(
+            anchor="w", padx=12, pady=(12, 4)
+        )
+        body = ScrolledText(win, wrap="word", height=10, font=_ui_font(10), relief="flat")
+        body.pack(fill="both", expand=True, padx=12, pady=(0, 4))
+        dark = bool(self.settings.get("dark_mode", False))
+        try:
+            body.configure(bg=pal["surface"], fg=pal["text"], insertbackground=pal["text"])
+        except (tk.TclError, KeyError):
+            pass
+        body.tag_configure("verdict_ok", font=_ui_font(12, bold=True), foreground="#34D399" if dark else "#047857")
+        body.tag_configure("verdict_bad", font=_ui_font(12, bold=True), foreground="#FBBF24" if dark else "#B45309")
+        body.tag_configure("key", font=_ui_font(10, bold=True))
+        if verdict:
+            body.insert("end", verdict + "\n\n", "verdict_ok" if good else "verdict_bad")
+        first = True
+        for ln in summary.split("\n"):
+            if not ln.strip():
+                body.insert("end", "\n")
+                first = True
+                continue
+            body.insert("end", ln + "\n", "key" if first else ())
+            first = False
+        self._layout_details_shown = False
+        if details and n_det:
+            tog = ttk.Button(btns, text=self.t("report_details_show", n=n_det))
+            mark = {"i": None}
+
+            def _toggle():
+                body.configure(state="normal")
+                if self._layout_details_shown:
+                    body.delete(mark["i"], "end-1c")
+                    tog.configure(text=self.t("report_details_show", n=n_det))
+                    self._layout_details_shown = False
+                else:
+                    mark["i"] = body.index("end-1c")
+                    body.insert("end", "\n" + details)
+                    body.see(mark["i"])
+                    tog.configure(text=self.t("report_details_hide"))
+                    self._layout_details_shown = True
+                body.configure(state="disabled")
+
+            tog.configure(command=_toggle)
+            tog.pack(side="left", padx=4)
+            self._layout_details_btn = tog
+        else:
+            self._layout_details_btn = None
+        body.configure(state="disabled")
+        self._layout_done_body = body
+        win.bind("<Escape>", lambda _e: win.destroy())
+        try:
+            win.lift()
+            win.focus_set()
+        except tk.TclError:
+            pass
+        return win
+
+    def _show_report(self, silent=True):
+        if not self.pages:
+            if not silent:
+                messagebox.showinfo(self.t("report_title"), self.t("report_none"))
+            return
+        # FIXH-P (G3g G-3) / FIXM: DANG o che do (3) -> doan that bai: goi y tai bo
+        # offline, KHONG nhac Google; (1)/(2) -> tu dich lai khi dich vu ve.
+        _failed = any(p.get("translate_error") for p in self.pages)
+        _mark_offline_manual(self)  # FIXN (G3l M-2): truoc khi dem / viet bao cao
+        rep = quality_report(
+            self.pages,
+            next_action=(self.t("report_next_retry_mode3") if _translate_mode_of(self) in ("offline_only", "unknown")
+                         else self.t("report_next_retry")) if _failed else None,
+        )
+        text = format_report(
+            rep,
+            lang=getattr(self, "_lang", "vi"),
+            src_lang=self._current_options().get("src_lang"),
+        )
+        # N3: danh dau ro trang co doan dich OFFLINE (chat luong thap hon) ngay
+        # dau bao cao - se tu dich lai bang Google khi co lai.
+        # FIXH-P (G3g G-3): trang dich offline theo che do (3) KHONG duoc hua "tu
+        # dich lai bang Google" (khong tu nang cap) - dong rieng, khong co co ⚑.
+        _offp = [str(i + 1) for i, p in enumerate(self.pages)
+                 if p.get("offline") and not _page_mode3(p) and not p.get("offline_manual")]
+        _offm = [str(i + 1) for i, p in enumerate(self.pages)
+                 if p.get("offline") and not _page_mode3(p) and p.get("offline_manual")]
+        if _offm:  # FIXN (G3l M-2): khong hua tu dich lai - bam Dich lai
+            _shown = ", ".join(_offm[:12]) + (" …" if len(_offm) > 12 else "")
+            text = self.t("report_offline_line_manual", n=len(_offm), pages=_shown) + "\n" + text
+        _offq = [str(i + 1) for i, p in enumerate(self.pages) if p.get("offline") and _page_mode3(p)]
+        if _offq:
+            _shown = ", ".join(_offq[:12]) + (" …" if len(_offq) > 12 else "")
+            text = self.t("report_mode3_offline_line", n=len(_offq), pages=_shown) + "\n" + text
+        if _offp:
+            _shown = ", ".join(_offp[:12]) + (" …" if len(_offp) > 12 else "")
+            text = self.t("report_offline_line", n=len(_offp), pages=_shown) + "\n" + text
+        # realfix D2 (F/P-F2): doan online co ky hieu y khoa lech ban goc.
+        _rvp = [(i + 1, _page_review_n(p)) for i, p in enumerate(self.pages) if _page_review_n(p)]
+        if _rvp:
+            _shown = ", ".join(str(i) for i, _n in _rvp[:12]) + (" …" if len(_rvp) > 12 else "")
+            text = self.t("report_symbol_review_line", n=sum(n for _i, n in _rvp), pages=_shown) + "\n" + text
+        if self._online_only():  # G3a: bao cao ghi ro che do
+            text = self.t("mode_online_only") + "\n" + text
+        text = self._user_report_text(text)  # G3a MAJOR-5: khong ma loi / ma doan
+        # OCRV E7: dong KET LUAN dau hop (du / chua du + so doan chua dich + trang).
+        _un = int(rep.get("untranslated_paragraphs") or 0)
+        _fp = rep.get("failed_pages") or []
+        if _un:
+            _pg = ", ".join(str(x) for x in _fp[:12]) + (" …" if len(_fp) > 12 else "")
+            verdict = (self.t("report_verdict_missing", n=_un, pages=_pg or "?"), False)
+        elif int(rep.get("offline_paragraphs") or 0) + int(rep.get("offline_manual_paragraphs") or 0):
+            verdict = (self.t("report_verdict_offline", n=int(rep.get("offline_paragraphs") or 0)
+                              + int(rep.get("offline_manual_paragraphs") or 0)), False)
+        elif int(rep.get("mode3_offline_paragraphs") or 0) and not self._range_limited_files():
+            # FIXH-P (G-3): (3) la lua chon cua user -> du = du (khong ha muc).
+            verdict = (self.t("report_verdict_mode3", p=int(rep.get("pages") or len(self.pages)),
+                              n=int(rep["mode3_offline_paragraphs"])), True)
+        elif self._range_limited_files():
+            verdict = (self.t("report_verdict_range_ok", p=int(rep.get("pages") or len(self.pages))), True)
+        else:
+            verdict = (self.t("report_verdict_ok", p=int(rep.get("pages") or len(self.pages))), True)
+        # RANGE: trang ngoai khoang = theo lua chon cua user (khong phai loi).
+        _rl = self._range_limited_files()
+        if _rl:
+            from . import page_range as _PR
+
+            text = "\n".join(self.t("range_report_line", name=os.path.basename(f), r=_PR.display(g) or "-",
+                                     rest=_PR.display(_PR.complement(g, n))) for f, _k, n, g in _rl[:10]) + "\n" + text
+        self._report_verdict = verdict
+        self.log(verdict[0] + "\n" + text)
+        if not silent:
+            self._open_report_dialog(text, verdict=verdict)
+
+    # Tieu de phan chi tiet trong format_report (vi/en/fr) - tach o day.
+    @staticmethod
+    def _report_heads(key):
+        """Tieu de trong format_report (quality.REPORT_TEXT) o ca 3 ngon ngu."""
+        from .quality import REPORT_TEXT
+
+        return tuple(REPORT_TEXT[lg][key] for lg in ("vi", "en", "fr") if lg in REPORT_TEXT)
+
+    @classmethod
+    def _split_report(cls, text):
+        """Tach bao cao: (tom tat, chi tiet). Khong co tieu de chi tiet ->
+        (toan bo, ""). Khong bao gio lam mat dong nao."""
+        for head in cls._report_heads("warn_head"):
+            key = "\n" + head
+            i = text.find(key)
+            if i >= 0:
+                return text[:i].rstrip("\n"), text[i + 1 :]
+        return text, ""
+
+    def _open_report_dialog(self, text, verdict=None):
+        """Hop Bao cao chat luong (fix45 E7): TOM TAT truoc (do bao phu,
+        trang xong, OCR, 'Can ban chu y' in dam), chi tiet tung trang GAP
+        LAI sau nut '▸ Xem chi tiet (N muc)'. Co nut Sao chep + Dong.
+        Truoc day: messagebox dai ca trang, chi tiet lan vao tom tat."""
+        old = getattr(self, "_report_dialog", None)
+        try:
+            if old is not None and old.winfo_exists():
+                old.destroy()
+        except tk.TclError:
+            pass
+        summary, details = self._split_report(text)
+        pal = self._palette()
+        win = tk.Toplevel(self)
+        self._report_dialog = win
+        self._report_text_full = text
+        win.title(self.t("report_quality_title"))
+        win.transient(self)
+        try:
+            win.configure(bg=pal["surface"])
+        except (tk.TclError, KeyError):
+            pass
+        sh = max(400, self.winfo_screenheight() - 120)
+        sw = max(480, self.winfo_screenwidth() - 80)
+        _sc = self._ui_scale()
+        win.geometry(f"{min(int(720 * _sc), sw)}x{min(int(560 * _sc), sh)}")
+        win.minsize(min(480, sw), min(320, sh))
+        # Nut duoi cung pack TRUOC -> luon thay du cua so nho.
+        btns = ttk.Frame(win)
+        btns.pack(side="bottom", fill="x", padx=12, pady=(4, 12))
+        ttk.Button(btns, text=self.t("report_close"), command=win.destroy).pack(side="right", padx=4)
+
+        def _copy():
+            try:
+                self.clipboard_clear()
+                self.clipboard_append(text)
+                self.set_status(self.t("report_copied"))
+            except tk.TclError:
+                pass
+
+        self._report_copy_btn = ttk.Button(btns, text=self.t("report_copy"), command=_copy)
+        self._report_copy_btn.pack(side="right", padx=4)
+        lines = summary.split("\n")
+        # OCRV E7: tieu de = dong "=== ... ===" (KHONG phai dong dau: truoc do co
+        # the chen dong offline / ky hieu / che do -> tieu de dai bi cat, "===" lot
+        # vao than). Cac dong chen truoc tieu de -> dua xuong ngay duoi ket luan.
+        _ti = next((i for i, ln in enumerate(lines) if ln.strip().startswith("===")), None)
+        if _ti is None:
+            title, pre, lines = self.t("report_quality_title"), [], [""] + lines
+        else:
+            title, pre = lines[_ti].strip("= ").strip(), [ln for ln in lines[:_ti] if ln.strip()]
+            lines = [lines[_ti]] + lines[_ti + 1:]
+        ttk.Label(win, text=title, font=_ui_font(13, bold=True)).pack(
+            anchor="w", padx=12, pady=(12, 4)
+        )
+        body = ScrolledText(win, wrap="word", height=12, font=_ui_font(10), relief="flat")
+        body.pack(fill="both", expand=True, padx=12, pady=(0, 4))
+        dark = bool(self.settings.get("dark_mode", False))
+        body.tag_configure("key", font=_ui_font(10, bold=True))
+        body.tag_configure(
+            "attn", font=_ui_font(10, bold=True), foreground="#FBBF24" if dark else "#B45309"
+        )
+        body.tag_configure("head", font=_ui_font(10, bold=True))
+        try:
+            body.configure(bg=pal["surface"], fg=pal["text"], insertbackground=pal["text"])
+        except (tk.TclError, KeyError):
+            pass
+        attn_heads = self._report_heads("attention_head")
+        body.tag_configure("verdict_ok", font=_ui_font(12, bold=True), foreground="#34D399" if dark else "#047857")
+        body.tag_configure("verdict_bad", font=_ui_font(12, bold=True), foreground="#FBBF24" if dark else "#B45309")
+        if verdict:
+            body.insert("end", verdict[0] + "\n", "verdict_ok" if verdict[1] else "verdict_bad")
+            _nw = 0
+            _in_attn = False
+            for ln in lines[1:]:
+                if ln.strip() in attn_heads:
+                    _in_attn = True
+                elif _in_attn and ln.startswith("  • "):
+                    _nw += 1
+                elif _in_attn and ln.strip() and not ln.startswith(" "):
+                    _in_attn = False
+            if _nw:
+                body.insert("end", self.t("report_verdict_warns", w=_nw) + "\n", "key")
+        for ln in pre:
+            body.insert("end", ln + "\n", "attn")
+        if verdict or pre:
+            body.insert("end", "\n")
+        for i, ln in enumerate(lines[1:]):
+            if not ln.strip():
+                body.insert("end", "\n")
+                continue
+            if i < 2 and ":" in ln:
+                # 2 dong dau: do bao phu + so trang xong -> in dam (y trong tam).
+                body.insert("end", ln + "\n", "key")
+            elif ln.strip() in attn_heads:
+                body.insert("end", ln + "\n", "attn")
+            elif not ln.startswith(" ") and ln.rstrip().endswith(":"):
+                body.insert("end", ln + "\n", "head")
+            else:
+                body.insert("end", ln + "\n")
+        n_det = sum(1 for ln in details.split("\n")[1:] if ln.strip())
+        self._report_details_shown = False
+        self._report_details_mark = None
+        if details and n_det:
+            self._report_toggle_btn = ttk.Button(
+                btns, text=self.t("report_details_show", n=n_det)
+            )
+
+            def _toggle():
+                if self._report_details_shown:
+                    body.configure(state="normal")
+                    body.delete(self._report_details_mark, "end-1c")  # giu newline cuoi cua Tk
+                    body.configure(state="disabled")
+                    self._report_toggle_btn.configure(text=self.t("report_details_show", n=n_det))
+                    self._report_details_shown = False
+                else:
+                    body.configure(state="normal")
+                    self._report_details_mark = body.index("end-1c")
+                    body.insert("end", "\n" + details, "detail")
+                    body.configure(state="disabled")
+                    body.see(self._report_details_mark)
+                    self._report_toggle_btn.configure(text=self.t("report_details_hide"))
+                    self._report_details_shown = True
+
+            self._report_toggle_btn.configure(command=_toggle)
+            self._report_toggle_btn.pack(side="left", padx=4)
+        else:
+            self._report_toggle_btn = None
+        body.configure(state="disabled")
+        self._report_body = body
+        win.bind("<Escape>", lambda _e: win.destroy())
+        try:
+            win.lift()
+            win.focus_set()
+        except tk.TclError:
+            pass
+        return win
+
+    # ------------------------------------------------------------------ cap nhat (A-26, V1)
+    def _start_update_check(self, manual=False):
+        """Kiem tra ban moi o luong nen: latest_release() co the mat ~10s
+        khi mat mang nen khong goi o luong chinh. Ket qua ve queue.
+
+        FIXN (G3l M-1): dang o che do (3) "Chỉ dịch offline" (chuoi hua "khong dung
+        mang khi dang o che do nay") -> KHONG tu kiem tra luc mo app. ``manual=True``
+        = user tu bam (vd "Thu lai" sau khi cap nhat that bai) -> van kiem."""
+        if not manual and _translate_mode_of(self) == "offline_only":
+            return
+
+        def _run():
+            try:
+                state = update_mod.update_state()
+            except Exception as e:  # noqa
+                self.job_queue.put(("update_error", str(e)))
+                return
+            self.job_queue.put(("update_state", state))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _apply_update_state(self, state):
+        """Ve pill cap nhat o header theo trang thai (A-26)."""
+        self._update_state = state or {}
+        status = self._update_state.get("status", "up-to-date")
+        tag = self._update_state.get("tag") or ""
+        pill = getattr(self, "_update_pill", None)
+        if pill is None:
+            return
+        if status == "up-to-date":
+            pill.pack_forget()
+            self.after_idle(self._fit_header)
+            return
+        if status == "available":
+            pill.configure(
+                text=self.t("update_pill_available", tag=tag),
+                bg="#DBEAFE",
+                fg="#1E40AF",
+            )
+        elif status == "staged":
+            pill.configure(
+                text=self.t("update_pill_staged", tag=tag),
+                bg="#DCFCE7",
+                fg="#166534",
+            )
+        elif status == "blocked":
+            # Kho rieng tu: khong doc duoc release an danh -> noi ro 1 lan
+            # trong nhat ky, pill mo trang Releases (khong im lang "moi nhat").
+            pill.configure(
+                text=self.t("update_pill_blocked"),
+                bg="#FEF3C7",
+                fg="#92400E",
+            )
+            if not getattr(self, "_update_blocked_logged", False):
+                self._update_blocked_logged = True
+                self.log(self.t("update_blocked_line"))
+        else:  # "unsupported": khong tu cap nhat duoc (Linux / chua dong goi).
+            pill.configure(
+                text=self.t("update_pill_unsupported"),
+                bg="#F1F5F9",
+                fg="#475569",
+            )
+        pill.pack(side="right", padx=(0, 8))
+        self.after_idle(self._fit_header)
+        if getattr(self, "_retry_update_pending", False) and status in ("available", "staged"):
+            self._retry_update_pending = False
+            self._on_update_pill_click()
+
+    def _fit_header(self):
+        """fix45 E6: header chat (en/fr 125% + pill cap nhat) -> an dong huong
+        dan '2 buoc' (da co cac the danh so 1-4) de pill KHONG bi cat chu.
+        Pill cap nhat la thong tin can bam, uu tien hon dong huong dan."""
+        head = getattr(self, "_header", None)
+        steps = getattr(self, "_header_steps", None)
+        if head is None or steps is None:
+            return
+        try:
+            hw = head.winfo_width()
+            if hw < 200:
+                return
+            others = sum(
+                c.winfo_reqwidth() + 16 for c in head.winfo_children()
+                if c is not steps and c.winfo_manager()
+            )
+            fits = others + steps.winfo_reqwidth() + 20 <= hw
+            if fits and not steps.winfo_manager():
+                first = head.winfo_children()[0]
+                steps.pack(side="left", padx=(12, 0), after=first)
+            elif not fits and steps.winfo_manager():
+                steps.pack_forget()
+        except tk.TclError:
+            pass
+
+    def _check_setup_failure(self):
+        """v1.6.7: lan cap nhat bang Setup truoc that bai (app da tu mo lai ban
+        cu) -> bao 1 cau de hieu + cho thu lai, khong de loi chi nam trong log."""
+        try:
+            line = update_mod.last_setup_failure()
+        except Exception:
+            line = None
+        if not line:
+            return
+        update_mod.ack_setup_failure(line)
+        self.log(line)
+        if messagebox.askyesno(self.t("update_failed_title"), self.t("update_setup_failed")):
+            self._retry_update_pending = True
+            self._start_update_check(manual=True)  # FIXN: user bam co -> kiem ca o (3)
+
+    def _on_update_pill_click(self, _event=None):
+        """Bam pill cap nhat (A-26): co ban moi -> tai + staging o luong nen;
+        da staging -> hoi roi cai; khong tu cap nhat duoc -> mo Releases."""
+        if self._update_downloading:
+            return
+        state = self._update_state or {}
+        status = state.get("status")
+        if status == "available":
+            self._update_downloading = True
+            pill = getattr(self, "_update_pill", None)
+            if pill is not None:
+                pill.configure(
+                    text=self.t("update_pill_downloading", tag=state.get("tag") or ""),
+                    bg="#FEF3C7",
+                    fg="#92400E",
+                )
+            threading.Thread(target=self._download_update_bg, daemon=True).start()
+        elif status == "staged":
+            self._install_staged_update()
+        elif status == "unsupported":
+            try:
+                webbrowser.open(update_mod.RELEASES_PAGE)
+            except Exception:
+                pass
+        elif status == "blocked":
+            if messagebox.askyesno(
+                self.t("update_blocked_title"), self.t("update_blocked_body")
+            ):
+                try:
+                    webbrowser.open(update_mod.RELEASES_PAGE)
+                except Exception:
+                    pass
+
+    def _download_update_bg(self):
+        """Tai + staging ban moi o luong nen (A-26)."""
+        try:
+            release = update_mod.latest_release()
+            if release is None:
+                raise RuntimeError(self.t("update_err_no_release"))
+            install = update_mod.install_directory()
+            if install is None:
+                raise RuntimeError(self.t("update_err_no_install"))
+            update_mod.stage_update(release, install)
+        except Exception as e:  # noqa
+            self.job_queue.put(("update_error", str(e)))
+            return
+        self.job_queue.put(("update_staged", release.tag))
+
+    def _install_staged_update(self):
+        """Cai ban da staging: hoi xac nhan -> khoi dong helper doi cho ->
+        dong app (helper tu mo lai ban moi, co rollback)."""
+        state = self._update_state or {}
+        tag = state.get("tag") or ""
+        if not messagebox.askyesno(
+            self.t("update_confirm_install_title"),
+            self.t("update_confirm_install_body", tag=tag),
+        ):
+            return
+        try:
+            install = update_mod.install_directory()
+            if install is None:
+                raise RuntimeError(self.t("update_err_no_install"))
+            # GWIN P3: "Cua so rieng" chay tach roi (o lai sau khi app thoat) va
+            # giu file SachDichPro.exe/_internal -> dong THAT truoc khi thay file,
+            # va noi cho user biet (lan dich sau tu mo lai). Trinh duyet that
+            # cua user KHONG bi dong (chi worker cua so rieng cua app).
+            try:
+                from .google_browser import persistent_worker_alive, shutdown_app_window
+
+                if persistent_worker_alive():
+                    self.set_status(self.t("update_closing_google"))
+                    self.update_idletasks()
+                    shutdown_app_window(worker=self.translator.take_browser_worker())
+            except Exception:  # noqa: BLE001
+                pass
+            update_mod.launch_updater(install)
+        except Exception as e:  # noqa
+            messagebox.showerror(
+                self.t("update_confirm_install_title"), self.t("update_error", e=_safe_err(e))
+            )
+            return
+        self.destroy()
+
+    # ------------------------------------------------------------------ xac minh Google (Nhom E, V1)
+    def _verify_dialog_open(self):
+        """Hop xac minh co dang mo khong (de tranh mo trung 2 hop)."""
+        win = getattr(self, "_verify_dialog", None)
+        if win is None:
+            return False
+        try:
+            return bool(win.winfo_exists())
+        except Exception:
+            return False
+
+    def _verify_wait_text(self):
+        """Thoi gian cho Google mo lai (vd '10 phút') cho thong bao E27:
+        lay tu cooldown Google con lai, mac dinh 600s neu chua co."""
+        try:
+            sec = self.translator.cooldown.remaining("google")
+        except Exception:
+            sec = 0
+        if not sec or sec <= 0:
+            sec = 600.0
+        m = max(1, (int(sec) + 59) // 60)
+        return self.t("verify_wait_minutes", m=m)
+
+    def _pause_point(self):
+        """Diem dung an toan giua cac trang/file (chi goi tu luong nen).
+        Neu translator vua bao can xac minh Google (CAPTCHA hoac 429)
+        thi TAM DUNG dot tai day: luong cho den khi user tra loi hop
+        xac minh (mo khoa) hoac bam Dung. E27: da xac minh 1 lan trong
+        dot nay thi khong dung lai nua (tranh mo trinh duyet vong lap).
+        Gioi han: neu URL xuat hien GIUA 1 trang dang dich (vd: request
+        30s) thi dot chi dung o trang ke tiep, khong cat ngang request."""
+        try:
+            url = getattr(self.translator, "last_verification_url", None)
+        except Exception:
+            url = None
+        if url and not self._verified_once and url != getattr(self, "_verify_offered_url", None):
+            self._job_pause.set()
+        while self._job_pause.is_set() and not self.job_stop.is_set():
+            time.sleep(0.2)
+        # final2: user bam Tam dung -> cho giua 2 trang (khong goi dich vu).
+        if self._user_pause.is_set():
+            self.job_queue.put(("paused_idle", None))
+        while self._user_pause.is_set() and not self.job_stop.is_set():
+            time.sleep(0.05)
+
+    def _check_mid_job_verification(self):
+        """Giua dot (goi tu _poll_queue, luong chinh): translator vua bao
+        can xac minh Google -> tam dung dot + mo hop xac minh NGAY (mo
+        trinh duyet 1 lan trong _show_verification_dialog), khong doi
+        toi cuoi dot. E27: da xac minh 1 lan thi khong mo lai."""
+        if not (self.job_thread and self.job_thread.is_alive()):
+            return
+        # fix45: user tu dong cua so Google, app vua mo lai -> bao 1 lan.
+        try:
+            if getattr(self.translator, "browser_reopened_notice", None):
+                self.translator.browser_reopened_notice = None
+                self.set_status(self.t("browser_reopened"))
+                self.log("↻ " + self.t("browser_reopened"))
+                self._google_status_apply("open")
+        except Exception:
+            pass
+        # R5 (v1.6.6, duong browser): cua so webview TU hien khi gap
+        # CAPTCHA; GUI chi hien thong bao nhe + nut 'De sau', KHONG mo
+        # them trinh duyet he thong, KHONG mo lap. Khi worker bao het
+        # cho xac minh thi an thong bao.
+        try:
+            browser_active = bool(getattr(self.translator, "browser_verification_active", False))
+        except Exception:
+            browser_active = False
+        if browser_active:
+            # realfix D2: user da chon "Dich offline ngay" o thong bao -> khong
+            # mo lai trong lan cho nay (worker co the con bao active ~1 s).
+            if not getattr(self, "_browser_wait_dialog", None) and not getattr(self, "_bw_offline_chosen", False):
+                self._show_browser_wait_notice()
+            return
+        self._bw_offline_chosen = False
+        if getattr(self, "_browser_wait_dialog", None):
+            self._hide_browser_wait_notice()
+        if self._verify_dialog_open():
+            return
+        if self._verified_once:
+            return
+        try:
+            url = getattr(self.translator, "last_verification_url", None)
+        except Exception:
+            url = None
+        if not url or url == getattr(self, "_verify_offered_url", None):
+            return
+        self._verify_offered_url = url
+        self._job_pause.set()
+        try:
+            self.progress_label.config(text=self.t("stage_verification"))
+            self.set_status(self.t("stage_verification"))
+        except Exception:
+            pass
+        self._show_verification_dialog(url)
+
+    def _maybe_offer_verification(self):
+        """Cuoi dot: neu dot nay Google tra CAPTCHA thi mo hop xac minh.
+        E27: user da xac minh 1 lan trong dot nay ma Google van chan thi
+        KHONG mo lai trinh duyet (cookie xac minh khong chuyen sang app)
+        - chi bao app se tu thu lai sau khi het thoi gian cho."""
+        if self._verify_dialog_open():
+            return
+        try:
+            url = getattr(self.translator, "last_verification_url", None)
+        except Exception:
+            url = None
+        if not url:
+            return
+        if self._verified_once:
+            self._verified_once = False
+            messagebox.showinfo(
+                self.t("verify_still_blocked_title"),
+                self.t("verify_still_blocked_body", wait=self._verify_wait_text()),
+            )
+            return
+        self._show_verification_dialog(url)
+
+    def _show_verification_dialog(self, url):
+        """Hop xac minh Google: mo trinh duyet 1 lan khi hop hien, 3 nut:
+        Da xac minh -> mark_google_verified + dich tiep (chi dich lai
+        khoi loi, khoi da dich nho TM); De sau -> defer; Mo lai trinh
+        duyet -> mo lai URL. KHONG tu dong dong sau 600s (hop do user
+        chu dong dong - timeout 600s cua VI chi ap dung cho cho tu dong)."""
+        self._attn_notify("captcha")  # T5: Google can ban xac minh -> bao ngay
+        win = tk.Toplevel(self)
+        self._verify_dialog = win
+        win.title(self.t("verify_title"))
+        win.transient(self)
+        # Tat hop bang nut X = 'De sau' (defer + mo khoa dot neu dang
+        # tam dung giua dot) - khong duoc de dot treo mai mai.
+        win.protocol("WM_DELETE_WINDOW", lambda: self._verify_deferred(win))
+        ttk.Label(win, text=self.t("verify_title"), font=_ui_font(12, bold=True)).pack(
+            anchor="w", padx=12, pady=(12, 4)
+        )
+        ttk.Label(
+            win, text=self.t("verify_body"), wraplength=int(590 * self._ui_scale()), justify="left"
+        ).pack(
+            anchor="w", padx=12, pady=(0, 12)
+        )
+        btns = ttk.Frame(win)
+        btns.pack(fill="x", padx=12, pady=(0, 12))
+        ttk.Button(
+            btns,
+            text=self.t("verify_btn_verified"),
+            command=lambda: self._verify_confirmed(win),
+            style="Primary.TButton",
+        ).pack(side="left", padx=3)
+        ttk.Button(
+            btns,
+            text=self.t("verify_btn_reopen"),
+            command=lambda: open_verification_in_browser(url),
+        ).pack(side="left", padx=3)
+        ttk.Button(
+            btns,
+            text=self.t("verify_btn_later"),
+            command=lambda: self._verify_deferred(win),
+        ).pack(side="left", padx=3)
+        # Vua noi dung: hop co dinh 620x340 cu de lai khoang trong xam
+        # lon phia duoi (R2 - chup that thay khoang trong ~150px); do
+        # chieu cao theo noi dung thuc (khoa 220..460 de tieng Phap
+        # dai van vua) roi moi can giua cua so chinh.
+        # fix45 E6: rong/cao theo he so phong chu (125% khong cat nut).
+        self._place_dialog(win, 620, 220, 460)
+        # v1.6.6 (11:31): hop PHAI hien truoc cua so chinh, khong duoc
+        # chim sau - user phai thay ngay khi Google can xac minh.
+        # Ghi log ro de sau nay doan duoc (dot tam dung, doan da dich
+        # duoc giu nguyen, cho xac minh xong dich tiep).
+        try:
+            win.lift()
+            win.focus_force()
+        except Exception:
+            pass
+        try:
+            self.log(self.t("log_wait_verification"))
+        except Exception:
+            pass
+        # Mo trinh duyet ngay khi hop hien (VI: cua so Google tu mo).
+        open_verification_in_browser(url)
+
+    def _verify_confirmed(self, win):
+        """User bam 'Da xac minh, dich tiep': xoa cooldown Google + co 'de
+        sau', danh dau da xac minh 1 lan (E27), dong hop, dich tiep dot
+        (resume=True - TM bo qua khoi da dich).
+        Giua dot (dot dang tam dung cho xac minh): KHONG mo dot moi ngay
+        (thread van song se bao 'dang chay') - dat co khoi dong lai, dung
+        dot hien tai; handler 'done' se goi _start_job(resume=True) de
+        dich lai khoi loi."""
+        try:
+            self.translator.mark_google_verified()
+        except Exception:
+            pass
+        self._verified_once = True
+        try:
+            win.destroy()
+        except Exception:
+            pass
+        self._verify_dialog = None
+        if self._job_pause.is_set() and self.job_thread and self.job_thread.is_alive():
+            self._verify_restart_pending = True
+            self.job_stop.set()
+            self._job_pause.clear()
+            try:
+                self.set_status(self.t("stage_verified"))
+            except Exception:
+                pass
+            return
+        # v1.6.6: hop xac minh mo ra vi XUAT PDF bi chan (khong phai dot
+        # dich) -> xuat lai PDF thay vi dich lai dot.
+        if getattr(self, "_pending_layout_targets", None):
+            targets = self._pending_layout_targets
+            self._pending_layout_targets = None
+            try:
+                self._cancel_auto_resume()
+            except Exception:
+                pass
+            self._run_layout_export(targets)
+            return
+        self._start_job(resume=True)
+
+    def _verify_deferred(self, win):
+        """User bam 'De sau' (hoac tat hop bang X): nho de dot sau bo qua
+        Google; neu dot dang tam dung giua dot thi mo khoa de dich tiep
+        bang provider khac + xoa URL xac minh de cuoi dot khong hoi lai."""
+        try:
+            self.translator.defer_google_verification()
+        except Exception:
+            pass
+        try:
+            self.translator.last_verification_url = None
+        except Exception:
+            pass
+        try:
+            win.destroy()
+        except Exception:
+            pass
+        self._verify_dialog = None
+        if getattr(self, "_job_pause", None) is not None:
+            self._job_pause.clear()
+
+    # ------------------------------------------------------------------ cho xac minh (duong browser R5)
+    def _cleanup_job_temp(self, startup=False):
+        """HARDEN G5: xoa file tam SOT cua app (mau ten tam, cu hon 60 s) trong
+        thu muc ban dich + exports. Khong dung file nao khac. startup=True (mo
+        app): them thu muc cac file nguon (dot tam dung) + thu muc luu co dinh."""
+        if getattr(self, "_destroying", False):
+            return
+        if startup and self._gui_busy():
+            return  # dang co viec ghi file -> khong dung vao (lan sau don)
+        try:
+            from . import disk_budget
+            from .warn_i18n import for_user, wmsg
+
+            dirs = {os.path.dirname(p) for p in (self._output_paths or {}).values() if p}
+            if startup:
+                dirs |= {os.path.dirname(f) for f in (self.files or []) if f}
+                _fx = (self.settings.get("output_dir") or "").strip()
+                if self.settings.get("save_location") == "fixed" and _fx:
+                    dirs.add(_fx)
+            dirs = {d for d in dirs if d and os.path.isdir(d)}
+            n, b = disk_budget.cleanup_job_temp(dirs | {config.EXPORTS_DIR})
+            if n:
+                self.log("ⓘ " + for_user(wmsg("disk_cleaned", n=n, mb=f"{b / 1048576:.1f}"),
+                                         getattr(self, "_lang", "vi")))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _unlock_deferred_pdf(self, f, restored):
+        """FIXF-P (G3e-M5): mo khoa PDF can mat khau LUC TOI file do. Tra ve
+        (so trang, trang chon|None) de dich tiep, hoac None = bo RIENG file nay:
+        - dot tu dich tiep (sau mat dien / khoi dong lai, khong ai ngoi may) hoac
+          hop mat khau het han khong ai tra loi -> trang thai "Cần mật khẩu",
+          giu trong danh sach, bao cuoi dot (thong bao T5);
+        - user bam "Bỏ qua file này" / sai 3 lan -> bo file nhu truoc.
+        Mat khau khong bao gio vao log / opts / self.*."""
+        from . import pdf_password
+        from .pdf_password import PdfPasswordError
+
+        if self.job_stop.is_set():
+            return None
+        try:
+            if getattr(self, "_ar_unattended", False):
+                raise PdfPasswordError("unattended", f, "unattended")
+            self.job_queue.put(("file_status", (f, FILE_STATUS_TRANSLATING)))
+            pdf_password.unlock(f)
+            n = pdf_page_count(f)
+        except PdfPasswordError as e:
+            if getattr(e, "reason", "") in ("timeout", "unattended", "stopped"):
+                self._job_pw_skipped = list(getattr(self, "_job_pw_skipped", None) or []) + [f]
+                _lk = "log_pw_stopped" if getattr(e, "reason", "") == "stopped" else "log_pw_need"
+                if _lk == "log_pw_stopped":
+                    self._job_pw_stopped = f  # FIXG-P (G3f-M5-e): cau ket qua noi dung ly do
+                self.job_queue.put(("log", "ⓘ " + self.t(_lk, name=os.path.basename(f))))
+                self.job_queue.put(("file_status", (f, FILE_STATUS_NEED_PASSWORD)))
+                return None
+            self.job_queue.put(("log", self.t("log_skip_file", name=os.path.basename(f),
+                                              e=_safe_err(e, getattr(self, "_lang", "vi")))))
+            self.job_queue.put(("file_status", (f, FILE_STATUS_TRANSLATE_ERROR)))
+            return None
+        except Exception as e:  # noqa: BLE001 - file hong: bo RIENG file nay
+            self.job_queue.put(("log", self.t("log_skip_file", name=os.path.basename(f),
+                                              e=_safe_err(e, getattr(self, "_lang", "vi")))))
+            self.job_queue.put(("file_status", (f, FILE_STATUS_TRANSLATE_ERROR)))
+            return None
+        self._job_npages[f] = n
+        _keep = {p.get("page_in_file", i) for i, p in enumerate(restored.get(f) or [])}
+        _sel = self._range_pages_for(f, n, _keep)
+        if _sel is not None and not _sel:
+            self._job_npages.pop(f, None)
+            self.job_queue.put(("file_status", (f, FILE_STATUS_SKIPPED)))
+            return None
+        return n, _sel
+
+    def _ask_pdf_password(self, path, attempt, max_attempts, wrong):
+        """HARDEN G3: -> None (Bo qua file) | (mat_khau, ban_dich_khong_mat_khau).
+        Mat khau chi nam trong bien cuc bo: KHONG log, KHONG settings, KHONG self.*.
+        Goi tu LUONG NEN: tu chuyen sang luong Tk, cho bang Event.
+
+        FIXF-P (G3e-M5): hop co HAN (PW_PROMPT_TIMEOUT_S, test: bien moi truong
+        SACHDICH_TEST_PW_TIMEOUT): khong ai tra loi -> tu dong, raise
+        PdfPasswordError(reason="timeout") -> dot bo RIENG file nay ("Cần mật
+        khẩu"), khong dung ca dot; mo hop thi bao Windows (T5) ngay."""
+        from .pdf_password import PdfPasswordError
+
+        done = threading.Event()
+        box = {}
+        # FIXG-P (G3f-M5-e): nut Dung chi ap cho hop hoi TU DOT DICH dang chay (job_stop
+        # con bat sau 1 dot da dung khong duoc dong hop cua viec khac, vd xuat bo cuc).
+        _in_job = threading.current_thread() is getattr(self, "job_thread", None)
+
+        def _stopping():
+            return _in_job and self.job_stop.is_set()
+        try:
+            _limit = float(os.environ.get("SACHDICH_TEST_PW_TIMEOUT") or PW_PROMPT_TIMEOUT_S)
+        except ValueError:
+            _limit = PW_PROMPT_TIMEOUT_S
+        _mins = max(1, int(round(_limit / 60.0)))
+
+        def _show():
+            try:
+                if box.get("stopped") or _stopping():
+                    return  # FIXG-P (G3f-M5-e): user da bam Dung truoc khi hop kip mo
+                top = tk.Toplevel(self)
+                box["top"] = top
+                top.title(self.t("dlg_pw_title"))
+                top.transient(self)
+                top.resizable(False, False)
+                _wl = int(420 * self._ui_scale())
+                ttk.Label(top, text=self.t("dlg_pw_body", f=os.path.basename(path)),
+                          wraplength=_wl, justify="left").pack(padx=14, pady=(12, 6), anchor="w")
+                if wrong:
+                    ttk.Label(top, text=self.t("dlg_pw_wrong", a=attempt, n=max_attempts),
+                              foreground="#b00020").pack(padx=14, anchor="w")
+                ttk.Label(top, text=self.t("dlg_pw_timeout_note", m=_mins), style="Muted.TLabel",
+                          wraplength=_wl, justify="left").pack(padx=14, anchor="w")
+                pw_var = tk.StringVar()
+                ent = ttk.Entry(top, textvariable=pw_var, show="•", width=36)
+                ent.pack(padx=14, pady=6, fill="x")
+                plain_var = tk.BooleanVar(value=False)  # MAC DINH: ban dich GIU mat khau
+                ttk.Checkbutton(top, text=self.t("dlg_pw_plain"), variable=plain_var).pack(padx=14, anchor="w")
+                row = ttk.Frame(top)
+                row.pack(padx=14, pady=10, anchor="e")
+
+                def _ok(_e=None):
+                    box["ans"] = (pw_var.get(), bool(plain_var.get()))
+                    pw_var.set("")
+                    top.destroy()
+
+                def _skip(_e=None):
+                    box["ans"] = None
+                    pw_var.set("")
+                    top.destroy()
+
+                ttk.Button(row, text=self.t("dlg_pw_open"), command=_ok).pack(side="right", padx=4)
+                ttk.Button(row, text=self.t("dlg_pw_skip"), command=_skip).pack(side="right", padx=4)
+                top.bind("<Return>", _ok)
+                top.bind("<Escape>", _skip)
+                top.protocol("WM_DELETE_WINDOW", _skip)
+
+                def _expire():
+                    if "ans" not in box:
+                        box["timeout"] = True
+                        pw_var.set("")
+                        try:
+                            top.destroy()
+                        except tk.TclError:
+                            pass
+
+                top.after(int(_limit * 1000), _expire)
+
+                def _watch_stop():
+                    # FIXG-P (G3f-M5-e): hop dang chay vong su kien LONG (wait_window)
+                    # nen job_queue khong duoc doc -> tu kiem tren luong Tk: user bam
+                    # Dung / app dong -> dong hop NGAY (tha grab), file "Cần mật khẩu".
+                    if "ans" in box:
+                        return
+                    if box.get("stopped") or _stopping() or getattr(self, "_destroying", False):
+                        box["stopped"] = True
+                        pw_var.set("")
+                        try:
+                            top.grab_release()
+                        except tk.TclError:
+                            pass
+                        try:
+                            top.destroy()
+                        except tk.TclError:
+                            pass
+                        return
+                    try:
+                        top.after(250, _watch_stop)
+                    except tk.TclError:
+                        pass
+
+                top.after(250, _watch_stop)
+                try:
+                    self._attn_notify("pwask", self.t("notify_body_pwask", f=os.path.basename(path), m=_mins))
+                except Exception:  # noqa: BLE001
+                    pass
+                top.grab_set()
+                ent.focus_set()
+                top.wait_window()
+            except Exception:  # noqa: BLE001
+                box["ans"] = None
+            finally:
+                done.set()
+
+        if threading.current_thread() is threading.main_thread():
+            _show()
+        else:
+            # Goi Tk tu luong nen la khong an toan (Tcl khong chay mainloop -> loi
+            # "main thread is not in main loop" = file bi bo voi E-UNK-99): dua hop
+            # thoai qua job_queue, _poll_queue (luong Tk) mo no.
+            self.job_queue.put(("call_ui", _show))
+            _hard = time.monotonic() + _limit + 30.0  # luong Tk khong mo duoc hop -> van het han
+            while not done.wait(0.5):
+                if getattr(self, "_destroying", False):
+                    return None  # app dong -> coi nhu Bo qua file
+                if _stopping():
+                    # FIXG-P (G3f-M5-e): user bam Dung khi hop mat khau DANG MO ->
+                    # dong hop NGAY (truoc day hop modal/grab con mo toi het han 5
+                    # phut, go mat khau vo tac dung); file nay = "Cần mật khẩu"
+                    # (chua xong, khong phai loi dich).
+                    box["stopped"] = True
+
+                    def _close():
+                        _t = box.get("top")
+                        if _t is not None:
+                            try:
+                                _t.grab_release()
+                            except tk.TclError:
+                                pass
+                            try:
+                                _t.destroy()
+                            except tk.TclError:
+                                pass
+
+                    self.job_queue.put(("call_ui", _close))
+                    raise PdfPasswordError("stopped", path, "stopped")
+                if time.monotonic() > _hard:
+                    box["timeout"] = True
+                    break
+        if box.get("stopped") and "ans" not in box:
+            # FIXG-P (G3f-M5-e): hop bi dong VI user bam Dung (vd luong Tk dong hop
+            # truoc khi luong nen kip thay job_stop) -> "Cần mật khẩu", KHONG phai
+            # "Bỏ qua file" (translate_error).
+            raise PdfPasswordError("stopped", path, "stopped")
+        if box.get("timeout") and "ans" not in box:
+            raise PdfPasswordError("timeout", path, "timeout")
+        return box.get("ans")
+
+    def _google_step_is_consent(self):
+        """GWIN P4 (G8): buoc Google dang cho user la trang dong y cookie?"""
+        try:
+            from .google_browser import human_step_kind
+
+            return human_step_kind(
+                getattr(self.translator, "last_browser_verification_url", "") or ""
+            ) == "consent"
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _show_browser_wait_notice(self):
+        """Thong bao nhe khi cua so webview dang doi user xac minh
+        CAPTCHA trong do: khong mo them trinh duyet he thong, chi co
+        nut 'De sau' (gui cancel toi worker -> dich tiep bang provider
+        khac). Tat hop bang X = 'De sau'."""
+        if getattr(self, "_browser_wait_dialog", None):
+            return
+        # GWIN P4 (G8): trang dong y cookie "Before you continue" != CAPTCHA.
+        _consent = self._google_step_is_consent()
+        _tk = "browser_wait_title_consent" if _consent else "browser_wait_title"
+        _bk = "browser_wait_body_consent" if _consent else "browser_wait_body"
+        self._attn_notify("consent" if _consent else "captcha")  # T5
+        win = tk.Toplevel(self)
+        self._browser_wait_dialog = win
+        win.title(self.t(_tk))
+        win.transient(self)
+        win.protocol("WM_DELETE_WINDOW", lambda: self._browser_wait_deferred(win))
+        _wl = int(590 * self._ui_scale())
+        ttk.Label(
+            win, text=self.t(_tk), font=_ui_font(12, bold=True), wraplength=_wl
+        ).pack(
+            anchor="w", padx=12, pady=(12, 4)
+        )
+        ttk.Label(win, text=self.t(_bk), wraplength=_wl, justify="left").pack(
+            anchor="w", padx=12, pady=(0, 12)
+        )
+        btns = ttk.Frame(win)
+        btns.pack(fill="x", padx=12, pady=(0, 12))
+        # realfix D2 (N3): trong luc cho xac minh (toi 600 s) user cung co
+        # lua chon "Dich offline ngay" - mac dinh van CHO Google (khong bam gi
+        # thi khong doi gi). Di cung duong N5 voi the N3 (thieu bo dich ->
+        # de nghi tai, van cho Google, khong mat doan nao).
+        self._bw_msg = ttk.Label(win, text="", style="Warn.TLabel", wraplength=_wl, justify="left")
+        ttk.Button(
+            btns,
+            text=self.t("browser_wait_later"),
+            command=lambda: self._browser_wait_deferred(win),
+        ).pack(side="left", padx=3)
+        self._bw_btn_offline = ttk.Button(
+            btns,
+            text=self.t("btn_n3_offline"),
+            command=lambda: self._browser_wait_offline(win),
+        )
+        if not self._online_only():  # G3a: chi online -> khong co nut dich offline
+            self._bw_btn_offline.pack(side="left", padx=3)
+        ttk.Label(win, text=self.t("browser_wait_default"), style="Muted.TLabel", wraplength=_wl, justify="left").pack(
+            anchor="w", padx=12, pady=(0, 8), before=btns
+        )
+        self._place_dialog(win, 620, 160, 360)
+        # v1.6.6 (11:31): dua thong bao len truoc cua so chinh NHUNG
+        # khong cuop focus khoi cua so webview (user dang tich CAPTCHA
+        # o do) - chi lift, khong focus_force.
+        try:
+            win.lift()
+        except Exception:
+            pass
+        try:
+            self.log(self.t("log_wait_verification"))
+        except Exception:
+            pass
+
+    def _browser_wait_offline(self, win=None):
+        """realfix D2: nut "Dich offline ngay" o thong bao cho xac minh.
+        Cung duong N5 nhu the N3: du bo dich -> cat ngang lan cho Google
+        (translator.choose_offline_now) ngay; thieu -> de nghi tai (van cho
+        Google, khong mat doan nao); khong co bo dich nao -> noi ro."""
+        self.log("ⓘ " + self.t("log_bw_offline_click"))
+        return self._choose_offline_now(remember=False)
+
+    def _bw_sync(self, state):
+        """Dong bo thong bao cho xac minh voi lua chon N3/N5 (neu dang mo)."""
+        win = getattr(self, "_browser_wait_dialog", None)
+        if state == "offline":
+            if win is not None:
+                self._bw_offline_chosen = True  # khong mo lai trong lan cho nay
+                self._hide_browser_wait_notice()
+            return
+        if win is None or self._online_only():
+            return
+        btn = getattr(self, "_bw_btn_offline", None)
+        lbl = getattr(self, "_bw_msg", None)
+        try:
+            if state == "download":
+                mb = self._ms_mb(getattr(self, "_n3_dl_size", 0) or 0)
+                lbl.configure(text=self.t("bw_dl_need", what=getattr(self, "_n3_dl_what", ""), mb=mb))
+                btn.configure(text=self.t("btn_n3_download", mb=mb), command=self._bw_start_download, state="normal")
+            elif state == "downloading":
+                lbl.configure(text=self.t("bw_dl_running"))
+                btn.configure(state="disabled")
+            elif state == "unroutable":
+                lbl.configure(text="⚠ " + self.t("n3_no_offline_route"))
+                btn.configure(state="disabled")
+            elif state in ("dl_fail", "wait"):
+                lbl.configure(text=self.t("bw_dl_fail") if state == "dl_fail" else "")
+                btn.configure(
+                    text=self.t("btn_n3_offline"), command=lambda: self._browser_wait_offline(win), state="normal"
+                )
+            if lbl.cget("text"):
+                if not lbl.winfo_manager():
+                    lbl.pack(anchor="w", padx=12, pady=(0, 8), before=btn.master)
+            elif lbl.winfo_manager():
+                lbl.pack_forget()
+            self._place_dialog(win, 620, 160, 360)
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _bw_start_download(self):
+        self._n3_start_download()
+
+    def _hide_browser_wait_notice(self):
+        win = getattr(self, "_browser_wait_dialog", None)
+        self._browser_wait_dialog = None
+        self._bw_btn_offline = None
+        self._bw_msg = None
+        if win is not None:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+    def _browser_wait_deferred(self, win):
+        """User bam 'De sau' o thong bao cho xac minh (duong browser):
+        gui cancel toi worker (translate dang cho se tra 'deferred' de
+        dich tiep bang provider khac) + danh dau de sau."""
+        try:
+            self.translator.cancel_browser_verification()
+        except Exception:
+            pass
+        self._hide_browser_wait_notice()
+
+    # ------------------------------------------------------------------ chi tiet loi (A-12)
+    def _error_info(self, code):
+        """Tra (tom_tat, loi_khuyen) cho ma loi tu app/error_codes.py
+        (nhom backend lam). Module chua co thi tra (None, None) - caller
+        dung gia tri truyen vao hoac chuoi chung. KHONG tu dinh nghia
+        lai ma loi o day."""
+        try:
+            from . import error_codes
+        except ImportError:
+            return None, None
+        info = None
+        try:
+            info = error_codes.get_error_info(code)
+        except Exception:
+            info = None
+        if info is None:
+            try:
+                info = error_codes.ERROR_CODES.get(code)
+            except Exception:
+                return None, None
+        if isinstance(info, dict):
+            # error_codes dung khoa title/action; dang tuple/dict khac
+            # dung summary/advice - chap nhan ca hai dang.
+            summary = info.get("summary") or info.get("title")
+            advice = info.get("advice") or info.get("action")
+            # fix45 E1/E7: error_codes chi co tieng Viet -> en/fr lay tieu de
+            # tu warn_i18n.ERROR_TITLES + loi khuyen tu i18n "erract_<ma>"
+            # (truoc day hop Chi tiet loi tieng Phap/Anh in nguyen chu Viet).
+            lang = getattr(self, "_lang", "vi")
+            key = "erract_" + code
+            if key in i18n.STRINGS.get(lang, {}):
+                advice = i18n.STRINGS[lang][key]
+            if lang in ("en", "fr"):
+                try:
+                    from .warn_i18n import ERROR_TITLES
+
+                    tt = ERROR_TITLES.get(code)
+                    if tt:
+                        summary = tt[0] if lang == "en" else tt[1]
+                except Exception:
+                    pass
+            return summary, advice
+        if isinstance(info, (tuple, list)) and len(info) >= 2:
+            return info[0], info[1]
+        return None, None
+
+    def _build_error_report(self, error):
+        """Bao cao loi day du (text) de sao chep: thoi gian, phien ban,
+        HĐH, Python, file, ma, tom tat, loi khuyen, chi tiet ky thuat,
+        duong dan log. Khong chua noi dung tai lieu cua nguoi dung."""
+        import datetime
+        import platform
+
+        # FIXB (G3b MINOR-2): trang chi co canh bao thong tin -> khong co ma loi.
+        code = error.get("code") or ("" if error.get("info_only") else "E-UNK-99")
+        _title = self.t("err_details_title", code=code) if code else self.t("pgnote_title")
+        lines = [
+            f"{config.APP_NAME} v{config.VERSION} — {_title}",
+            f"{self.t('err_rep_time')}: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+            f"{self.t('err_rep_os')}: {platform.platform()}",
+            f"{self.t('err_rep_python')}: {platform.python_version()}",
+            f"{self.t('err_rep_file')}: {error.get('file', '')}",
+            f"{self.t('err_rep_code')}: {code or '—'}",
+            f"{self.t('err_rep_summary')}: {error.get('summary', '')}",
+            f"{self.t('err_rep_advice')}: {error.get('advice', '')}",
+            f"{self.t('err_rep_details')}:",
+            str(error.get("details", "")),
+            f"{self.t('err_rep_log')}: {error.get('log_path', config.LOG_PATH)}",
+        ]
+        return "\n".join(lines)
+
+    def show_error_details(self, error):
+        """Hop thoai Chi tiet loi (~640x500, A-12): ma chip + ten file +
+        loi khuyen + o text bao cao day du + nut Sao chep bao cao /
+        Mo file log. error: dict {code, file, summary, advice, details,
+        log_path}; thieu truong nao thi lay tu error_codes (neu co)
+        hoac chuoi chung."""
+        # FIXB (G3b MINOR-2): info_only (trang KHONG co loi, chi canh bao thong tin)
+        # -> khong chip do "E-UNK-99 Loi chua phan loai", chip trung tinh "Cảnh báo".
+        info_only = bool(error.get("info_only")) and not error.get("code")
+        code = "" if info_only else (error.get("code") or "E-UNK-99")
+        summary, advice = (None, self.t("pgnote_advice")) if info_only else self._error_info(code)
+        error = dict(error)
+        error.setdefault("log_path", config.LOG_PATH)
+        if not error.get("summary"):
+            error["summary"] = summary or self.t("err_details_no_summary")
+        if not error.get("advice"):
+            error["advice"] = advice or self.t("err_details_no_advice")
+        report = self._build_error_report(error)
+        self._error_report = report
+        win = tk.Toplevel(self)
+        self._error_dialog = win
+        win.title(self.t("pgnote_title") if info_only else self.t("err_details_title", code=code))
+        win.transient(self)
+        # fix45 E6: nut duoi cung pack TRUOC o text gian -> luon thay.
+        btns = ttk.Frame(win)
+        btns.pack(side="bottom", fill="x", padx=12, pady=(4, 12))
+        top = ttk.Frame(win)
+        top.pack(fill="x", padx=12, pady=(12, 4))
+        chip = tk.Label(
+            top,
+            text=self.t("pgnote_chip") if info_only else code,
+            bg="#FEF3C7" if info_only else "#FEE2E2",
+            fg="#92400E" if info_only else "#991B1B",
+            font=_ui_font(11, bold=True),
+            padx=8,
+            pady=2,
+        )
+        chip.pack(side="left")
+        ttk.Label(top, text=error.get("file", ""), font=_ui_font(11, bold=True)).pack(
+            side="left", padx=10
+        )
+        ttk.Label(win, text=self.t("err_details_advice"), font=_ui_font(10, bold=True)).pack(
+            anchor="w", padx=12
+        )
+        ttk.Label(win, text=error["advice"], wraplength=int(610 * self._ui_scale())).pack(
+            anchor="w", padx=12, pady=(0, 8)
+        )
+        ttk.Label(win, text=self.t("err_details_report"), font=_ui_font(10, bold=True)).pack(
+            anchor="w", padx=12
+        )
+        txt = ScrolledText(win, height=12, wrap="word", font=_mono_font(10))
+        txt.pack(fill="both", expand=True, padx=12, pady=4)
+        txt.insert("1.0", report)
+        txt.config(state="disabled")
+        self._error_report_text = txt
+        self._error_copy_btn = ttk.Button(
+            btns, text=self.t("err_btn_copy_report"), command=self._copy_error_report
+        )
+        self._error_copy_btn.pack(side="left", padx=3)
+        ttk.Button(btns, text=self.t("err_btn_open_log"), command=self._open_error_log).pack(
+            side="left", padx=3
+        )
+        self._error_log_path = error.get("log_path", config.LOG_PATH)
+        sc = self._ui_scale()
+        try:
+            win.configure(bg=self._palette()["surface"])
+        except (tk.TclError, KeyError):
+            pass
+        w = min(int(640 * sc), self.winfo_screenwidth() - 20)
+        h = min(int(500 * sc), self.winfo_screenheight() - 80)
+        win.geometry(f"{w}x{h}")
+
+    def _copy_error_report(self):
+        """Sao chep bao cao loi day du vao clipboard (A-12)."""
+        self.clipboard_clear()
+        self.clipboard_append(getattr(self, "_error_report", ""))
+        self.set_status(self.t("err_copy_done"))
+
+    def _open_error_log(self):
+        """Mo file log bang chuong trinh mac dinh cua he dieu hanh."""
+        path = getattr(self, "_error_log_path", config.LOG_PATH)
+        if not path or not os.path.exists(path):
+            messagebox.showinfo(self.t("err_btn_open_log"), self.t("err_no_log", p=path))
+            return
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(path)
+            elif sys.platform == "darwin":
+                os.system(f"open {path!r}")
+            else:
+                os.system(f"xdg-open {path!r}")
+        except Exception as e:
+            messagebox.showerror(self.t("err_btn_open_log"), _safe_err_box(e, self._lang))
+
+    def _on_page_double_click(self, event):
+        """Double-click dong trang co loi/canh bao -> mo hop Chi tiet loi (A-12)."""
+        sel = self.page_tree.selection()
+        if not sel:
+            return
+        idx = int(self.page_tree.item(sel[0], "values")[0]) - 1
+        if 0 <= idx < len(self.pages):
+            self._show_page_error_details(idx)
+
+    def _show_page_error_details(self, idx):
+        """Mo hop Chi tiet loi cho trang idx (lay tu warnings cua trang)."""
+        p = self.pages[idx]
+        if not p.get("warnings"):
+            return
+        # G3a MAJOR-5: tom tat + chi tiet theo ngon ngu giao dien, bo ma loi /
+        # ma doan noi bo (p0001-s002, E-TR-04) - ban day du chi o file log.
+        _ws = [self._user_warn(w) for w in p["warnings"]]
+        # FIXB (G3b MINOR-2): trang KHONG loi (khong ma loi, khong loi dich) chi co
+        # canh bao thong tin -> hop "Cảnh báo" trung tinh, khong chip E-UNK-99.
+        _info_only = not any(p.get(k) for k in ("error_code", "translate_error", "ocr_error", "failed_paras"))
+        self.show_error_details(
+            {
+                "code": p.get("error_code") or (None if _info_only else "E-UNK-99"),
+                "info_only": _info_only,
+                "file": p.get("file", ""),
+                "summary": _ws[0],
+                "advice": "",
+                "details": "\n".join(_ws),
+                "log_path": config.LOG_PATH,
+            }
+        )
+
+    def _show_first_error_details(self):
+        """Nut Chi tiet loi: mo hop cho trang loi dau tien trong bang."""
+        for i, p in enumerate(self.pages):
+            if p.get("warnings"):
+                self._show_page_error_details(i)
+                return
+        messagebox.showinfo(self.t("btn_err_details"), self.t("err_details_no_errors"))
+
+    # ------------------------------------------------------------------ project
+    def _save_project(self):
+        if not self.pages:
+            messagebox.showwarning(self.t("warn_nothing_title"), self.t("warn_nothing_save_body"))
+            return
+        path = filedialog.asksaveasfilename(
+            title=self.t("dlg_save_project"),
+            initialdir=config.PROJECTS_DIR,
+            filetypes=[("SachDich project", "*.sach")],
+            defaultextension=".sach",
+        )
+        if not path:
+            return
+        data = new_project(
+            os.path.basename(self.files[0]) if self.files else "Sach",
+            code_of(self.src_combo.get()),
+            code_of(self.dst_combo.get()),
+            code_of(self.spec_combo.get()),
+        )
+        data["pages"] = self.pages
+        # Giu vi tri doc + bookmark (loi that: truoc day chi chep pages,
+        # mo lai project la mat trang dang doc va bookmark - nguoi dung
+        # phai tim lai tu dau cuon sach day).
+        data["current_page"] = getattr(self, "_reader_page", 0)
+        data["bookmarks"] = list((self.project or {}).get("bookmarks", []) or [])
+        try:
+            save_project(path, data)
+        except Exception as e:
+            messagebox.showerror(
+                self.t("err_save_project_title"),
+                self.t("err_save_project_body", p=path, e=_safe_err(e)),
+            )
+            return
+        self.project = data
+        self.log(self.t("log_project_saved", p=path))
+
+    def _open_project(self):
+        path = filedialog.askopenfilename(
+            title=self.t("dlg_open_project"),
+            initialdir=config.PROJECTS_DIR,
+            filetypes=[("SachDich project", "*.sach")],
+        )
+        if not path:
+            return
+        try:
+            data = load_project(path)
+        except Exception as e:
+            messagebox.showerror(self.t("err_open_title"), self.t("err_open_body", e=_safe_err(e)))
+            return
+        self.project = data
+        self.pages = data.get("pages", [])
+        self._live_page = None  # final3
+        self._user_page_pick = None
+        self._reader_page = data.get("current_page", 0)
+        # FIXJ-P: du an 'auto' truoc day hien "auto - " (LANGS khong co 'auto').
+        _psrc = data.get("src_lang", "auto") or "auto"
+        self.src_combo.set(
+            self.t("auto_detect") if _psrc == "auto"
+            else f"{_psrc} - {LANGS.get(_psrc, {}).get('name', '')}"
+        )
+        self.dst_combo.set(
+            f"{data.get('dst_lang', 'vi')} - "
+            f"{LANGS.get(data.get('dst_lang', 'vi'), {}).get('name', '')}"
+        )
+        # Khoi phuc ca chuyen nganh va danh sach file goc (truoc day
+        # chi khoi phuc 2 combo ngon ngu -> mo project y khoa bi mat
+        # chuyen nganh, nut PDF giu bo cuc bao "Chua co PDF").
+        spec = data.get("specialty", "general")
+        self.spec_combo.set(f"{spec} - {self._spec_name(spec)}")
+        self.files = []
+        for p in self.pages:
+            src = p.get("source", "")
+            if src and src not in self.files:
+                self.files.append(src)
+        # A-21: hang doi luon sap xep theo ten (ke ca khi mo project).
+        self.files.sort(key=lambda p: os.path.basename(p).lower())
+        # Trang thai file suy ra tu cac trang da dich trong project.
+        self.file_statuses = {src: self._file_status_for(src) for src in self.files}
+        self._refresh_file_list()
+        self._refresh_tree()
+        self.log(self.t("log_project_opened", p=path, n=len(self.pages)))
+        self.nb.select(self.tab_reader)
+        self._load_reader_page()
+
+    def _show_help(self):
+        messagebox.showinfo(self.t("help_title"), self.t("help_body"))
+
+    # ------------------------------------------------------------------ TAB 3
+    def _build_tab_reader(self):
+        t = self.tab_reader
+        bar = ttk.Frame(t)
+        bar.pack(fill="x", padx=10, pady=8)
+        ttk.Button(bar, text=self.t("btn_open_project"), command=self._open_project).pack(
+            side="left", padx=3
+        )
+        ttk.Button(bar, text=self.t("reader_prev"), command=lambda: self._reader_nav(-1)).pack(
+            side="left", padx=3
+        )
+        self.reader_label = ttk.Label(bar, text=self.t("reader_no_book"))
+        self.reader_label.pack(side="left", padx=10)
+        ttk.Button(bar, text=self.t("reader_next"), command=lambda: self._reader_nav(1)).pack(
+            side="left", padx=3
+        )
+        ttk.Button(bar, text=self.t("reader_bookmark"), command=self._reader_bookmark).pack(
+            side="left", padx=10
+        )
+        ttk.Label(bar, text=self.t("reader_font_size")).pack(side="left", padx=4)
+        self.font_scale = ttk.Scale(
+            bar,
+            from_=10,
+            to=20,
+            orient="horizontal",
+            command=lambda v: self._reader_font(int(float(v))),
+        )
+        self.font_scale.pack(side="left")
+        mid = ttk.PanedWindow(t, orient="horizontal")
+        mid.pack(fill="both", expand=True, padx=10, pady=(0, 6))
+        lf = ttk.Frame(mid)
+        ttk.Label(lf, text=self.t("lbl_orig"), style="Heading.TLabel").pack(anchor="w", pady=(0, 2))
+        # fix45 E6: height=8 (mac dinh Tk = 24 dong) - truoc day 2 o chu doi
+        # ~600px, o 1366x768 khung "Tra tu nhanh" ben duoi bi ep con 6px
+        # (nut Tra nghia / Luu vao tu vung khong bam duoc). O chu van gian
+        # het cho trong nho expand=True.
+        self.read_orig = ScrolledText(
+            lf, wrap="word", font=_ui_font(12), state="disabled", height=8
+        )
+        self.read_orig.pack(fill="both", expand=True)
+        mid.add(lf, weight=1)
+        rf = ttk.Frame(mid)
+        ttk.Label(rf, text=self.t("lbl_trans"), style="Heading.TLabel").pack(
+            anchor="w", pady=(0, 2)
+        )
+        self.read_trans = ScrolledText(
+            rf, wrap="word", font=_ui_font(12), state="disabled", height=8
+        )
+        self.read_trans.pack(fill="both", expand=True)
+        mid.add(rf, weight=1)
+        # Dat gia tri SAU khi 2 o text da tao xong: Scale.set() goi ngay
+        # callback _reader_font, dat truoc se loi AttributeError.
+        self.font_scale.set(12)
+        for _w, _hk in ((self.read_orig, "hint_orig"), (self.read_trans, "hint_trans")):
+            _w.config(state="normal")
+            self._pane_set(_w, "", _hk)
+            _w.config(state="disabled")
+        look = ttk.LabelFrame(t, text=self.t("lookup_title"))
+        # Pack o DAY tab, truoc khung giua -> luon du cho (khong bi ep).
+        look.pack(side="bottom", fill="x", padx=6, pady=4, before=mid)
+        self.lookup_entry = ttk.Entry(look, width=40)
+        self.lookup_entry.pack(side="left", padx=4, pady=4)
+        ttk.Button(look, text=self.t("btn_lookup"),
+                   command=self._lookup_word).pack(
+            side="left", padx=3
+        )
+        ttk.Button(look, text=self.t("btn_save_vocab"), command=self._save_lookup_word).pack(
+            side="left", padx=3
+        )
+        # FIXH-P2 (do that: cau dai tieng Phap day nut "Enregistrer…" ra ngoai): ket qua
+        # tra o DONG RIENG ben duoi (chi hien sau lan tra dau), xuong dong theo be rong;
+        # nut tai bo offline o cuoi dong do, chi hien khi may thieu bo offline.
+        self._lookup_row = ttk.Frame(look)
+        self.lookup_result = ttk.Label(self._lookup_row, text="", wraplength=900, justify="left")
+        self.lookup_result.pack(side="left", fill="x", expand=True, padx=(10, 8), pady=(0, 4))
+        self.lookup_result.bind("<Configure>", lambda _e: self.lookup_result.winfo_width() > 100
+                                and self.lookup_result.configure(
+                                    wraplength=self.lookup_result.winfo_width() - 4), add="+")
+        self.lookup_get_offline_btn = ttk.Button(self._lookup_row, text=self.t("btn_lookup_get_offline"),
+                                                 command=self._goto_offline_settings)
+        self.read_orig.bind("<Double-Button-1>", self._reader_pick_word)
+        self.read_trans.bind("<Double-Button-1>", self._reader_pick_word)
+
+    def _reader_nav(self, step):
+        if not self.pages:
+            return
+        # Trang hien tai phai luon duoc luu, ke ca khi chua mo project
+        # (truoc day chi luu khi co project -> bam "Trang sau" mai van
+        # o trang 2 vi moi lan deu tinh tu 0).
+        cur = (self.project or {}).get("current_page", self._reader_page)
+        cur = max(0, min(len(self.pages) - 1, cur + step))
+        self._reader_page = cur
+        if self.project is not None:
+            self.project["current_page"] = cur
+        self._load_reader_page()
+
+    def _load_reader_page(self):
+        if not self.pages:
+            return
+        cur = (self.project or {}).get("current_page", self._reader_page)
+        cur = max(0, min(len(self.pages) - 1, cur))
+        p = self.pages[cur]
+        self.reader_label.config(
+            text=self.t("reader_page_fmt", c=cur + 1, n=len(self.pages))
+            + (
+                self.t("reader_bookmarked")
+                if cur in (self.project or {}).get("bookmarks", [])
+                else ""
+            )
+        )
+        for w, txt, hk in (
+            (self.read_orig, p.get("orig", ""), "hint_orig"),
+            (self.read_trans, p.get("trans", ""), "hint_trans"),
+        ):
+            w.config(state="normal")
+            self._pane_set(w, txt, hk)
+            w.config(state="disabled")
+
+    def _reader_font(self, size):
+        # Phong thu: callback Scale co the chay truoc khi o text tao xong
+        # (vd: khoi tao giao dien) - khi do bo qua, khong bao loi.
+        for w in (getattr(self, "read_orig", None), getattr(self, "read_trans", None)):
+            if w is not None:
+                w.config(font=_ui_font(size))
+
+    def _reader_bookmark(self):
+        if not self.pages or self.project is None:
+            messagebox.showinfo(self.t("reader_no_book"), self.t("info_no_book_body"))
+            return
+        cur = self.project.get("current_page", 0)
+        bm = self.project.setdefault("bookmarks", [])
+        if cur in bm:
+            bm.remove(cur)
+        else:
+            bm.append(cur)
+        self._load_reader_page()
+
+    def _reader_pick_word(self, event):
+        w = event.widget
+        try:
+            word = w.get(f"@{event.x},{event.y} wordstart", f"@{event.x},{event.y} wordend")
+        except tk.TclError:
+            return
+        word = word.strip(".,;:!?()\"“”'[]")
+        if word:
+            self.lookup_entry.delete(0, "end")
+            self.lookup_entry.insert(0, word)
+            self._lookup_word()
+
+    def _lookup_word(self):
+        word = self.lookup_entry.get().strip()
+        if not word:
+            return
+        src = code_of(self.src_combo.get())
+        dst = code_of(self.dst_combo.get())
+        # FIXM: tra nghia theo che do HIEN TAI (dang o (3) -> chi offline/TM, 0 mang).
+        _m3 = _translate_mode_of(self) in ("offline_only", "unknown")
+        if src == "auto" and _m3:
+            # FIXJ-P (M-1 cung loai): 1 tu le khong nhan dien duoc ngon ngu -> dung
+            # ngon ngu da nhan dien cua sach (trang) de bo offline dung cap.
+            try:
+                src = self._job_src_guess()
+            except Exception:  # noqa: BLE001
+                src = "auto"
+        _btn = getattr(self, "lookup_get_offline_btn", None)
+        _row = getattr(self, "_lookup_row", None)
+        if _row is not None and not _row.winfo_manager():
+            try:  # dong ket qua: DUOI o nhap/nut, trong khung "Tra nhanh"
+                _row.pack(side="bottom", fill="x", before=self.lookup_entry)
+            except tk.TclError:
+                pass
+        if _btn is not None:
+            try:
+                _btn.pack_forget()
+            except tk.TclError:
+                pass
+        try:
+            mean = self.translator.translate_word(word, src, dst)
+            self.lookup_result.config(text=f"{word} = {mean}")
+            self._last_lookup = (word, mean, src, dst)
+        except Exception as e:
+            if getattr(e, "offline_missing", False):
+                # FIXH-P2: may chua co bo offline cho cap nay -> cau ro rang (khong
+                # ma loi), nut toi tai bo dich offline.
+                self.lookup_result.config(text=self.t("lookup_no_offline_pack"))
+                if _btn is not None:
+                    try:
+                        _btn.pack(side="right", padx=(3, 6), pady=(0, 4), before=self.lookup_result)
+                    except tk.TclError:
+                        pass
+            else:
+                # FIXJ-P (ui_audit 04c): cua so chinh KHONG hien ma ky thuat (E-XXX-nn) -
+                # ma day du vao nhat ky, nhan chi hien ly do co dau theo ngon ngu.
+                _full = _safe_err(e)
+                try:
+                    self.log(_full)
+                except Exception:  # noqa: BLE001
+                    pass
+                _why = re.sub(r"^\s*E-[A-Z]+-\d+\s*:\s*", "", _full) or _full
+                self.lookup_result.config(text=self.t("lookup_error", e=_why))
+
+    def _goto_offline_settings(self):
+        """FIXH-P2: mo Cai dat dung muc "Dich offline" (tai bo dich theo cap)."""
+        try:
+            self.nb.select(self.tab_settings)
+            self.update_idletasks()
+            sec = getattr(self, "_ms_frame", None)
+            c = getattr(self, "_settings_canvas", None)
+            if sec is not None and c is not None:
+                h = max(1, sec.master.winfo_height())
+                c.yview_moveto(max(0.0, (sec.winfo_y() - 8) / h))
+        except tk.TclError:
+            pass
+
+    def _save_lookup_word(self):
+        if not getattr(self, "_last_lookup", None):
+            messagebox.showinfo(self.t("info_not_looked_title"), self.t("info_not_looked_body"))
+            return
+        word, mean, src, dst = self._last_lookup
+        self.vocab.add(word, mean, "", src, dst)
+        self._refresh_vocab()
+        messagebox.showinfo(self.t("info_saved_title"), self.t("info_vocab_saved", w=word))
+
+    # ------------------------------------------------------------------ TAB 4
+    def _build_tab_quick(self):
+        t = self.tab_quick
+        ttk.Label(
+            t,
+            text=self.t("quick_intro"),
+            wraplength=1150,
+        ).pack(anchor="w", padx=10, pady=8)
+        bar = ttk.Frame(t)
+        bar.pack(fill="x", padx=10, pady=6)
+        ttk.Button(bar, text=self.t("btn_fullscreen"), command=self._quick_fullscreen).pack(
+            side="left", padx=3
+        )
+        ttk.Button(bar, text=self.t("btn_region"), command=self._quick_region).pack(
+            side="left", padx=3
+        )
+        ttk.Button(bar, text=self.t("btn_clipboard"), command=self._quick_clipboard).pack(
+            side="left", padx=3
+        )
+        ttk.Button(
+            bar, text=self.t("btn_translate_pasted"), command=self._quick_translate_text
+        ).pack(side="left", padx=3)
+        ttk.Label(t, text=self.t("lbl_quick_in"), style="Heading.TLabel").pack(anchor="w", padx=10)
+        self.quick_in = ScrolledText(t, height=8, wrap="word", font=_ui_font(11))
+        self.quick_in.pack(fill="x", padx=10, pady=4)
+        ttk.Label(t, text=self.t("lbl_quick_out"), style="Heading.TLabel").pack(anchor="w", padx=10)
+        self.quick_out = ScrolledText(t, height=10, wrap="word", font=_ui_font(11))
+        self.quick_out.pack(fill="both", expand=True, padx=10, pady=4)
+
+    def _quick_ocr_image(self, img):
+        """OCR anh chup trong luong chay nen (khong dong bang giao dien:
+        anh toan man hinh 300 DPI OCR mat 5-15 giay). Loi OCR bao rieng,
+        khong do cho 'chup man hinh' / 'clipboard' nua."""
+        opts = self._current_options()
+        # OCRV: OCR nhanh anh chup = tuong tac tuc thi -> luon muc Chuẩn (Kỹ nhất ~5 phut/trang).
+        opts["ocr_read_mode"] = "standard"
+        self.set_status(self.t("status_quick_ocr"))
+        self.quick_in.delete("1.0", "end")
+        self.quick_in.insert("1.0", self.t("quick_waiting"))
+
+        def _run():
+            try:
+                res = ocr_page(img, opts["src_lang"], opts, self.tesseract_cmd)
+                self.job_queue.put(("quick_ocr_done", res))
+            except Exception as e:
+                self.job_queue.put(("quick_ocr_error", _safe_err_box(e)))  # FIXJ-P (G3i I-6)
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _quick_fullscreen(self):
+        try:
+            from PIL import ImageGrab
+
+            img = ImageGrab.grab()
+        except Exception as e:
+            messagebox.showerror(self.t("err_screenshot_title"), _safe_err_box(e, self._lang))
+            return
+        self._quick_ocr_image(img)
+
+    def _quick_clipboard(self):
+        try:
+            from PIL import ImageGrab
+
+            img = ImageGrab.grabclipboard()
+        except Exception as e:
+            messagebox.showerror(self.t("err_clipboard_title"), _safe_err_box(e, self._lang))
+            return
+        if img is None:
+            messagebox.showinfo(
+                self.t("info_no_clip_img_title"),
+                self.t("info_no_clip_img_body"),
+            )
+            return
+        if isinstance(img, list):
+            # Copy FILE trong Explorer: grabclipboard tra ve list duong dan
+            messagebox.showinfo(
+                self.t("info_clip_file_title"),
+                self.t("info_clip_file_body"),
+            )
+            return
+        self._quick_ocr_image(img)
+
+    def _quick_region(self):
+        overlay = tk.Toplevel(self)
+        overlay.attributes("-fullscreen", True)
+        overlay.attributes("-alpha", 0.35)
+        overlay.configure(bg="black")
+        canvas = tk.Canvas(overlay, highlightthickness=0)
+        canvas.pack(fill="both", expand=True)
+        start = {}
+
+        def on_down(e):
+            start["x"], start["y"] = e.x, e.y
+            canvas.delete("sel")
+
+        def on_drag(e):
+            canvas.delete("sel")
+            canvas.create_rectangle(
+                start["x"], start["y"], e.x, e.y, outline="red", width=2, tag="sel"
+            )
+
+        def on_up(e):
+            try:
+                # Nha chuot ma chua tung nhan xuong (vd: nha trong luc
+                # overlay vua mo): start rong -> truoc day KeyError lam
+                # kẹt lop phu den toan man hinh.
+                if "x" not in start or "y" not in start:
+                    return
+                x0, y0 = min(start["x"], e.x), min(start["y"], e.y)
+                x1, y1 = max(start["x"], e.x), max(start["y"], e.y)
+                if x1 - x0 > 20 and y1 - y0 > 20:
+                    try:
+                        from PIL import ImageGrab
+
+                        img = ImageGrab.grab(bbox=(x0, y0, x1, y1))
+                    except Exception as ex:
+                        messagebox.showerror(self.t("err_region_title"), _safe_err_box(ex, self._lang))
+                        return
+                    self._quick_ocr_image(img)
+            finally:
+                overlay.destroy()
+
+        canvas.bind("<ButtonPress-1>", on_down)
+        canvas.bind("<B1-Motion>", on_drag)
+        canvas.bind("<ButtonRelease-1>", on_up)
+        overlay.bind("<Escape>", lambda e: overlay.destroy())
+        overlay.focus_set()
+
+    def _quick_translate_text(self):
+        text = self.quick_in.get("1.0", "end").strip()
+        if not text:
+            messagebox.showinfo(self.t("info_no_text_title"), self.t("info_no_text_body"))
+            return
+        opts = self._current_options()
+        try:
+            out = self.translator.translate_text(
+                text,
+                opts["src_lang"],
+                opts["dst_lang"],
+                dict(opts.get("glossary", {})),
+                opts["specialty"],
+            )
+            self.quick_out.delete("1.0", "end")
+            self.quick_out.insert("1.0", out)
+        except Exception as e:
+            messagebox.showerror(self.t("err_translate_title"), _safe_err_box(e, self._lang))
+
+    # ------------------------------------------------------------------ TAB 5
+    def _build_tab_vocab(self):
+        t = self.tab_vocab
+        bar = ttk.Frame(t)
+        bar.pack(fill="x", padx=10, pady=8)
+        ttk.Button(bar, text=self.t("btn_vocab_add"), command=self._vocab_add).pack(
+            side="left", padx=3
+        )
+        ttk.Button(bar, text=self.t("btn_vocab_delete"), command=self._vocab_delete).pack(
+            side="left", padx=3
+        )
+        ttk.Button(bar, text=self.t("btn_vocab_csv"), command=self._vocab_csv).pack(
+            side="left", padx=3
+        )
+        ttk.Button(bar, text=self.t("btn_flashcard"), command=self._flashcard).pack(
+            side="left", padx=12
+        )
+        self.vocab_tree = ttk.Treeview(t, columns=("word", "meaning", "reviews"), show="headings")
+        self.vocab_tree.heading("word", text=self.t("col_word"))
+        self.vocab_tree.heading("meaning", text=self.t("col_meaning"))
+        self.vocab_tree.heading("reviews", text=self.t("col_reviews"))
+        self.vocab_tree.column("word", width=220)
+        self.vocab_tree.column("meaning", width=500)
+        self.vocab_tree.column("reviews", width=100)
+        self.vocab_tree.pack(fill="both", expand=True, padx=10, pady=(0, 6))
+        self._refresh_vocab()
+
+    def _refresh_vocab(self):
+        for row in self.vocab_tree.get_children():
+            self.vocab_tree.delete(row)
+        for r in self.vocab.list_all():
+            # Giu lai src/dst trong tag cua dong: nut Xoa can dung dung
+            # cap ngon ngu cua CHINH tu do, khong phai combo dang chon.
+            self.vocab_tree.insert(
+                "",
+                "end",
+                values=(r["word"], r["meaning"], r["reviews"]),
+                tags=(r["src"], r["dst"]),
+            )
+
+    def _vocab_add(self):
+        from tkinter import simpledialog
+
+        word = simpledialog.askstring(self.t("dlg_add_word"), self.t("dlg_word_prompt"))
+        if not word:
+            return
+        mean = simpledialog.askstring(self.t("dlg_add_word"), self.t("dlg_meaning_prompt", w=word))
+        if mean is None:
+            return
+        self.vocab.add(
+            word.strip(),
+            mean.strip(),
+            "",
+            code_of(self.src_combo.get()),
+            code_of(self.dst_combo.get()),
+        )
+        self._refresh_vocab()
+
+    def _vocab_delete(self):
+        sel = self.vocab_tree.selection()
+        if not sel:
+            return
+        item = self.vocab_tree.item(sel[0])
+        word = item["values"][0]
+        src, dst = (
+            item["tags"]
+            if len(item["tags"]) >= 2
+            else (
+                code_of(self.src_combo.get()),
+                code_of(self.dst_combo.get()),
+            )
+        )
+        self.vocab.delete(word, src, dst)
+        self._refresh_vocab()
+
+    def _vocab_csv(self):
+        path = filedialog.asksaveasfilename(
+            title=self.t("dlg_export_vocab"), filetypes=[("CSV", "*.csv")], defaultextension=".csv"
+        )
+        if path:
+            try:
+                from . import outdest
+
+                outdest.check_dest(path)  # FIXJ-P2
+                n = self.vocab.export_csv(path)
+                outdest.verify_written(path)
+            except Exception as e:  # noqa: BLE001
+                messagebox.showerror(self.t("err_export_title"), _safe_err_box(e, self._lang, ctx="export"))
+                return
+            messagebox.showinfo(
+                self.t("info_done_title"), self.t("info_exported_vocab", n=n, p=path)
+            )
+
+    def _flashcard(self):
+        words = self.vocab.list_all()
+        if not words:
+            messagebox.showinfo(self.t("info_no_words_title"), self.t("info_no_words_body"))
+            return
+        win = tk.Toplevel(self)
+        win.title(self.t("flashcard_title"))
+        win.geometry("480x260")
+        idx = {"i": 0}
+        word_l = ttk.Label(win, text=words[0]["word"], font=_ui_font(22))
+        word_l.pack(pady=30)
+        mean_l = ttk.Label(win, text="", font=_ui_font(14))
+        mean_l.pack(pady=10)
+
+        def show_mean():
+            mean_l.config(text=words[idx["i"]]["meaning"])
+
+        def next_card(ok):
+            self.vocab.mark_reviewed(
+                words[idx["i"]]["word"], words[idx["i"]]["src"], words[idx["i"]]["dst"]
+            )
+            idx["i"] = (idx["i"] + 1) % len(words)
+            word_l.config(text=words[idx["i"]]["word"])
+            mean_l.config(text="")
+
+        ttk.Button(win, text=self.t("btn_show_meaning"), command=show_mean).pack(
+            side="left", padx=20, pady=10
+        )
+        ttk.Button(win, text=self.t("btn_next_card"), command=lambda: next_card(True)).pack(
+            side="right", padx=20, pady=10
+        )
+
+    # ------------------------------------------------------------------ TAB 6
+    def _build_tab_settings(self):
+        """Cai dat (fix45): chia 4 nhom ro rang - Chung / Dich / Nang cao /
+        Tu dien thuat ngu; cuon doc duoc (man 1366x768 truoc day bi cat mat
+        tu dien + nut Luu); nut Luu cai dat CO DINH o day tab, luon thay."""
+        t = self.tab_settings
+        bar = ttk.Frame(t)
+        bar.pack(side="bottom", fill="x", padx=14, pady=(4, 8))
+        ttk.Separator(t, orient="horizontal").pack(side="bottom", fill="x")
+        self.btn_save_settings = ttk.Button(
+            bar,
+            text=self.t("btn_save_settings"),
+            command=self._save_settings,
+            style="Primary.TButton",
+        )
+        self.btn_save_settings.pack(side="left")
+        body = self._scrollable_tab(t, register=False)
+
+        def _section(key):
+            sec = ttk.LabelFrame(body, text=self.t(key))
+            sec.pack(fill="x", padx=12, pady=(8, 2))
+            sec.columnconfigure(1, weight=1)
+            return sec
+
+        def _wrap_self(lb):
+            # wraplength theo CHINH label (rong cua no chi doi khi cua so
+            # doi co, khong lap khi xuong dong - chi cao doi).
+            lb.bind(
+                "<Configure>",
+                lambda _e: lb.winfo_width() > 100 and lb.configure(wraplength=lb.winfo_width() - 4),
+            )
+            return lb
+
+        def _hint(sec, row, key, **kw):
+            lb = ttk.Label(sec, text=self.t(key, **kw), style="Muted.TLabel")
+            lb.grid(row=row, column=1, columnspan=3, sticky="we", padx=6, pady=(0, 4))
+            return _wrap_self(lb)
+
+        # ---- Chung
+        f = _section("set_sec_general")
+        row = 0
+        ttk.Label(f, text=self.t("lbl_ui_lang")).grid(row=row, column=0, sticky="w", padx=6, pady=4)
+        self.ui_lang_combo = ttk.Combobox(
+            f, values=i18n.UI_LANG_CHOICES, state="readonly", width=40
+        )
+        self.ui_lang_combo.grid(row=row, column=1, sticky="w", padx=6, pady=4)
+        _ui = self.settings.get("ui_lang", "vi") or "vi"
+        self.ui_lang_combo.set(f"{_ui} - {i18n.UI_LANGS.get(_ui, 'Tiếng Việt')}")
+        row += 1
+        # SAVE: o "Thu muc xuat file" chuyen vao nhom "Luu & mo ket qua" (duoi).
+        ttk.Label(f, text=self.t("lbl_tess_path")).grid(row=row, column=0, sticky="w", padx=6, pady=4)
+        self.tess_entry = ttk.Entry(f, width=50)
+        self.tess_entry.grid(row=row, column=1, sticky="we", padx=6, pady=4)
+        self.tess_entry.insert(0, self.tesseract_cmd)
+        ttk.Button(f, text=self.t("btn_browse"), command=self._browse_tesseract).grid(
+            row=row, column=2, padx=4
+        )
+        ttk.Button(f, text=self.t("btn_auto_find"), command=self._auto_tesseract).grid(
+            row=row, column=3, padx=4
+        )
+        row += 1
+        self.dark_var = tk.BooleanVar(value=self.settings.get("dark_mode", False))
+        ttk.Checkbutton(f, text=self.t("chk_dark"), variable=self.dark_var).grid(
+            row=row, column=0, columnspan=2, sticky="w", padx=6, pady=4
+        )
+        # ---- Luu & mo ket qua (SAVE, user 2026-11-26 22:46-22:48)
+        self._build_save_section(_section("set_sec_save"), _hint, _wrap_self)
+        # ---- T5 (user 22:56): giu may thuc + bao xong
+        self._build_attention_section(_section("set_sec_attention"), _wrap_self)
+        # ---- Dich
+        f = _section("set_sec_translate")
+        row = 0
+        ttk.Label(f, text=self.t("lbl_provider")).grid(row=row, column=0, sticky="w", padx=6, pady=4)
+        # fix45 E2 + quyet dinh user 2026-11-22 (KEYLESS-ONLY): chi 4 dich vu
+        # KHONG can ma khoa. DeepL/Microsoft (can key) da bo khoi giao dien;
+        # settings cu con "deepl"/"microsoft" -> combo hien Google (mac
+        # dinh), Luu cai dat ghi lai thanh google (translator.py tu chuyen).
+        # UIC: LibreTranslate AN HOAN TOAN (online chi Google).
+        _prov_vals = [
+            self.t("prov_google"),
+            self.t("prov_argos"),
+        ]
+        self.prov_combo = ttk.Combobox(
+            f,
+            values=_prov_vals,
+            state="readonly",
+            width=50,
+        )
+        self.prov_combo.grid(row=row, column=1, columnspan=2, sticky="we", padx=6, pady=4)
+        # Nap dich vu da luu (truoc day luon set cung "google").
+        saved_prov = self.settings.get("translate_provider", "google")
+        prov_label = {
+            "google": self.t("prov_google"),
+            "argos": self.t("prov_argos"),
+        }.get(saved_prov, self.t("prov_google"))
+        self.prov_combo.set(prov_label)
+        row += 1
+        # KEYLESS-ONLY (user 2026-11-22): bo o "CHI dung dich vu mien phi" -
+        # app khong con dich vu tra phi/can ma khoa nao, o nay vo nghia va
+        # lam user tuong co dich vu tra phi.
+        # v1.6.6: CHI dich offline (mac dinh tat: offline van la buoc TU
+        # DONG cuoi chuoi khi online sap).
+        # ONL (user 2026-11-26 14:10 + 14:12): MOT lua chon 3 che do dich thay cho
+        # 2 o rieng "CHI dich offline" / "Chỉ dịch online". online_only_var /
+        # offline_only_var giu lai (an, dong bo 2 chieu voi translate_mode_var)
+        # cho moi cho doc cu + test cu.
+        self.translate_mode_var = tk.StringVar(value=config.translate_mode_of(self.settings))
+        self.offline_only_var = tk.BooleanVar(value=self.translate_mode_var.get() == "offline_only")
+        self.online_only_var = tk.BooleanVar(value=self.translate_mode_var.get() == "online_only")
+        ttk.Label(f, text=self.t("lbl_translate_mode")).grid(row=row, column=0, columnspan=4, sticky="w",
+                                                             padx=6, pady=(6, 0))
+        row += 1
+        self._tm_radios = {}
+        for _m in config.TRANSLATE_MODES:
+            _r = self._mk_radio(f, self.t("tm_" + _m + "_long"), self.translate_mode_var, _m)
+            _r[0].grid(row=row, column=0, columnspan=4, sticky="we", padx=(18, 6), pady=1)
+            self._tm_radios[_m] = _r
+            row += 1
+        _tm_hint = ttk.Label(f, text=self.t("hint_translate_mode"), style="Muted.TLabel", justify="left",
+                             wraplength=900)
+        _tm_hint.grid(row=row, column=0, columnspan=4, sticky="we", padx=(42, 6), pady=(0, 4))
+        _tm_hint.bind("<Configure>", lambda _e: _tm_hint.winfo_width() > 100
+                      and _tm_hint.configure(wraplength=_tm_hint.winfo_width() - 4), add="+")
+        self._tm_hint = _tm_hint
+        self._offline_only_label = self._tm_radios["offline_only"][1]
+        self._offline_only_cb = self._tm_radios["offline_only"][2]
+        self._online_only_label = self._tm_radios["online_only"][1]
+        self._tm_syncing = False
+        self.translate_mode_var.trace_add("write", lambda *_a: self._tm_var_sync("mode"))
+        self.offline_only_var.trace_add("write", lambda *_a: self._tm_var_sync("offline"))
+        # FIXC (G3c NEW-MAJOR-4): settings.json dang bi khoa -> khoa 3 radio Che do.
+        self._refresh_settings_mode()
+        row += 1
+        # N5 (user 23:07): danh sach cap da cai + nut tai M2M100 cu da gop vao muc
+        # "Dịch offline" ngay duoi (moi goi 1 dong: dung luong, trang thai, Tai/Xoa)
+        # - khong lap lai 2 noi.
+        # N4 (user 22:03): bo hẳn dich vu thu 2 -> bo o email cua no.
+        # ---- N5 (user 23:07): Dich offline - tai bo dich theo cap ngon ngu
+        self.online_only_var.trace_add("write", lambda *_a: self._tm_var_sync("online"))
+        self._build_offline_models(_section("sec_offline_models"))
+        self.after_idle(self._oo_settings_sync)
+        # ---- OCRV (v1.6.7, user duyet 2026-11-26 06:48): OCR - "Chế độ đọc"
+        # Chuẩn (mac dinh) / Kỹ nhất (LightOnOCR-3 1B doc lai ca trang).
+        self._build_ocr_read_mode(_section("set_sec_ocr"))
+        # ---- Nang cao (fix45: tuy chon it dung chuyen tu cua so chinh vao day)
+        f = _section("adv_title")
+        row = 0
+        ttk.Label(f, text=self.t("lbl_google_where")).grid(
+            row=row, column=0, sticky="w", padx=6, pady=4
+        )
+        _gl = [self._google_mode_label(k) for k in self._GOOGLE_MODES]
+        self.google_mode_adv_combo = ttk.Combobox(
+            f, values=_gl, state="readonly", width=min(48, max(len(x) for x in _gl) + 2)
+        )
+        self.google_mode_adv_combo.grid(row=row, column=1, columnspan=2, sticky="w", padx=6, pady=4)
+        self.google_mode_adv_combo.set(self._google_mode_label(self._google_current_mode()))
+        row += 1
+        _hint(f, row, "hint_real_profile")
+        row += 1
+        # N3 (user 22:00): khi Google khong dung duoc giua chung - hoi / cho / offline.
+        ttk.Label(f, text=self.t("lbl_offline_policy")).grid(row=row, column=0, sticky="w", padx=6, pady=4)
+        _pl = [self.t("offline_policy_" + k) for k in self._OFFLINE_POLICIES]
+        self.offline_policy_combo = ttk.Combobox(
+            f, values=_pl, state="readonly", width=min(52, max(len(x) for x in _pl) + 2)
+        )
+        self.offline_policy_combo.grid(row=row, column=1, columnspan=2, sticky="w", padx=6, pady=4)
+        self.offline_policy_combo.set(self.t("offline_policy_" + self._offline_policy()))
+        row += 1
+        _hint(f, row, "hint_offline_policy")
+        row += 1
+        ttk.Label(f, text=self.t("lbl_ocr_engine")).grid(row=row, column=0, sticky="w", padx=6, pady=4)
+        self.engine_combo = ttk.Combobox(
+            f,
+            values=[
+                self.t("engine_auto"),
+                self.t("engine_tesseract"),
+                self.t("engine_paddle"),
+                self.t("engine_easy"),
+            ],
+            state="readonly",
+            width=48,
+        )
+        self.engine_combo.grid(row=row, column=1, columnspan=2, sticky="w", padx=6, pady=4)
+        _engine = {
+            "auto": self.t("engine_auto"),
+            "tesseract": self.t("engine_tesseract"),
+            "paddleocr": self.t("engine_paddle"),
+            "easyocr": self.t("engine_easy"),
+        }.get(self.settings.get("ocr_engine", "auto"), self.t("engine_auto"))
+        self.engine_combo.set(_engine)
+        row += 1
+        _adv_checks = []
+        for _key, _var in (
+            ("chk_careful", self.careful_var),
+            ("chk_twocol", self.twocol_var),
+            ("chk_overwrite", self.overwrite_var),
+        ):
+            _fr, _lb, _cb = self._mk_check(f, self.t(_key), _var)
+            _fr.grid(row=row, column=0, columnspan=4, sticky="we", padx=6, pady=2)
+            _wrap_self(_lb)
+            _adv_checks.append(_cb)
+            row += 1
+        # Doc ky + tach 2 cot cung bi khoa khi dang dich (nhu truoc).
+        self._opt_checkbuttons = list(getattr(self, "_opt_checkbuttons", [])) + _adv_checks[:2]
+        ttk.Label(f, text=self.t("lbl_delay")).grid(row=row, column=0, sticky="w", padx=6, pady=4)
+        self.delay_entry = ttk.Entry(f, width=10)
+        self.delay_entry.grid(row=row, column=1, sticky="w", padx=6, pady=4)
+        self.delay_entry.insert(0, str(self.settings.get("translate_delay", 0.4)))
+        row += 1
+        # UIC: bo o nhap URL LibreTranslate (an hoan toan; gia tri cu giu nguyen trong settings.json, khong dung).
+        # fix45 E2: bo o "Ma khoa DeepL" (user chot KEYLESS-ONLY 2026-11-22).
+        # ---- Tu dien thuat ngu
+        f = _section("lbl_glossary")
+        self.gloss_tree = ttk.Treeview(f, columns=("term", "trans"), show="headings", height=6)
+        self.gloss_tree.heading("term", text=self.t("col_term"))
+        self.gloss_tree.heading("trans", text=self.t("col_gloss_trans"))
+        self.gloss_tree.grid(row=0, column=0, columnspan=4, sticky="we", padx=6, pady=4)
+        gb = ttk.Frame(f)
+        gb.grid(row=1, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 6))
+        ttk.Button(gb, text=self.t("btn_gloss_add"), command=self._gloss_add).pack(
+            side="left", padx=3
+        )
+        ttk.Button(gb, text=self.t("btn_gloss_delete"), command=self._gloss_delete).pack(
+            side="left", padx=3
+        )
+        f.columnconfigure(0, weight=1)
+        self._refresh_gloss()
+
+    def _browse_tesseract(self):
+        p = filedialog.askopenfilename(
+            title=self.t("dlg_choose_tess"), filetypes=[("tesseract.exe", "tesseract.exe")]
+        )
+        if p:
+            self.tess_entry.delete(0, "end")
+            self.tess_entry.insert(0, p)
+
+    def _auto_tesseract(self):
+        p = config.find_tesseract(self.settings)
+        self.tess_entry.delete(0, "end")
+        self.tess_entry.insert(0, p or "")
+        messagebox.showinfo(
+            self.t("info_auto_find_title"),
+            self.t("info_auto_find_found", p=p) if p else self.t("info_auto_find_missing"),
+        )
+
+    def _browse_outdir(self):
+        _cur = self.outdir_entry.get().strip()
+        d = filedialog.askdirectory(
+            title=self.t("dlg_choose_outdir"), initialdir=_cur if os.path.isdir(_cur) else None
+        )
+        if d:
+            self.outdir_entry.delete(0, "end")
+            self.outdir_entry.insert(0, d)
+            _v = getattr(self, "save_loc_var", None)
+            if _v is not None:
+                _v.set("fixed")  # SAVE: chon thu muc = chon "Thu muc co dinh"
+
+    def _refresh_gloss(self):
+        for row in self.gloss_tree.get_children():
+            self.gloss_tree.delete(row)
+        for k, v in (self.settings.get("glossary") or {}).items():
+            self.gloss_tree.insert("", "end", values=(k, v))
+
+    def _gloss_add(self):
+        from tkinter import simpledialog
+
+        term = simpledialog.askstring(self.t("dlg_add_term"), self.t("dlg_term_prompt"))
+        if not term:
+            return
+        trans = simpledialog.askstring(
+            self.t("dlg_add_term"), self.t("dlg_term_trans_prompt", term=term)
+        )
+        if trans is None:
+            return
+        self.settings.setdefault("glossary", {})[term.strip().lower()] = trans.strip()
+        self._refresh_gloss()
+
+    def _gloss_delete(self):
+        sel = self.gloss_tree.selection()
+        if not sel:
+            return
+        term = self.gloss_tree.item(sel[0], "values")[0]
+        self.settings.get("glossary", {}).pop(term, None)
+        self._refresh_gloss()
+
+    def _save_settings(self):
+        # FIXC (G3c NEW-MAJOR-4): settings.json dang bi khoa -> khong luu gi
+        # (ke ca ngon ngu / thu muc): mo hop bao + de user bam Thu lai truoc.
+        if getattr(self, "_settings_locked", False) or self.settings.get("_settings_unreadable"):
+            self._show_settings_locked()
+            return
+        # Luu ca lua chon tab 1 (ngon ngu/chuyen nganh/bo cuc) - truoc
+        # day chi luu cai dat tab nay nen mo lai app la mat het.
+        self._persist_choices()
+        _old_lang = self.settings.get("ui_lang", "vi")
+        # fix45: chup lai cai dat trinh duyet TRUOC khi sua (Translator dung
+        # chung dict settings nen so sanh sau khi sua luon thay "giong").
+        _gb_keys = ("google_browser", "google_browser_custom", "google_browser_real")
+        _old_gb = tuple(self.settings.get(k) for k in _gb_keys)
+        _adv = getattr(self, "google_mode_adv_combo", None)
+        if _adv is not None and _adv.get():
+            self.settings["google_browser"] = self._google_mode_key(_adv.get())
+        self.settings["ui_lang"] = code_of(self.ui_lang_combo.get())
+        self.settings["tesseract_path"] = self.tess_entry.get().strip()
+        # m-15: nhan "Dịch offline ..." khong con tien to khoa "argos - " ->
+        # tra nguoc theo nhan (du phong: phan truoc " - " cho nhan cu).
+        _plabel = self.prov_combo.get()
+        _pmap = {}
+        for _lg in ("vi", "en", "fr"):
+            for _k, _pv in (("prov_google", "google"), ("prov_argos", "argos")):
+                _pmap[i18n.get(_lg, _k)] = _pv
+        _pk = _pmap.get(_plabel) or _plabel.split(" - ")[0]
+        self.settings["translate_provider"] = _pk if _pk in ("google", "argos") else "google"
+        # ONL (user 2026-11-26 14:12): MOT lua chon 3 che do - ap dung NGAY (dot
+        # dang chay dung chung dict settings: doan CHUA dich ke tiep theo che do
+        # moi, doan da dich giu nguyen); _set_translate_mode dong bo 2 khoa cu.
+        _tm_var = getattr(self, "translate_mode_var", None)
+        if _tm_var is not None:
+            self._set_translate_mode(_tm_var.get(), origin="settings")
+            config.offline_disabled(self.settings)
+        try:
+            self.settings["translate_delay"] = float(self.delay_entry.get() or 0.4)
+        except ValueError:
+            self.settings["translate_delay"] = 0.4
+        # MIGRATION N4: xoa khoa cai dat cu cua dich vu da bo (duy nhat 1 cho).
+        self.settings.pop(_LEGACY_EMAIL_KEY, None)
+        _opc = getattr(self, "offline_policy_combo", None)
+        if _opc is not None and _opc.get():
+            for _k in self._OFFLINE_POLICIES:
+                if _opc.get() == self.t("offline_policy_" + _k):
+                    self.settings["offline_fallback_policy"] = _k
+        self.settings["output_dir"] = self.outdir_entry.get().strip()
+        self._save_settings_saveopen()  # SAVE: Luu & mo ket qua
+        self._save_settings_attention()  # T5
+        self._save_settings_speed()  # P5
+        self.settings["dark_mode"] = self.dark_var.get()
+        _orm = getattr(self, "ocr_read_mode_var", None)
+        if _orm is not None and _orm.get() in ("standard", "best"):
+            self.settings["ocr_read_mode"] = _orm.get()  # OCRV: nho qua khoi dong lai
+        config.save_settings(self.settings)
+        self.tesseract_cmd = config.find_tesseract(self.settings)
+        # Duong dan Tesseract doi -> banner canh bao co the can an/hien lai.
+        self._refresh_banner()
+        # A-14: giu cooldown ghi dia khi luu cai dat (tao moi Translator).
+        # R5: dong worker trinh duyet cua Translator cu truoc khi tao
+        # moi (khong de tien trinh worker cu song sot).
+        # fix45: GIU cua so Google khi luu Cai dat (chuyen sang Translator
+        # moi); chi ngat khi user doi trinh duyet dung cho Google.
+        _keep_w = None
+        try:
+            if _old_gb == tuple(self.settings.get(k) for k in _gb_keys):
+                _keep_w = self.translator.take_browser_worker()
+            else:
+                self.translator.close_browser_worker()
+        except Exception:
+            pass
+        # realfix C/D2: dung LAI TM cu (1 ket noi SQLite duy nhat toi tm.db,
+        # khong de ket noi cu mo treo -> Windows khoa file); App van la chu
+        # -> destroy() dong. Dot dang chay (Translator cu) dung chung TM nay.
+        _old_tm = getattr(self.translator, "tm", None)
+        _old_tr = self.translator
+        self.translator = Translator(self.settings, cooldown=ProviderCooldown(), tm=_old_tm)
+        if _old_tm is not None:
+            self.translator._owns_tm = True
+        # FIXM: giu bo dem doan dich offline o (3) (Luu Cai dat giua dot -> trang dang
+        # dich van nhan ra khoi (3), khong tu nang cap N3).
+        try:
+            self.translator.offline3_count = int(getattr(_old_tr, "offline3_count", 0) or 0)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.translator.adopt_browser_worker(_keep_w)
+        except Exception:
+            pass
+        self._wire_translator_waits()  # realfix D2: nut Dung van cat duoc lan cho
+        self._hook_offline()
+        self._sync_google_combos()
+        self._apply_theme()
+        # Doi ngon ngu giao dien chi ap dung sau khi khoi dong lai app
+        # (khong live-refresh toan bo widget) - bao ro bang ngon ngu
+        # hien tai de nguoi dung biet.
+        if self.settings["ui_lang"] != _old_lang:
+            messagebox.showinfo(self.t("info_restart_title"), self.t("info_restart_body"))
+        else:
+            messagebox.showinfo(self.t("info_saved_title"), self.t("info_saved_body"))
+
+
+def _startup_marker_path():
+    """File danh dau app da mo cua so chinh thanh cong (de build.bat /
+    build.ps1 kiem tra khoi dong that, thay vi chi biet tien trinh con
+    song - hop thoai loi modal cung lam tien trinh song)."""
+    import os
+    import sys
+
+    if getattr(sys, "frozen", False):
+        base = os.path.dirname(sys.executable)
+    else:
+        base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, ".sachdich_started")
+
+
+def main(argv=None):
+    """Mo app; file keo-tha len icon exe (sys.argv[1:]) thi them thang
+    vao hang doi (A-21, hoc VI-Translate: tha len icon = 0 click trong app)."""
+    _argv = list(sys.argv[1:] if argv is None else argv)
+    _ar_plan = None
+    try:
+        from . import auto_resume as _ar
+
+        if _ar.RESUME_FLAG in _argv:
+            # (D) tu dich tiep: mo tu HKCU Run sau khi dang nhap. Khong co gi de
+            # lam -> go dang ky + thoat im (khong dung giao dien).
+            _off = _ar.setting_off_on_disk(config.SETTINGS_PATH)
+            _ar_plan = _ar.preflight(config.BASE_DIR, setting_on=not _off)
+            if _ar_plan.get("kind") == "exit":
+                _ar.unregister()
+                if _off:
+                    _ar.mark_state(config.BASE_DIR, False)
+                return 0
+    except Exception:  # noqa: BLE001
+        _ar_plan = None
+    app = App()
+    # GUARD (v1.6.7): bat loi toan cuc (Tk + luong nen) + nhan tin hieu tu lan
+    # mo app thu 2 (hien cua so, them file). Ca 2 khong bao gio raise.
+    try:
+        from . import crash_guard, single_instance
+
+        crash_guard.install(app)
+        single_instance.serve(app)
+    except Exception:  # noqa: BLE001
+        pass
+    if _ar_plan is not None:
+        try:
+            if app._ar_boot(_ar_plan) == "exit":
+                app.destroy()
+                return 0
+        except Exception:  # noqa: BLE001
+            pass
+    app._ar_ready = True  # (D) tu dich tiep: tu day _ar_sync moi dong toi dang ky Run
+    dropped = paths_from_argv(list(sys.argv[1:] if argv is None else argv))
+    if dropped:
+        n = app.add_paths(dropped)
+        if n:
+            app.log(app.t("log_dropped", n=n))
+    try:
+        app.update_idletasks()
+        app.update()
+        with open(_startup_marker_path(), "w", encoding="utf-8") as f:
+            f.write("ok")
+    except Exception:
+        pass
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()
