@@ -306,6 +306,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
         shell: powershell
 
+      - name: Tai mo hinh bo cuc DocLayout-YOLO (doi chieu SHA-256)
+        # PHAI truoc PyInstaller: spec gom layout_models/ vao _internal/layout_models
+        # (payload A-28 bat buoc). Thieu buoc nay -> build #2 (01/12) fail o A-28.
+        run: |
+          python scripts/fetch_layout_model.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Remove-Item -Force -ErrorAction SilentlyContinue layout_models\*.optimized
+        shell: powershell
+
       - name: Dong goi EXE
         run: python -m PyInstaller --clean --noconfirm SachDichPro.spec
         shell: powershell
