@@ -419,9 +419,15 @@ jobs:
           $llama = "dist\SachDichPro\_internal\llama"
           python scripts/fetch_llama_server.py --verify --dest $llama
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          $out = & "$llama\llama-server.exe" --version 2>&1 | Out-String
+          # llama-server in --version ra STDERR: PowerShell 5.1 + EAP=Stop coi do la loi
+          # (build #3 01/12: version dung 12722 nhung buoc fail). Tam ha EAP nhu buoc tesseract.
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          $out = & "$llama\llama-server.exe" --version 2>&1 | ForEach-Object { "$_" } | Out-String
+          $rc = $LASTEXITCODE
+          $ErrorActionPreference = $prevEap
           Write-Host $out
-          if ($LASTEXITCODE -ne 0 -or $out -notmatch "12722") { Write-Error "llama-server.exe khong chay (thieu DLL?)"; exit 1 }
+          if ($rc -ne 0 -or $out -notmatch "12722") { Write-Error "llama-server.exe khong chay (thieu DLL?)"; exit 1 }
         shell: powershell
 
       - name: llama-server tren "may sach" - moi DLL ngoai Windows nam trong goi, VC++ nap TU goi
