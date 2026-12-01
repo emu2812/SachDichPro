@@ -1,353 +1,56 @@
-# Build SachDich Pro thanh file EXE Windows tren may ao GitHub
-# (windows-latest) - vi file .exe Windows CHI build duoc tren Windows.
-# Chay tu dong moi lan push len nhanh main, hoac bam nut "Run workflow".
-# Ket qua: file SachDichPro-Windows-portable.zip (exe o top-level, khong boc
-# them lop thu muc) + file .sha256 kem theo, dang o muc Releases cua
-# repo - chi viec tai ve, giai nen, chay SachDichPro.exe.
-#
-# Quy uoc phien ban (A-02): version chi song o app/config.py::VERSION.
-# Buoc "Kiem tra version dong bo" fail ngay neu tag_name / pyproject /
-# __init__ lech voi VERSION - khong cho build sai version (loi that B-01:
-# workflow local tung giu tag v1.6.2 trong khi app da 1.6.3).
-# Job build va job publish TACH RIENG (A-03): build xong het moi publish
-# 1 lan, tranh moi push publish de nhau.
-# Job test chay TRUOC build (A-29): test hong thi khong build, khong
-# publish. Gate phat hanh 6 buoc + checklist payload + smoke test chay
-# trong job build, ngay truoc khi nen ZIP.
+# v1.6.7 (user 2026-12-01 07:59): GitHub CHI dong goi + dang ban nhap.
+# Moi kiem tra chay tren may that cua nguoi dung (ban day du: build-windows.full.yml luu ngoai repo).
 name: Build Windows EXE
-
-on:
+'on':
   push:
-    branches: [main]
-  workflow_dispatch:
-
+    branches:
+    - main
+  workflow_dispatch: null
 permissions:
   contents: write
-
-# W5: 2 lan push lien nhau khong build de nhau - lan sau doi lan truoc
-# xong (khong huy giua chung de tranh dang nua release).
 concurrency:
   group: release
-  cancel-in-progress: false
-
+  cancel-in-progress: true
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    # v1.6.6: them OCR trang mo/CJK + dich offline that (mo hinh en<->vi)
-    # -> lau hon ban cu; 25 phut khong du.
-    timeout-minutes: 60
-    steps:
-      - name: Lay source
-        uses: actions/checkout@v4
-
-      - name: Cai Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Giai ma file nhi phan .b64 (kho cong khai dung tu cay UTF-8)
-        run: python scripts/decode_b64.py
-
-      - name: Cai Tesseract + goi ngon ngu + font (de test OCR that)
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-vie tesseract-ocr-chi-sim tesseract-ocr-fra tesseract-ocr-jpn tesseract-ocr-kor fonts-noto-cjk fonts-dejavu-core fonts-liberation xvfb
-        shell: bash
-
-      - name: Cai thu vien + ruff
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
-          python -m pip install ruff==0.17.6
-        shell: bash
-
-      - name: Kiem tra thu vien khop nhau
-        run: python -m pip check
-        shell: bash
-
-      - name: Tai mo hinh OCR CJK RapidOCR (doi chieu SHA-256)
-        # Khong co mo hinh -> test_ocr_cjk chi chay phan gia lap; CI phai
-        # doc THAT Trung/Nhat/Han. Sai 1 byte -> exit 1.
-        run: python scripts/fetch_rapidocr_models.py
-        shell: bash
-
-      - name: Tai tessdata_best (kiem cheo 4 cach doc nhu ban dong goi)
-        # test_ocr_degraded / test_ocr_crosscheck do dung duong OCR cua exe:
-        # tessdata (nhanh, apt) + tessdata_best. Thieu best -> mat lop
-        # kiem cheo, ket qua test khong con giong may nguoi dung.
-        run: |
-          set -e
-          BEST="$RUNNER_TEMP/tessdata_best"
-          mkdir -p "$BEST"
-          for lang in eng vie fra chi_sim jpn kor; do
-            curl -fsSL --retry 3 -o "$BEST/$lang.traineddata" "https://github.com/tesseract-ocr/tessdata_best/raw/main/$lang.traineddata"
-            test "$(stat -c %s "$BEST/$lang.traineddata")" -gt 100000
-          done
-          echo "SACHDICH_TESSDATA_BEST=$BEST" >> "$GITHUB_ENV"
-        shell: bash
-
-      - name: Cache goi dich offline en<->vi (Argos 1.9)
-        uses: actions/cache@v4
-        with:
-          path: build/argos_cache
-          key: argos-en_vi-vi_en-1_9
-
-      - name: Tai goi dich offline en<->vi (doi chieu SHA-256)
-        # Sai SHA-256 / thieu file -> exit 1 (khong chay test tren mo hinh hong).
-        run: python scripts/fetch_offline_models.py
-        shell: bash
-
-      # VinAI Translate v2 en<->vi (AGPL-3.0) = engine offline CHINH cho en<->vi.
-      # N5: KHONG dong goi - tai bang CHINH bo tai cua app (app/model_store.py:
-      # nguon cong khai ghim SHA-256, khong torch) vao offline_models/ canh repo
-      # (chi de chay test). Cache khoa theo SHA-256 model.bin ghim trong app.
-      - name: Cache mo hinh VinAI Translate v2 (CT2 int8, tai khi can)
-        uses: actions/cache@v4
-        with:
-          path: |
-            offline_models/vinai_en_vi
-            offline_models/vinai_vi_en
-          key: vinai-ct2-int8-6ccfe7a10e46-b66cca6cc278-n5
-
-      - name: Tai VinAI bang bo tai cua app (ghim SHA-256, sai -> FAIL)
-        run: python scripts/fetch_models.py --dest offline_models vinai_en_vi vinai_vi_en
-        shell: bash
-
-      - name: Kiem tra ruff
-        run: ruff check app/ tests/ scripts/ run.py
-        shell: bash
-
-      - name: Kiem tra khoang trang thua
-        run: git show --check --format= HEAD
-        shell: bash
-
-      - name: N6 - dung luong khong bao gio gioi han chat luong + chia/ghep asset > 2 GB
-        # User 2026-11-24 23:10 (vinh vien): FAIL neu README/CHANGELOG/release
-        # body noi doi chat luong lay dung luong, neu cau hinh mac dinh dung ban
-        # mo hinh thu nho (app/size_policy.SIZE_REDUCED), hoac neu bo chia/ghep
-        # asset nhieu phan (app/asset_parts.py) sai.
-        run: |
-          set -e
-          python tests/test_no_size_tradeoff.py
-          python tests/test_asset_parts.py
-        shell: bash
-
-      - name: Chay test hoi quy (tru test sach that can mang)
-        # test_real_world.py KHONG chay o day: no can dich vu dich
-        # mien phi that (Google) hay bi 429 tren CI, de flaky
-        # - parent kiem chung rieng o local truoc moi ban lon.
-        # test_i18n/test_apply_ui can man hinh ao (Xvfb).
-        # SACHDICH_REQUIRE_OFFLINE=1: test_offline_mt bien SKIP (thieu mo hinh)
-        # thanh FAIL - CI bat buoc dich offline that.
-        env:
-          SACHDICH_REQUIRE_OFFLINE: "1"
-          OMP_THREAD_LIMIT: "2"
-        run: |
-          set -e
-          for t in test_logic.py test_layout.py test_office.py test_audit_fixes.py test_audit3.py test_audit_round3.py test_rtl.py test_apply_errors.py test_apply_export.py test_export_layout.py test_e2e.py test_ocr_real.py test_apply_packaging.py test_providers.py test_google_browser.py test_handoff.py test_qa_sheet.py test_apply_project_vocab.py test_ocr_crosscheck.py test_ocr_degraded.py test_ocr_cjk.py test_offline_mt.py test_offline_mt_download.py test_offline_quality.py test_offline_m2m.py test_ocr_vi_marks.py test_ocr_ctc_dup.py test_installer.py test_fix44.py test_h11_model_layout.py test_m2m_fake_server.py test_model_store.py; do
-            echo "=== $t ==="
-            python tests/$t
-          done
-          echo "=== test_i18n.py (Xvfb) ==="
-          xvfb-run -a python tests/test_i18n.py
-          echo "=== test_apply_ui.py (Xvfb) ==="
-          xvfb-run -a python tests/test_apply_ui.py
-        shell: bash
-
   build:
-    needs: [test]
     runs-on: windows-latest
     steps:
-      - name: Lay source
-        uses: actions/checkout@v4
-
-      - name: Kiem tra version dong bo (tag == version trong app)
-        run: |
-          @'
-          import re, sys
-          sys.path.insert(0, '.')
-          from app.config import VERSION
-          from app import __version__
-          pyproj = re.search(r'^version\s*=\s*"([^"]+)"', open('pyproject.toml', encoding='utf-8').read(), re.M).group(1)
-          tag = re.search(r'tag_name:\s*v([0-9.]+)', open('.github/workflows/build-windows.yml', encoding='utf-8').read()).group(1)
-          print(f'config={VERSION} init={__version__} pyproject={pyproj} tag=v{tag}')
-          sys.exit(0 if VERSION == __version__ == pyproj == tag else 1)
-          '@ | python -
-        shell: powershell
-
-      - name: Cai Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Giai ma file nhi phan .b64 (kho cong khai dung tu cay UTF-8)
-        run: python scripts/decode_b64.py
-
-      - name: Cai Tesseract OCR
-        run: choco install tesseract -y --no-progress
-        shell: powershell
-        continue-on-error: true
-
-      - name: Tai goi ngon ngu OCR (Viet/Anh/Trung/Nhat/Han/Phap)
-        # A-33: danh sach ngon ngu doc tu install_tesseract.ps1 (nguon
-        # duy nhat) - khong hardcode rieng o day nua, tranh lech nhau
-        # nhu vu fra thieu o workflow v1.6.2.
-        # W2: sau khi tai, kiem tra moi file traineddata > 100KB va
-        # chay tesseract --list-langs doi chieu du 6 ngon ngu - file
-        # tai loi (0 byte / HTML loi) fail ngay thay vi dong goi kem
-        # file hong roi OCR moi chet tren may user.
-        run: |
-          $tessdata = $null
-          foreach ($p in @("C:\Program Files\Tesseract-OCR\tessdata", "C:\Program Files (x86)\Tesseract-OCR\tessdata")) {
-            if (Test-Path $p) { $tessdata = $p; break }
-          }
-          if ($null -eq $tessdata) {
-            Write-Host "Khong tim thay thu muc tessdata - bo qua buoc tai goi ngon ngu"
-          } else {
-            $langs = @()
-            $m = [regex]::Match((Get-Content install_tesseract.ps1 -Raw), '(?s)\$langs\s*=\s*@\((.*?)\)')
-            if ($m.Success) {
-              $langs = $m.Groups[1].Value -split ',' | ForEach-Object { $_.Trim().Trim('"').Trim("'") } | Where-Object { $_ }
-            }
-            if ($langs.Count -eq 0) {
-              Write-Error "Khong doc duoc danh sach ngon ngu tu install_tesseract.ps1 (A-33)"
-              exit 1
-            }
-            Write-Host "Goi ngon ngu (tu install_tesseract.ps1): $($langs -join ', ')"
-            foreach ($lang in $langs) {
-              $dest = Join-Path $tessdata "$lang.traineddata"
-              if (-not (Test-Path $dest)) {
-                Write-Host "Dang tai $lang..."
-                try {
-                  Invoke-WebRequest -Uri "https://github.com/tesseract-ocr/tessdata_fast/raw/main/$lang.traineddata" -OutFile $dest
-                } catch {
-                  Write-Host "Canh bao: khong tai duoc $lang - OCR ngon ngu nay se thieu"
-                }
-              } else {
-                Write-Host "$lang da co san"
-              }
-            }
-            # W2: kiem tra kich thuoc + doi chieu list-langs.
-            $bad = @()
-            foreach ($lang in $langs) {
-              $f = Join-Path $tessdata "$lang.traineddata"
-              if (-not (Test-Path $f)) { $bad += "$lang (thieu file)" }
-              elseif ((Get-Item $f).Length -lt 100000) { $bad += "$lang (file nho hon 100KB - tai ve loi)" }
-            }
-            if ($bad.Count -gt 0) {
-              Write-Error ("Goi ngon ngu OCR loi: " + ($bad -join "; "))
-              exit 1
-            }
-            # Goi tesseract.exe theo DUONG DAN DAY DU canh tessdata: choco
-            # khong cap nhat PATH cho cac buoc sau trong cung job (run #28
-            # gay vi goi 'tesseract' qua PATH).
-            $tessExe = Join-Path (Split-Path $tessdata -Parent) "tesseract.exe"
-            if (-not (Test-Path $tessExe)) {
-              Write-Error "Khong thay $tessExe - Tesseract chua duoc cai"
-              exit 1
-            }
-            $prevEap = $ErrorActionPreference
-            $ErrorActionPreference = "Continue"
-            $langsOut = (& $tessExe --list-langs 2>&1 | ForEach-Object { "$_" } | Out-String)
-            $tessRc = $LASTEXITCODE
-            $ErrorActionPreference = $prevEap
-            if ($tessRc -ne 0) {
-              Write-Error "tesseract --list-langs loi (exit $tessRc): $langsOut"
-              exit 1
-            }
-            # Tach dong + Trim (Windows tra \r\n - so khop ^lang$ se truot).
-            $have = @($langsOut -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-            foreach ($lang in $langs) {
-              if ($have -notcontains $lang) {
-                Write-Error "Tesseract thieu ngon ngu $lang (list-langs: $($have -join ', '))"
-                exit 1
-              }
-            }
-            Write-Host "Tesseract du 6 ngon ngu: $($langs -join ', ')"
-          }
-        shell: powershell
-
-      - name: Cai thu vien
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
-          python -m pip install pyinstaller==6.22.3
-        shell: powershell
-
-      - name: Tai mo hinh OCR CJK RapidOCR (doi chieu SHA-256)
-        # PHAI truoc PyInstaller: spec gom mo hinh tu thu muc rapidocr/models.
-        # Thieu/hong -> exit 1 o day; neu lot thi checklist payload cung FAIL.
-        run: |
-          python scripts/fetch_rapidocr_models.py
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-        shell: powershell
-
-      # N5 (user 2026-11-24 23:07): mo hinh dich offline KHONG dong goi -> khong
-      # tai truoc PyInstaller nua. Smoke test exe tai SAU khi build (duoi), vao
-      # RUNNER_TEMP\models (ngoai dist\), qua SACHDICH_OFFLINE_MODELS.
-      - name: Tai llama-server cho muc OCR Ky nhat (llama.cpp b12722, doi chieu SHA-256)
-        # PHAI truoc PyInstaller: spec gom thu muc llama/ vao _internal/llama.
-        # ZIP + tung file ghim SHA-256; sai -> exit 1 (khong phat hanh ban thieu).
-        run: |
-          python scripts/fetch_llama_server.py
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-        shell: powershell
-
-      - name: Kem VC++ runtime canh llama-server.exe (may sach khong co VC++ redist van chay Ky nhat)
-        # OCRV §9.1: llama.cpp b12722 import VCRUNTIME140 / VCRUNTIME140_1 / MSVCP140,
-        # ZIP chinh thuc khong kem. Chep tu System32 cua runner (VC++ 2015-2022 x64,
-        # 3 file cung 1 ban), du phong thu muc Python; thieu 1 file -> exit 1.
-        # Nguon + SHA-256 + version ghi vao llama\VCRUNTIME-SOURCE.txt.
-        run: |
-          python scripts/vcrt_bundle.py bundle --dest llama
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          Get-Content llama\VCRUNTIME-SOURCE.txt
-          python scripts/vcrt_bundle.py check --dir llama --require-vcrt
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-        shell: powershell
-
-      - name: Tai mo hinh bo cuc DocLayout-YOLO (doi chieu SHA-256)
-        # PHAI truoc PyInstaller: spec gom layout_models/ vao _internal/layout_models
-        # (payload A-28 bat buoc). Thieu buoc nay -> build #2 (01/12) fail o A-28.
-        run: |
-          python scripts/fetch_layout_model.py
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          Remove-Item -Force -ErrorAction SilentlyContinue layout_models\*.optimized
-        shell: powershell
-
-      - name: Dong goi EXE
-        run: python -m PyInstaller --clean --noconfirm SachDichPro.spec
-        shell: powershell
-
-      - name: Kiem tra co file EXE khong
-        run: |
-          if (-not (Test-Path "dist\SachDichPro\SachDichPro.exe")) {
-            Write-Error "Khong thay dist\SachDichPro\SachDichPro.exe sau khi dong goi"
-            exit 1
-          }
-          Get-Item "dist\SachDichPro\SachDichPro.exe" | Select-Object Length, LastWriteTime
-        shell: powershell
-
-      - name: Gom Tesseract vao thu muc app (de OCR chay ngay)
-        # PHAI chay truoc buoc checklist payload: checklist kiem tra
-        # ca tesseract/tesseract.exe + 6 tessdata trong dist.
-        run: |
-          if (Test-Path "C:\Program Files\Tesseract-OCR") {
-            Copy-Item "C:\Program Files\Tesseract-OCR" "dist\SachDichPro\tesseract" -Recurse -Force
-          } elseif (Test-Path "C:\Program Files (x86)\Tesseract-OCR") {
-            Copy-Item "C:\Program Files (x86)\Tesseract-OCR" "dist\SachDichPro\tesseract" -Recurse -Force
-          } else {
-            Write-Host "Khong tim thay Tesseract de gom kem - app van chay, OCR can cai Tesseract rieng"
-          }
-        shell: powershell
-
-      - name: Tai mo hinh OCR thu 2 (tessdata_best) de kiem cheo
-        # OCR kiem cheo 2 mo hinh: moi tu doc bang ca tessdata (fast) va
-        # tessdata_best; 2 ben lech nhau -> chon ban tin cay hon + to vang.
-        run: |
-          # A-33: cung 1 nguon danh sach ngon ngu (install_tesseract.ps1).
-          $m = [regex]::Match((Get-Content install_tesseract.ps1 -Raw), '(?s)\$langs\s*=\s*@\((.*?)\)')
+    - name: Lay source
+      uses: actions/checkout@v4
+    - name: Kiem tra version dong bo (tag == version trong app)
+      run: |
+        @'
+        import re, sys
+        sys.path.insert(0, '.')
+        from app.config import VERSION
+        from app import __version__
+        pyproj = re.search(r'^version\s*=\s*"([^"]+)"', open('pyproject.toml', encoding='utf-8').read(), re.M).group(1)
+        tag = re.search(r'tag_name:\s*v([0-9.]+)', open('.github/workflows/build-windows.yml', encoding='utf-8').read()).group(1)
+        print(f'config={VERSION} init={__version__} pyproject={pyproj} tag=v{tag}')
+        sys.exit(0 if VERSION == __version__ == pyproj == tag else 1)
+        '@ | python -
+      shell: powershell
+    - name: Cai Python 3.12
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - name: Giai ma file nhi phan .b64 (kho cong khai dung tu cay UTF-8)
+      run: python scripts/decode_b64.py
+    - name: Cai Tesseract OCR
+      run: choco install tesseract -y --no-progress
+      shell: powershell
+      continue-on-error: true
+    - name: Tai goi ngon ngu OCR (Viet/Anh/Trung/Nhat/Han/Phap)
+      run: |
+        $tessdata = $null
+        foreach ($p in @("C:\Program Files\Tesseract-OCR\tessdata", "C:\Program Files (x86)\Tesseract-OCR\tessdata")) {
+          if (Test-Path $p) { $tessdata = $p; break }
+        }
+        if ($null -eq $tessdata) {
+          Write-Host "Khong tim thay thu muc tessdata - bo qua buoc tai goi ngon ngu"
+        } else {
           $langs = @()
+          $m = [regex]::Match((Get-Content install_tesseract.ps1 -Raw), '(?s)\$langs\s*=\s*@\((.*?)\)')
           if ($m.Success) {
             $langs = $m.Groups[1].Value -split ',' | ForEach-Object { $_.Trim().Trim('"').Trim("'") } | Where-Object { $_ }
           }
@@ -355,536 +58,249 @@ jobs:
             Write-Error "Khong doc duoc danh sach ngon ngu tu install_tesseract.ps1 (A-33)"
             exit 1
           }
-          $best = "dist\SachDichPro\tesseract\tessdata_best"
-          New-Item -ItemType Directory -Force -Path $best | Out-Null
+          Write-Host "Goi ngon ngu (tu install_tesseract.ps1): $($langs -join ', ')"
           foreach ($lang in $langs) {
-            $dest = Join-Path $best "$lang.traineddata"
-            Write-Host "Dang tai tessdata_best/$lang..."
-            Invoke-WebRequest -Uri "https://github.com/tesseract-ocr/tessdata_best/raw/main/$lang.traineddata" -OutFile $dest
-            if (-not (Test-Path $dest) -or (Get-Item $dest).Length -lt 100000) {
-              Write-Error "tessdata_best/$lang tai loi"
+            $dest = Join-Path $tessdata "$lang.traineddata"
+            if (-not (Test-Path $dest)) {
+              Write-Host "Dang tai $lang..."
+              try {
+                Invoke-WebRequest -Uri "https://github.com/tesseract-ocr/tessdata_fast/raw/main/$lang.traineddata" -OutFile $dest
+              } catch {
+                Write-Host "Canh bao: khong tai duoc $lang - OCR ngon ngu nay se thieu"
+              }
+            } else {
+              Write-Host "$lang da co san"
+            }
+          }
+          # W2: kiem tra kich thuoc + doi chieu list-langs.
+          $bad = @()
+          foreach ($lang in $langs) {
+            $f = Join-Path $tessdata "$lang.traineddata"
+            if (-not (Test-Path $f)) { $bad += "$lang (thieu file)" }
+            elseif ((Get-Item $f).Length -lt 100000) { $bad += "$lang (file nho hon 100KB - tai ve loi)" }
+          }
+          if ($bad.Count -gt 0) {
+            Write-Error ("Goi ngon ngu OCR loi: " + ($bad -join "; "))
+            exit 1
+          }
+          # Goi tesseract.exe theo DUONG DAN DAY DU canh tessdata: choco
+          # khong cap nhat PATH cho cac buoc sau trong cung job (run #28
+          # gay vi goi 'tesseract' qua PATH).
+          $tessExe = Join-Path (Split-Path $tessdata -Parent) "tesseract.exe"
+          if (-not (Test-Path $tessExe)) {
+            Write-Error "Khong thay $tessExe - Tesseract chua duoc cai"
+            exit 1
+          }
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          $langsOut = (& $tessExe --list-langs 2>&1 | ForEach-Object { "$_" } | Out-String)
+          $tessRc = $LASTEXITCODE
+          $ErrorActionPreference = $prevEap
+          if ($tessRc -ne 0) {
+            Write-Error "tesseract --list-langs loi (exit $tessRc): $langsOut"
+            exit 1
+          }
+          # Tach dong + Trim (Windows tra \r\n - so khop ^lang$ se truot).
+          $have = @($langsOut -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+          foreach ($lang in $langs) {
+            if ($have -notcontains $lang) {
+              Write-Error "Tesseract thieu ngon ngu $lang (list-langs: $($have -join ', '))"
               exit 1
             }
           }
-          Write-Host "Du $($langs.Count) mo hinh tessdata_best: $($langs -join ', ')"
-        shell: powershell
-
-      - name: OCR that tren ban dong goi (Anh/Viet/Phap, 0 ky tu sai, 0 loi khong to vang)
-        # Chay pipeline ocr_page() cua app voi CHINH tesseract.exe da gom
-        # vao goi tren trang sach ve san. Xoa TESSDATA_PREFIX de tesseract
-        # dung tessdata TRONG GOI giong may nguoi dung (khong dung ban cai
-        # tren runner). Arial + Times: phai dung tuyet doi tung ky tu.
-        # Courier (font kho): moi tu sai phai duoc to vang. Khong dat ->
-        # KHONG phat hanh.
-        run: |
-          Remove-Item Env:TESSDATA_PREFIX -ErrorAction SilentlyContinue
-          Remove-Item Env:SACHDICH_TESSDATA_BEST -ErrorAction SilentlyContinue
-          python scripts/ci_ocr_check.py --tesseract "dist\SachDichPro\tesseract\tesseract.exe" --font "C:\Windows\Fonts\arial.ttf" --font "C:\Windows\Fonts\times.ttf" --font "C:\Windows\Fonts\cour.ttf@flag" --langs en,vi,fr --max-cer 0.0
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-        shell: powershell
-
-      - name: OCR that Trung/Nhat/Han bang RapidOCR (font Windows, 0 sai, 0 loi khong to vang)
-        # ci_ocr_check in TEN HO FONT THAT (getname) cua tung file + chi so
-        # TTC -> doc log lan chay dau de xac nhan msyh#0 = Microsoft YaHei,
-        # YuGothM#0 = Yu Gothic Medium, msgothic#0 = MS Gothic. Engine bat
-        # buoc rapidocr (--cjk-engine mac dinh): roi ve Tesseract = FAIL.
-        run: |
-          Remove-Item Env:TESSDATA_PREFIX -ErrorAction SilentlyContinue
-          Remove-Item Env:SACHDICH_TESSDATA_BEST -ErrorAction SilentlyContinue
-          python scripts/ci_ocr_check.py --tesseract "dist\SachDichPro\tesseract\tesseract.exe" --langs zh,ja,ko --cjk-font "zh=C:\Windows\Fonts\msyh.ttc#0" --cjk-font "ja=C:\Windows\Fonts\YuGothM.ttc#0" --cjk-font "ja=C:\Windows\Fonts\msgothic.ttc#0" --cjk-font "ko=C:\Windows\Fonts\malgun.ttf"
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-        shell: powershell
-
-      - name: Kiem tra payload day du (checklist A-28)
-        # Hon chi kiem tra exe nhu truoc: 21 muc (exe, base_library,
-        # DLL Python, thu muc du lieu cac goi, Tesseract + 6 tessdata).
-        # Thieu muc nao fail ngay, ke ten file thieu.
-        run: |
-          @'
-          import sys
-          sys.path.insert(0, '.')
-          from app.update import build_payload_entries, check_build_payload
-          missing = check_build_payload('dist/SachDichPro')
-          if missing:
-              print('THIEU PAYLOAD:')
-              for m in missing:
-                  print('  - ' + m)
-              sys.exit(1)
-          print(f'Payload du {len(build_payload_entries())} muc')
-          '@ | python -
-        shell: powershell
-
-      - name: llama-server trong goi (OCR Ky nhat) - du file, SHA-256 khop, chay duoc
-        run: |
-          $llama = "dist\SachDichPro\_internal\llama"
-          python scripts/fetch_llama_server.py --verify --dest $llama
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          # llama-server in --version ra STDERR: PowerShell 5.1 + EAP=Stop coi do la loi
-          # (build #3 01/12: version dung 12722 nhung buoc fail). Tam ha EAP nhu buoc tesseract.
-          $prevEap = $ErrorActionPreference
-          $ErrorActionPreference = "Continue"
-          $out = & "$llama\llama-server.exe" --version 2>&1 | ForEach-Object { "$_" } | Out-String
-          $rc = $LASTEXITCODE
-          $ErrorActionPreference = $prevEap
-          Write-Host $out
-          if ($rc -ne 0 -or $out -notmatch "12722") { Write-Error "llama-server.exe khong chay (thieu DLL?)"; exit 1 }
-        shell: powershell
-
-      - name: llama-server tren "may sach" - moi DLL ngoai Windows nam trong goi, VC++ nap TU goi
-        # Loi chan: may nguoi dung chua cai VC++ redist ma Ky nhat khong chay.
-        # (1) Doc bang import PE (thuong + delay) moi exe/dll: DLL khong thuoc
-        #     Windows phai co trong _internal\llama (tuong duong dumpbin /dependents).
-        # (2) Chep thu muc llama sang thu muc TAM, chay --version voi PATH CHI la
-        #     thu muc do, duoi debugger ghi duong dan THAT moi DLL duoc nap: 3 DLL
-        #     VC++ phai nap tu thu muc tam (khong phai System32 cua runner).
-        run: |
-          $llama = "dist\SachDichPro\_internal\llama"
-          python scripts/vcrt_bundle.py check --dir $llama --require-vcrt
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          python scripts/vcrt_bundle.py run --dir $llama --expect 12722
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          if (-not (Test-Path "$llama\VCRUNTIME-SOURCE.txt")) { Write-Error "Thieu llama\VCRUNTIME-SOURCE.txt"; exit 1 }
-        shell: powershell
-
-      - name: Tu kiem OCR trong EXE (6 ngon ngu, engine bat buoc, 0 ky tu sai)
-        # Chay CHINH exe dong lanh: --ocr-selftest tung ngon ngu. zh/ja/ko
-        # PHAI la engine rapidocr (mo hinh trong goi), en/vi/fr la tesseract
-        # goi kem. In ten ho font that vao log.
-        run: |
-          Remove-Item Env:TESSDATA_PREFIX -ErrorAction SilentlyContinue
-          Remove-Item Env:SACHDICH_TESSDATA_BEST -ErrorAction SilentlyContinue
-          python scripts/ci_exe_ocr_selftest.py --exe "dist\SachDichPro\SachDichPro.exe" --workdir "$env:RUNNER_TEMP\ocr_selftest" --case "en=C:\Windows\Fonts\arial.ttf" --case "vi=C:\Windows\Fonts\arial.ttf" --case "fr=C:\Windows\Fonts\times.ttf" --case "zh=C:\Windows\Fonts\msyh.ttc#0" --case "ja=C:\Windows\Fonts\YuGothM.ttc#0" --case "ko=C:\Windows\Fonts\malgun.ttf"
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-        shell: powershell
-
-      - name: D12 - OCR goi kem o thu muc CO DAU khi Windows TAT ten 8.3, khong co tesseract nao khac
-        # Loi that tren may user (realfix A, 2026-11-25): 8.3 tat -> tesseract
-        # khong tim thay tessdata o "...\Tai ve\..." -> khong OCR. Script tat
-        # 8.3 tren o dia RUNNER_TEMP, tao thu muc co dau MOI + strip, KIEM
-        # GetShortPathNameW khong co ten 8.3, bo moi tesseract khac (PATH +
-        # tam an C:\Program Files\Tesseract-OCR, tra lai cuoi buoc), roi
-        # --ocr-selftest en/vi/zh: JSON phai cho thay tesseract + tessdata
-        # TRONG thu muc co dau, degraded_layers 0, log khong loi tessdata.
-        timeout-minutes: 20
-        run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\ci_d12_nonascii_ocr.ps1 -Dist "dist\SachDichPro" -OutDir "$env:RUNNER_TEMP\d12_out"
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-        shell: powershell
-
-      - name: Luu ket qua D12 (thu muc co dau, 8.3 tat)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: d12-nonascii-ocr
-          path: ${{ runner.temp }}\d12_out\
-          if-no-files-found: ignore
-
-      - name: Cache mo hinh dich offline cho smoke test (KHONG dong goi)
-        uses: actions/cache@v4
-        with:
-          path: |
-            build/argos_cache
-            ${{ runner.temp }}\models\vinai_en_vi
-            ${{ runner.temp }}\models\vinai_vi_en
-          key: smoke-models-argos1_9-vinai-6ccfe7a10e46-b66cca6cc278-n5
-
-      - name: Tai mo hinh dich offline nhu nguoi dung (bo tai cua app, ghim SHA-256)
-        # N5: exe KHONG co mo hinh -> tai bang bo tai cua app vao RUNNER_TEMP\models
-        # roi dat SACHDICH_OFFLINE_MODELS cho MOI buoc sau (GITHUB_ENV).
-        run: |
-          $m = Join-Path $env:RUNNER_TEMP "models"
-          python scripts/fetch_offline_models.py --dest $m
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          python scripts/fetch_models.py --dest $m vinai_en_vi vinai_vi_en
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          "SACHDICH_OFFLINE_MODELS=$m" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          if (Test-Path "dist\SachDichPro\_internal\offline_models") { Write-Error "mo hinh lot vao dist\ (N5 cam)"; exit 1 }
-        shell: powershell
-
-      - name: Smoke test - dich OFFLINE bang EXE (mo hinh tai khi can, N5)
-        # Exe la windowed (khong co stdout) -> doc ket qua tu file JSON.
-        run: |
-          $out = Join-Path $env:RUNNER_TEMP "offline_selftest.json"
-          $p = Start-Process -FilePath "dist\SachDichPro\SachDichPro.exe" -ArgumentList "--offline-selftest", "`"$out`"" -PassThru -Wait
-          if (Test-Path $out) { Get-Content $out -Encoding utf8 }
-          if ($p.ExitCode -ne 0 -or -not (Test-Path $out)) { Write-Error "Dich offline trong EXE THAT BAI (exit $($p.ExitCode))"; exit 1 }
-          $j = Get-Content $out -Raw -Encoding utf8 | ConvertFrom-Json
-          if (-not $j.ok) { Write-Error "Dich offline trong EXE: ok=false"; exit 1 }
-          Write-Host "Dich offline trong EXE: OK"
-        shell: powershell
-
-      - name: Smoke test - mo EXE that (A-28)
-        # EXE phai viet marker .sachdich_started trong 60s (GUI ghi
-        # sau update_idletasks). Loi khoi dong (thieu thu vien dong
-        # goi) thi run.py ghi .sachdich_error - doc len log roi fail.
-        # Luu y: buoc nay gia dinh runner mo duoc GUI; neu ban build
-        # dau tien tren CI fail o day trong khi test local pass thi
-        # kiem tra lai gia dinh nay truoc khi doi thanh continue-on-error.
-        run: |
-          $exe = "dist\SachDichPro\SachDichPro.exe"
-          $dir = "dist\SachDichPro"
-          Remove-Item "$dir\.sachdich_started" -Force -ErrorAction SilentlyContinue
-          Remove-Item "$dir\.sachdich_error" -Force -ErrorAction SilentlyContinue
-          $proc = Start-Process -FilePath $exe -PassThru
-          $ok = $false
-          for ($i = 0; $i -lt 30; $i++) {
-            Start-Sleep -Seconds 2
-            if (Test-Path "$dir\.sachdich_started") { $ok = $true; break }
-            if ($proc.HasExited) { break }
-          }
-          try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { }
-          if (-not $ok) {
-            if (Test-Path "$dir\.sachdich_error") {
-              Write-Error ("EXE khoi dong loi: " + (Get-Content "$dir\.sachdich_error" -Raw))
-            } else {
-              Write-Error "EXE khong viet marker .sachdich_started trong 60s (co the thieu thu vien dong goi hoac runner khong mo duoc GUI)"
-            }
+          Write-Host "Tesseract du 6 ngon ngu: $($langs -join ', ')"
+        }
+      shell: powershell
+    - name: Cai thu vien
+      run: |
+        python -m pip install --upgrade pip
+        python -m pip install -r requirements.txt
+        python -m pip install pyinstaller==6.22.3
+      shell: powershell
+    - name: Tai mo hinh OCR CJK RapidOCR (doi chieu SHA-256)
+      run: |
+        python scripts/fetch_rapidocr_models.py
+        if ($LASTEXITCODE -ne 0) { exit 1 }
+      shell: powershell
+    - name: Tai llama-server cho muc OCR Ky nhat (llama.cpp b12722, doi chieu SHA-256)
+      run: |
+        python scripts/fetch_llama_server.py
+        if ($LASTEXITCODE -ne 0) { exit 1 }
+      shell: powershell
+    - name: Kem VC++ runtime canh llama-server.exe (may sach khong co VC++ redist van chay Ky nhat)
+      run: |
+        python scripts/vcrt_bundle.py bundle --dest llama
+        if ($LASTEXITCODE -ne 0) { exit 1 }
+        Get-Content llama\VCRUNTIME-SOURCE.txt
+        python scripts/vcrt_bundle.py check --dir llama --require-vcrt
+        if ($LASTEXITCODE -ne 0) { exit 1 }
+      shell: powershell
+    - name: Tai mo hinh bo cuc DocLayout-YOLO (doi chieu SHA-256)
+      run: |
+        python scripts/fetch_layout_model.py
+        if ($LASTEXITCODE -ne 0) { exit 1 }
+        Remove-Item -Force -ErrorAction SilentlyContinue layout_models\*.optimized
+      shell: powershell
+    - name: Dong goi EXE
+      run: python -m PyInstaller --clean --noconfirm SachDichPro.spec
+      shell: powershell
+    - name: Gom Tesseract vao thu muc app (de OCR chay ngay)
+      run: |
+        if (Test-Path "C:\Program Files\Tesseract-OCR") {
+          Copy-Item "C:\Program Files\Tesseract-OCR" "dist\SachDichPro\tesseract" -Recurse -Force
+        } elseif (Test-Path "C:\Program Files (x86)\Tesseract-OCR") {
+          Copy-Item "C:\Program Files (x86)\Tesseract-OCR" "dist\SachDichPro\tesseract" -Recurse -Force
+        } else {
+          Write-Host "Khong tim thay Tesseract de gom kem - app van chay, OCR can cai Tesseract rieng"
+        }
+      shell: powershell
+    - name: Tai mo hinh OCR thu 2 (tessdata_best) de kiem cheo
+      run: |
+        # A-33: cung 1 nguon danh sach ngon ngu (install_tesseract.ps1).
+        $m = [regex]::Match((Get-Content install_tesseract.ps1 -Raw), '(?s)\$langs\s*=\s*@\((.*?)\)')
+        $langs = @()
+        if ($m.Success) {
+          $langs = $m.Groups[1].Value -split ',' | ForEach-Object { $_.Trim().Trim('"').Trim("'") } | Where-Object { $_ }
+        }
+        if ($langs.Count -eq 0) {
+          Write-Error "Khong doc duoc danh sach ngon ngu tu install_tesseract.ps1 (A-33)"
+          exit 1
+        }
+        $best = "dist\SachDichPro\tesseract\tessdata_best"
+        New-Item -ItemType Directory -Force -Path $best | Out-Null
+        foreach ($lang in $langs) {
+          $dest = Join-Path $best "$lang.traineddata"
+          Write-Host "Dang tai tessdata_best/$lang..."
+          Invoke-WebRequest -Uri "https://github.com/tesseract-ocr/tessdata_best/raw/main/$lang.traineddata" -OutFile $dest
+          if (-not (Test-Path $dest) -or (Get-Item $dest).Length -lt 100000) {
+            Write-Error "tessdata_best/$lang tai loi"
             exit 1
           }
-          Write-Host "Smoke test: EXE mo len binh thuong (marker .sachdich_started)"
-        shell: powershell
-
-      - name: Smoke test - worker trinh duyet Google (W-moi, v1.6.6)
-        # (1) app.google_browser phai co trong PYZ toc (khong thi worker
-        # --google-browser-worker khong chay duoc trong exe dong goi).
-        # (2) fix38: lai worker cua exe DUNG nhu app that (Python
-        # subprocess + kenh conn = named pipe co xac thuc, khong qua
-        # stdin/stdout cua exe cua so nua) bang scripts/ci_worker_smoke.py.
-        # pong -> PASS; JSON loi (runner thieu WebView2) -> chi canh bao;
-        # im lang / thoat som / timeout / JSON la -> fail. Script luon in
-        # file trace SACHDICH_WORKER_TRACE cua client + worker, kem 1 lan
-        # chay CHAN DOAN kenh stdio cu (khong anh huong ket qua).
-        timeout-minutes: 10
-        run: |
-          $toc = Select-String -Path "build\SachDichPro\PYZ-00.toc" -Pattern "app.google_browser" -Quiet
-          if (-not $toc) {
-            Write-Error "PYZ toc thieu app.google_browser - worker trinh duyet khong co trong goi"
-            exit 1
-          }
-          Write-Host "PYZ toc co app.google_browser"
-          python scripts/ci_worker_smoke.py "dist\SachDichPro\SachDichPro.exe"
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          exit 0
-        shell: powershell
-
-      - name: Google Dich trong Edge that (CDP, ho so rieng) - fix44
-        # Backend chinh "trinh duyet cua may": registry -> Edge -> ho so RIENG
-        # (thu muc tam) -> CDP -> doc ket qua. Runner bi Google 429/CAPTCHA
-        # van DAT neu trang chan duoc NHAN RA (callback xac minh). Khong bao
-        # gio bam/giai CAPTCHA. Khong dat -> KHONG phat hanh.
-        timeout-minutes: 8
-        run: |
-          python scripts/ci_edge_cdp.py --timeout 60
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-        shell: powershell
-
-      - name: Dau-cuoi THAT cua EXE (OCR + dich mang that + bao cao) o thu muc co dau cach/ngoac/chu co dau - fix44
-        # Tai hien may nguoi dung: exe chay tu "...\Tai ve\SachDichPro-Windows (5)\"
-        # (duong dan co dau cach + ngoac + chu co dau). 4 trang kieu Print-to-PDF
-        # (bia IN HOA + than sach co bang, 200 & 300 dpi), 3 che do: mang that /
-        # cooldown CU chan moi online / mat mang (proxy chet). Dat khi: moi lop
-        # OCR chay (0 E-OCR-02), coverage dat, dem doan chua dich trung thuc,
-        # bao cao vi co dau, en/fr khong con tieng Viet.
-        timeout-minutes: 60
-        run: |
-          $dst = Join-Path $env:RUNNER_TEMP "Tải về\SachDichPro-Windows (5)"
-          New-Item -ItemType Directory -Force -Path $dst | Out-Null
-          Copy-Item -Recurse -Force "dist\SachDichPro\*" $dst
-          Remove-Item Env:TESSDATA_PREFIX -ErrorAction SilentlyContinue
-          Remove-Item Env:SACHDICH_TESSDATA_BEST -ErrorAction SilentlyContinue
-          python scripts/make_e2e_pages.py ci_e2e_pages
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          $png = Join-Path $env:RUNNER_TEMP "ocr_sp.png"
-          python -c "import fitz; fitz.open('ci_e2e_pages/interior_300.pdf')[0].get_pixmap(dpi=300).save(r'$png')"
-          $exe = Join-Path $dst "SachDichPro.exe"
-          $j = Join-Path $env:RUNNER_TEMP "ocr_sp.json"
-          $p = Start-Process -FilePath $exe -ArgumentList @("--ocr-selftest", "`"$png`"", "en", "`"$j`"") -Wait -PassThru
-          Get-Content $j
-          if ($p.ExitCode -ne 0) { Write-Error "OCR trong thu muc co dau cach/ngoac loi (degraded_layers > 0?)"; exit 1 }
-          python scripts/ci_e2e_real.py $exe ci_e2e_pages/cover_300.pdf ci_e2e_pages/interior_300.pdf ci_e2e_pages/cover_200.pdf ci_e2e_pages/interior_200.pdf --out-dir ci_e2e --modes normal,stale,offline
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-        # pwsh (PowerShell 7): doc script UTF-8 dung -> ten thu muc co dau that.
-        shell: pwsh
-
-      - name: Luu ket qua dau-cuoi (ci_e2e/*.json)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ci-e2e-real
-          path: ci_e2e/
-
-      - name: Cache mo hinh offline M2M100 1.2B (KHONG dong goi)
-        # Khoa = commit ghim trong app/offline_mt.py (M2M_BASE_URL): doi
-        # commit thi phai doi khoa nay (tu tai lai). Thu muc o RUNNER_TEMP,
-        # ngoai dist\ -> khong bao gio vao ZIP.
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}\models\m2m100_1.2b
-          key: m2m100-1.2b-ct2-int8-e50078df6be13a88592b70ea42f4d74c2082e448-n5
-
-      - name: Tai M2M100 bang chinh bo tai cua app (kich thuoc + SHA-256 tung file)
-        run: |
-          python scripts/fetch_m2m.py --dest "$env:RUNNER_TEMP\models"
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-        shell: powershell
-
-      - name: Tu kiem dich offline trong EXE voi M2M100 + test M2M
-        env:
-          SACHDICH_OFFLINE_MODELS: ${{ runner.temp }}\models
-          OMP_THREAD_LIMIT: "2"
-        run: |
-          $out = Join-Path $env:RUNNER_TEMP "offline_selftest_m2m.json"
-          $p = Start-Process -FilePath "dist\SachDichPro\SachDichPro.exe" -ArgumentList "--offline-selftest", "`"$out`"" -PassThru -Wait
-          if (-not (Test-Path $out)) { Write-Error "Selftest M2M100 khong ghi $out (exit $($p.ExitCode))"; exit 1 }
-          Get-Content $out -Raw -Encoding utf8 | Write-Host
-          $j = Get-Content $out -Raw -Encoding utf8 | ConvertFrom-Json
-          if ($p.ExitCode -ne 0 -or -not $j.ok -or -not $j.m2m -or -not $j.m2m.ok) {
-            Write-Error "Selftest offline + M2M100 KHONG dat (exit $($p.ExitCode))"
-            exit 1
-          }
-          if (Get-ChildItem -Recurse "dist\SachDichPro" -Filter "*m2m*" -ErrorAction SilentlyContinue) {
-            Write-Error "M2M100 bi dong goi vao dist\ - khong duoc phep"
-            exit 1
-          }
-          python tests/test_offline_m2m.py
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-        shell: powershell
-
-      - name: Chung minh tai + dich offline cap KHONG dong goi (ja, di vong qua en)
-        # ci_offline_pivot.py: 0 = dat (ban dich dung so/ma, HOAC bi cong
-        # chat luong TU CHOI -> app dich lai online, dung thiet ke);
-        # 1 = chan phat hanh (goi tai ve sai SHA/kich thuoc/ZIP, ban dich
-        # DUOC CHAP NHAN ma sai so/ma, crash); 3 = moi nguon chi loi MANG
-        # (argos-net/IPFS chan IP datacenter: 403/429/5xx/timeout) -> canh
-        # bao ro, khong chan (khong phai loi app, khong ket luan duoc gi).
-        env:
-          PYTHONUTF8: "1"
-          OMP_THREAD_LIMIT: "2"
-          SACHDICH_OFFLINE_MODELS: ${{ runner.temp }}\models
-        run: |
-          $out = Join-Path $env:RUNNER_TEMP "ci_offline_pivot.json"
-          python scripts/ci_offline_pivot.py --pairs ja_en,en_ja --out $out
-          $rc = $LASTEXITCODE
-          if ($rc -eq 3) {
-            Write-Host "::warning title=Dich offline ja::Khong toi duoc nguon tai goi ja<->en (chi loi mang o moi nguon - xem ci_offline_pivot.json). Khong ket luan duoc; KHONG phai loi app."
-            exit 0
-          }
-          if ($rc -ne 0) { Write-Error "Dich offline cap tai ve KHONG DAT (exit $rc) - xem ci_offline_pivot.json"; exit 1 }
-          exit 0
-        shell: powershell
-
-      - name: Luu ket qua tho dich offline (ci_offline_pivot.json)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ci-offline-pivot
-          path: ${{ runner.temp }}\ci_offline_pivot.json
-          if-no-files-found: warn
-
-      - name: Gate phat hanh 6 buoc (A-29)
-        # Dich thu sach mau 200 trang + audit file dich (mo lai duoc,
-        # so trang bang nguon, khong marker la, khong tran canvas,
-        # khong chong, hinh/bang con nguyen) + e2e xuat an toan.
-        # Chay lai o day (da chay o job test) de gate dung code sap
-        # publish, tren cung may vua build xong exe.
-        env:
-          SACHDICH_REQUIRE_OFFLINE: "1"
-        run: |
-          python tests/test_export_layout.py
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          python tests/test_e2e.py
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          python tests/test_offline_mt.py
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-        shell: powershell
-
-      - name: Don file chay thu truoc khi nen ZIP (V3)
-        # Smoke test mo EXE that nen app tao file lam viec ben canh
-        # exe (exports/, projects/, translate_cache.db, vocab.db,
-        # .sachdich_started) - app se tu tao lai khi user chay lan
-        # dau, khong can dong goi kem (V3 phat hien o build Linux:
-        # dist co them 2 thu muc rong + 2 file .db sau smoke test).
-        run: |
-          $dir = "dist\SachDichPro"
-          Remove-Item "$dir\exports" -Recurse -Force -ErrorAction SilentlyContinue
-          Remove-Item "$dir\projects" -Recurse -Force -ErrorAction SilentlyContinue
-          Remove-Item "$dir\translate_cache.db" -Force -ErrorAction SilentlyContinue
-          Remove-Item "$dir\vocab.db" -Force -ErrorAction SilentlyContinue
-          Remove-Item "$dir\.sachdich_started" -Force -ErrorAction SilentlyContinue
-          Remove-Item "$dir\.sachdich_error" -Force -ErrorAction SilentlyContinue
-          # v1.6.7: ca file cai dat / log / trang thai nha cung cap / ho so
-          # trinh duyet do smoke test tao - khong dong goi du lieu may build.
-          Remove-Item "$dir\settings.json" -Force -ErrorAction SilentlyContinue
-          Remove-Item "$dir\sachdich.log" -Force -ErrorAction SilentlyContinue
-          Remove-Item "$dir\provider_cooldown.json" -Force -ErrorAction SilentlyContinue
-          Remove-Item "$dir\install-info.ini" -Force -ErrorAction SilentlyContinue
-          Remove-Item "$dir\google-browser" -Recurse -Force -ErrorAction SilentlyContinue
-          # H8: mo hinh tai them / kho tam do app tao canh exe (ban dong goi kem
-          # nam trong _internal\, khong dung toi).
-          Remove-Item "$dir\offline_models" -Recurse -Force -ErrorAction SilentlyContinue
-          Remove-Item "$dir\layout_models" -Recurse -Force -ErrorAction SilentlyContinue
-          Remove-Item "$dir\storage" -Recurse -Force -ErrorAction SilentlyContinue
-          Get-ChildItem $dir -Force | Select-Object Name | Format-Table -HideTableHeaders
-          # H8 (chan truoc): ZIP CHI duoc co 3 muc goc nay. Ten nao trung du lieu
-          # nguoi dung (settings.json, *.db, projects...) se de len du lieu cua
-          # ho khi cap nhat/giai nen de -> fail build thay vi phat hanh.
-          $allowed = @("SachDichPro.exe", "_internal", "tesseract")
-          $extra = @(Get-ChildItem $dir -Force | Where-Object { $allowed -notcontains $_.Name } | ForEach-Object { $_.Name })
-          if ($extra.Count -gt 0) { Write-Error "Muc goc la trong dist (khong duoc dong goi): $($extra -join ', ')"; exit 1 }
-        shell: powershell
-
-      - name: Nen thanh file ZIP (exe o top-level, A-28)
-        # Nen NOI DUNG thu muc, khong nen ca thu muc (truoc day ZIP
-        # giai nen ra 1 lop SachDichPro/ thua truoc khi thay exe).
-        # Updater A-26 cung can exe o top-level sau khi giai nen.
-        # H8: TEN MOI "SachDichPro-Windows-portable.zip". KHONG BAO GIO dat lai
-        # ten cu (cung ten, KHONG co "-portable"): updater cu v1.6.5 (xoa ca thu muc
-        # .old = mat du lieu nguoi dung) va v1.6.6 chi tim dung ten cu, khong
-        # thay -> khong tu doi cho. Nguoi dung ban cu len bang Setup.exe.
-        # AGPL-3.0 + giay phep ben thu ba di kem ZIP qua spec: _internal\licenses\
-        # (khong them muc goc - giu allowlist H8). Kiem truoc khi nen.
-        run: |
-          foreach ($f in @("LICENSE", "THIRD_PARTY_NOTICES.md")) { if (-not (Test-Path "dist\SachDichPro\_internal\licenses\$f")) { Write-Error "Thieu giay phep trong ZIP: _internal\licenses\$f"; exit 1 } }
-          Compress-Archive -Path "dist\SachDichPro\*" -DestinationPath "SachDichPro-Windows-portable.zip"
-        shell: powershell
-
-      - name: Tao file SHA-256 (A-32)
-        run: |
-          $hash = (Get-FileHash -Algorithm SHA256 "SachDichPro-Windows-portable.zip").Hash.ToLower()
-          "$hash  SachDichPro-Windows-portable.zip" | Out-File -FilePath "SachDichPro-Windows-portable.zip.sha256" -Encoding ascii
-          Get-Content "SachDichPro-Windows-portable.zip.sha256"
-        shell: powershell
-
-      - name: Dong goi file cai SachDichPro-Setup.exe (Inno Setup 6, v1.6.7)
-        # Inno Setup 6 mien phi: co san tren windows-latest (runner-images
-        # ghi InnoSetup 6.7.x); khong co thi script tu `choco install
-        # innosetup`. In duong dan + phien ban ISCC, bat buoc 6.3+.
-        # Version lay tu app/config.py VERSION. Nen LZMA2 solid.
-        run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\ci_build_installer.ps1
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-        shell: powershell
-
-      - name: Kiem tra THAT file cai (cai/nang cap/go/xoa du lieu/moi user)
-        # 7 buoc tren chinh runner Windows: cai rieng user khong UAC + nhap
-        # du lieu ban portable, exe da cai chay that (paths, offline, OCR
-        # bang Tesseract goi kem khi may khong co Tesseract rieng), Setup
-        # khi app dang mo, nang cap giu du lieu, go giu du lieu, /PURGEDATA,
-        # cai cho moi user (du lieu o %LOCALAPPDATA%). Xem script.
-        run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\ci_installer_smoke.ps1 -Setup SachDichPro-Setup.exe
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-        shell: powershell
-
-      - name: Luu log Setup / go cai dat (chan doan)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: installer-smoke-logs
-          path: ${{ runner.temp }}\installer_smoke
-          if-no-files-found: warn
-
-      - name: Kiem tra moi file phat hanh < 2 GB (gioi han asset GitHub Release)
-        # GitHub tu choi asset >= 2 GiB -> job publish hong SAU khi build xong.
-        # Chan o day voi le an toan: >= 2,000,000,000 B -> FAIL. N5: mo hinh dich
-        # offline (VinAI ~773 MB nen, Argos ~132 MB nen, M2M100) KHONG dong goi -
-        # tai khi can trong app; con lai OCR/bo cuc chat luong toi da.
-        run: |
-          $limit = 2000000000
-          $bad = $false
-          foreach ($f in @("SachDichPro-Windows-portable.zip", "SachDichPro-Setup.exe")) {
-            $len = (Get-Item $f).Length
-            Write-Host ("{0}: {1:N0} B ({2:N2} GiB)" -f $f, $len, ($len / 1GB))
-            if ($len -ge $limit) { Write-Error "$f qua lon ($len B >= $limit B)"; $bad = $true }
-          }
-          $dist = (Get-ChildItem -Recurse -File "dist\SachDichPro" | Measure-Object Length -Sum).Sum
-          Write-Host ("dist\SachDichPro (chua nen): {0:N0} B" -f $dist)
-          $big = Get-ChildItem -Recurse -File "dist\SachDichPro" | Sort-Object Length -Descending | Select-Object -First 5
-          $big | ForEach-Object { Write-Host ("  {0:N0} B  {1}" -f $_.Length, $_.FullName) }
-          if ($bad) { exit 1 }
-        shell: powershell
-
-      - name: Tai len ZIP + Setup build (cho job publish)
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-zip
-          path: |
-            SachDichPro-Windows-portable.zip
-            SachDichPro-Windows-portable.zip.sha256
-            SachDichPro-Setup.exe
-            SachDichPro-Setup.exe.sha256
-          if-no-files-found: error
-
+        }
+        Write-Host "Du $($langs.Count) mo hinh tessdata_best: $($langs -join ', ')"
+      shell: powershell
+    - name: Don file chay thu truoc khi nen ZIP (V3)
+      run: |
+        $dir = "dist\SachDichPro"
+        Remove-Item "$dir\exports" -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item "$dir\projects" -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item "$dir\translate_cache.db" -Force -ErrorAction SilentlyContinue
+        Remove-Item "$dir\vocab.db" -Force -ErrorAction SilentlyContinue
+        Remove-Item "$dir\.sachdich_started" -Force -ErrorAction SilentlyContinue
+        Remove-Item "$dir\.sachdich_error" -Force -ErrorAction SilentlyContinue
+        # v1.6.7: ca file cai dat / log / trang thai nha cung cap / ho so
+        # trinh duyet do smoke test tao - khong dong goi du lieu may build.
+        Remove-Item "$dir\settings.json" -Force -ErrorAction SilentlyContinue
+        Remove-Item "$dir\sachdich.log" -Force -ErrorAction SilentlyContinue
+        Remove-Item "$dir\provider_cooldown.json" -Force -ErrorAction SilentlyContinue
+        Remove-Item "$dir\install-info.ini" -Force -ErrorAction SilentlyContinue
+        Remove-Item "$dir\google-browser" -Recurse -Force -ErrorAction SilentlyContinue
+        # H8: mo hinh tai them / kho tam do app tao canh exe (ban dong goi kem
+        # nam trong _internal\, khong dung toi).
+        Remove-Item "$dir\offline_models" -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item "$dir\layout_models" -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item "$dir\storage" -Recurse -Force -ErrorAction SilentlyContinue
+        Get-ChildItem $dir -Force | Select-Object Name | Format-Table -HideTableHeaders
+        # H8 (chan truoc): ZIP CHI duoc co 3 muc goc nay. Ten nao trung du lieu
+        # nguoi dung (settings.json, *.db, projects...) se de len du lieu cua
+        # ho khi cap nhat/giai nen de -> fail build thay vi phat hanh.
+        $allowed = @("SachDichPro.exe", "_internal", "tesseract")
+        $extra = @(Get-ChildItem $dir -Force | Where-Object { $allowed -notcontains $_.Name } | ForEach-Object { $_.Name })
+        if ($extra.Count -gt 0) { Write-Error "Muc goc la trong dist (khong duoc dong goi): $($extra -join ', ')"; exit 1 }
+      shell: powershell
+    - name: Nen thanh file ZIP (exe o top-level, A-28)
+      run: |
+        foreach ($f in @("LICENSE", "THIRD_PARTY_NOTICES.md")) { if (-not (Test-Path "dist\SachDichPro\_internal\licenses\$f")) { Write-Error "Thieu giay phep trong ZIP: _internal\licenses\$f"; exit 1 } }
+        Compress-Archive -Path "dist\SachDichPro\*" -DestinationPath "SachDichPro-Windows-portable.zip"
+      shell: powershell
+    - name: Tao file SHA-256 (A-32)
+      run: |
+        $hash = (Get-FileHash -Algorithm SHA256 "SachDichPro-Windows-portable.zip").Hash.ToLower()
+        "$hash  SachDichPro-Windows-portable.zip" | Out-File -FilePath "SachDichPro-Windows-portable.zip.sha256" -Encoding ascii
+        Get-Content "SachDichPro-Windows-portable.zip.sha256"
+      shell: powershell
+    - name: Dong goi file cai SachDichPro-Setup.exe (Inno Setup 6, v1.6.7)
+      run: |
+        powershell -NoProfile -ExecutionPolicy Bypass -File scripts\ci_build_installer.ps1
+        if ($LASTEXITCODE -ne 0) { exit 1 }
+      shell: powershell
+    - name: Tai len ZIP + Setup build (cho job publish)
+      uses: actions/upload-artifact@v4
+      with:
+        name: windows-zip
+        path: |
+          SachDichPro-Windows-portable.zip
+          SachDichPro-Windows-portable.zip.sha256
+          SachDichPro-Setup.exe
+          SachDichPro-Setup.exe.sha256
+        if-no-files-found: error
   publish:
-    needs: [build]
+    needs:
+    - build
     runs-on: ubuntu-latest
     steps:
-      - name: Tai ZIP build ve
-        uses: actions/download-artifact@v4
-        with:
-          name: windows-zip
-          path: release-files
+    - name: Tai ZIP build ve
+      uses: actions/download-artifact@v4
+      with:
+        name: windows-zip
+        path: release-files
+    - name: Doi chieu SHA-256 truoc khi dang (A-32)
+      run: |
+        cd release-files
+        sha256sum -c SachDichPro-Windows-portable.zip.sha256
+        sha256sum -c SachDichPro-Setup.exe.sha256
+      shell: bash
+    - name: Lay ma SHA-256 de in len trang Release (HARDEN G7)
+      id: sha
+      run: |
+        cd release-files
+        echo "setup=$(sha256sum SachDichPro-Setup.exe | cut -d' ' -f1 | tr 'a-f' 'A-F')" >> "$GITHUB_OUTPUT"
+        echo "zip=$(sha256sum SachDichPro-Windows-portable.zip | cut -d' ' -f1 | tr 'a-f' 'A-F')" >> "$GITHUB_OUTPUT"
+      shell: bash
+    - name: Dang len muc Releases
+      uses: softprops/action-gh-release@v2
+      with:
+        tag_name: v1.6.7
+        name: SachDich Pro v1.6.7 (Windows)
+        body: |
+          ## Tải về
+          - **SachDichPro-Setup.exe** (khuyên dùng): file cài đặt thật. Bấm đúp → chọn ngôn ngữ (Tiếng Việt / English / Français) → đồng ý giấy phép AGPL-3.0 → Cài đặt. Mặc định cài riêng cho tài khoản của bạn vào `%LOCALAPPDATA%\Programs\SachDichPro`, KHÔNG cần quyền quản trị; có tùy chọn cài cho mọi người dùng. Tạo lối tắt trong Start menu (và ngoài Desktop nếu bạn chọn), có mục gỡ cài đặt trong Settings → Apps.
+          - **SachDichPro-Windows-portable.zip** (bản di động): giải nén ra thư mục bất kỳ rồi chạy `SachDichPro.exe`, không cần cài.
 
-      - name: Doi chieu SHA-256 truoc khi dang (A-32)
-        run: |
-          cd release-files
-          sha256sum -c SachDichPro-Windows-portable.zip.sha256
-          sha256sum -c SachDichPro-Setup.exe.sha256
-        shell: bash
+          ## Đang dùng bản v1.6.5 hoặc v1.6.6 (bản ZIP)?
+          Hãy tải **SachDichPro-Setup.exe** và chạy: Setup tự tìm thư mục bản ZIP cũ và chép sang cài đặt, bộ nhớ dịch, từ vựng, dự án (bản cũ giữ nguyên, không bị xóa). Nút "Cập nhật" trong app cũ sẽ KHÔNG cài bản này — cố ý như vậy để bảo vệ dữ liệu của bạn (trình cập nhật của v1.6.5 có thể xóa dữ liệu nằm cạnh file exe khi thay thư mục). Muốn dùng bản di động thì giải nén `SachDichPro-Windows-portable.zip` ra thư mục MỚI rồi chép các file dữ liệu cũ (settings.json, translate_cache.db, vocab.db, thư mục projects) sang.
+          Lưu ý riêng bản v1.6.5: nếu app cũ đang hiện nút "đã tải v1.6.6, bấm để cài" thì ĐỪNG bấm — hãy cài bằng SachDichPro-Setup.exe như trên.
 
-      - name: Lay ma SHA-256 de in len trang Release (HARDEN G7)
-        id: sha
-        run: |
-          cd release-files
-          echo "setup=$(sha256sum SachDichPro-Setup.exe | cut -d' ' -f1 | tr 'a-f' 'A-F')" >> "$GITHUB_OUTPUT"
-          echo "zip=$(sha256sum SachDichPro-Windows-portable.zip | cut -d' ' -f1 | tr 'a-f' 'A-F')" >> "$GITHUB_OUTPUT"
-        shell: bash
+          ## Windows báo "Windows protected your PC" (Windows đã bảo vệ PC của bạn)?
+          Ứng dụng miễn phí nên chưa mua chứng chỉ ký số (tốn phí hằng năm), vì vậy lần đầu mở file SmartScreen sẽ cảnh báo. Làm 2 bước:
+          1. Bấm dòng chữ **Thông tin thêm** (Windows tiếng Anh: **More info**).
+          2. Bấm nút **Vẫn chạy** (Windows tiếng Anh: **Run anyway**).
 
-      - name: Dang len muc Releases
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v1.6.7
-          name: SachDich Pro v1.6.7 (Windows)
-          body: |
-            ## Tải về
-            - **SachDichPro-Setup.exe** (khuyên dùng): file cài đặt thật. Bấm đúp → chọn ngôn ngữ (Tiếng Việt / English / Français) → đồng ý giấy phép AGPL-3.0 → Cài đặt. Mặc định cài riêng cho tài khoản của bạn vào `%LOCALAPPDATA%\Programs\SachDichPro`, KHÔNG cần quyền quản trị; có tùy chọn cài cho mọi người dùng. Tạo lối tắt trong Start menu (và ngoài Desktop nếu bạn chọn), có mục gỡ cài đặt trong Settings → Apps.
-            - **SachDichPro-Windows-portable.zip** (bản di động): giải nén ra thư mục bất kỳ rồi chạy `SachDichPro.exe`, không cần cài.
+          Đây là cảnh báo cho mọi phần mềm chưa ký số, không phải phát hiện virus.
 
-            ## Đang dùng bản v1.6.5 hoặc v1.6.6 (bản ZIP)?
-            Hãy tải **SachDichPro-Setup.exe** và chạy: Setup tự tìm thư mục bản ZIP cũ và chép sang cài đặt, bộ nhớ dịch, từ vựng, dự án (bản cũ giữ nguyên, không bị xóa). Nút "Cập nhật" trong app cũ sẽ KHÔNG cài bản này — cố ý như vậy để bảo vệ dữ liệu của bạn (trình cập nhật của v1.6.5 có thể xóa dữ liệu nằm cạnh file exe khi thay thư mục). Muốn dùng bản di động thì giải nén `SachDichPro-Windows-portable.zip` ra thư mục MỚI rồi chép các file dữ liệu cũ (settings.json, translate_cache.db, vocab.db, thư mục projects) sang.
-            Lưu ý riêng bản v1.6.5: nếu app cũ đang hiện nút "đã tải v1.6.6, bấm để cài" thì ĐỪNG bấm — hãy cài bằng SachDichPro-Setup.exe như trên.
+          ## Mã kiểm tra SHA-256
+          - `SachDichPro-Setup.exe`: `${{ steps.sha.outputs.setup }}`
+          - `SachDichPro-Windows-portable.zip`: `${{ steps.sha.outputs.zip }}`
 
-            ## Windows báo "Windows protected your PC" (Windows đã bảo vệ PC của bạn)?
-            Ứng dụng miễn phí nên chưa mua chứng chỉ ký số (tốn phí hằng năm), vì vậy lần đầu mở file SmartScreen sẽ cảnh báo. Làm 2 bước:
-            1. Bấm dòng chữ **Thông tin thêm** (Windows tiếng Anh: **More info**).
-            2. Bấm nút **Vẫn chạy** (Windows tiếng Anh: **Run anyway**).
+          Tự kiểm trước khi chạy: mở thư mục chứa file vừa tải → bấm thanh địa chỉ, gõ `powershell` → Enter, chạy một trong hai lệnh rồi so với mã ở trên (không phân biệt hoa/thường):
+          ```
+          Get-FileHash .\SachDichPro-Setup.exe -Algorithm SHA256
+          CertUtil -hashfile .\SachDichPro-Setup.exe SHA256
+          ```
+          Khớp → file nguyên vẹn. Không khớp → ĐỪNG chạy, tải lại từ trang này.
+          Windows Defender chặn nhầm file (thường là `llama-server.exe` của OCR "Kỹ nhất")? Kiểm mã như trên; khớp thì vào Bảo mật Windows → Bảo vệ khỏi vi-rút và mối đe dọa → Lịch sử bảo vệ → chọn mục bị chặn → Khôi phục.
 
-            Đây là cảnh báo cho mọi phần mềm chưa ký số, không phải phát hiện virus.
+          ## Cài đè / cập nhật / gỡ
+          - Đã có bản cài: chạy Setup mới để nâng cấp, giữ nguyên cài đặt, bộ nhớ dịch, từ vựng, dự án và mô hình offline đã tải. Từ bản cài đặt, app tự cập nhật bằng Setup mới (im lặng, tự mở lại).
+          - Đang dùng bản ZIP cũ: Setup tự tìm bản ZIP cũ (thư mục người dùng, Desktop, Downloads) và hỏi có chép dữ liệu sang không; bản cũ giữ nguyên.
+          - Gỡ cài đặt GIỮ dữ liệu của bạn, trừ khi bạn chọn "Có" ở câu hỏi xóa dữ liệu.
 
-            ## Mã kiểm tra SHA-256
-            - `SachDichPro-Setup.exe`: `${{ steps.sha.outputs.setup }}`
-            - `SachDichPro-Windows-portable.zip`: `${{ steps.sha.outputs.zip }}`
-
-            Tự kiểm trước khi chạy: mở thư mục chứa file vừa tải → bấm thanh địa chỉ, gõ `powershell` → Enter, chạy một trong hai lệnh rồi so với mã ở trên (không phân biệt hoa/thường):
-            ```
-            Get-FileHash .\SachDichPro-Setup.exe -Algorithm SHA256
-            CertUtil -hashfile .\SachDichPro-Setup.exe SHA256
-            ```
-            Khớp → file nguyên vẹn. Không khớp → ĐỪNG chạy, tải lại từ trang này.
-            Windows Defender chặn nhầm file (thường là `llama-server.exe` của OCR "Kỹ nhất")? Kiểm mã như trên; khớp thì vào Bảo mật Windows → Bảo vệ khỏi vi-rút và mối đe dọa → Lịch sử bảo vệ → chọn mục bị chặn → Khôi phục.
-
-            ## Cài đè / cập nhật / gỡ
-            - Đã có bản cài: chạy Setup mới để nâng cấp, giữ nguyên cài đặt, bộ nhớ dịch, từ vựng, dự án và mô hình offline đã tải. Từ bản cài đặt, app tự cập nhật bằng Setup mới (im lặng, tự mở lại).
-            - Đang dùng bản ZIP cũ: Setup tự tìm bản ZIP cũ (thư mục người dùng, Desktop, Downloads) và hỏi có chép dữ liệu sang không; bản cũ giữ nguyên.
-            - Gỡ cài đặt GIỮ dữ liệu của bạn, trừ khi bạn chọn "Có" ở câu hỏi xóa dữ liệu.
-
-            ## Có gì trong gói
-            Tesseract kèm gói ngôn ngữ Việt/Anh/Trung/Nhật/Hàn/Pháp và RapidOCR cho Trung/Nhật/Hàn nên OCR chạy ngay; dịch offline (VinAI Anh↔Việt, các cặp khác, M2M100 chất lượng cao) tải miễn phí 1 lần ngay trong app khi cần - mô hình đã có ở bản cũ được giữ lại. Miễn phí 100%, không cần khóa API.
-          files: |
-            release-files/SachDichPro-Setup.exe
-            release-files/SachDichPro-Setup.exe.sha256
-            release-files/SachDichPro-Windows-portable.zip
-            release-files/SachDichPro-Windows-portable.zip.sha256
-          fail_on_unmatched_files: true
-          # 30/11: ban nhap — chi cong khai sau khi Setup.exe that qua kiem tra tren may nguoi dung
-          draft: true
+          ## Có gì trong gói
+          Tesseract kèm gói ngôn ngữ Việt/Anh/Trung/Nhật/Hàn/Pháp và RapidOCR cho Trung/Nhật/Hàn nên OCR chạy ngay; dịch offline (VinAI Anh↔Việt, các cặp khác, M2M100 chất lượng cao) tải miễn phí 1 lần ngay trong app khi cần - mô hình đã có ở bản cũ được giữ lại. Miễn phí 100%, không cần khóa API.
+        files: |
+          release-files/SachDichPro-Setup.exe
+          release-files/SachDichPro-Setup.exe.sha256
+          release-files/SachDichPro-Windows-portable.zip
+          release-files/SachDichPro-Windows-portable.zip.sha256
+        fail_on_unmatched_files: true
+        draft: true
