@@ -321,14 +321,21 @@ def _resp_b(t, n):
     return "Tạp chí Khoa tim - Tập 12"
 
 
-out, sent, tr = _run("Journal of Cardiology - Vol 12", _resp_b)
+# FIXEYE-4 (nguyen nhan 1, G1 v2 that: 509 placeholder): tu don THONG DUNG cua tu dien chuyen nganh KHONG
+# con bi che + dich lai (lam vo trat tu cau) -> giu ban dich Google, 1 request. Thuat ngu do NGUOI DUNG dat
+# trong tu dien rieng (va danh sach CHAT) van duoc ep nhu cu -> (b) chay voi tu dien rieng.
+out0, sent0, tr0 = _run("Journal of Cardiology - Vol 12", _resp_b)
+check("FIXEYE-4: tu don thong dung (khong phai tu dien rieng/CHAT) -> KHONG che placeholder, 1 request",
+      len(sent0) == 1 and "__" not in sent0[0] and out0 == "Tạp chí Khoa tim - Tập 12", f"{out0!r} {sent0!r}")
+out, sent, tr = _run("Journal of Cardiology - Vol 12", _resp_b, glossary={"Cardiology": "Tim mạch"})
 check("thieu thuat ngu -> dich lai voi placeholder (2 request)", len(sent) == 2 and "Cardiology" not in sent[1] and "__" in sent[1], repr(sent))
 check("ban dich cuoi co dung thuat ngu tu dien, viet hoa nhu ten rieng", out == "Tạp chí Tim mạch - Tập 12", repr(out))
 check("placeholder thuat ngu khong lot ra ban dich", "__" not in out)
 check("stats glossary_enforced = 1", tr.stats.get("glossary_enforced") == 1, str(tr.stats))
 
 # (c) dich lai bo placeholder -> GIU ban dich tu ban goc thuan, khong loi doan
-out, sent, tr = _run("Journal of Cardiology - Vol 12", lambda t, n: "Tạp chí Khoa tim - Tập 12")
+out, sent, tr = _run("Journal of Cardiology - Vol 12", lambda t, n: "Tạp chí Khoa tim - Tập 12",
+                     glossary={"Cardiology": "Tim mạch"})  # FIXEYE-4: tu don -> chi ep khi la tu dien rieng
 check("dich lai bo placeholder -> giu ban dich thuan (khong raise, khong sot __)", out == "Tạp chí Khoa tim - Tập 12" and "__" not in out, repr(out))
 check("stats glossary_unenforced = 1 (ghi nhan, khong im lang)", tr.stats.get("glossary_unenforced") == 1)
 
@@ -394,7 +401,7 @@ check("_enforce_glossary chi duoc goi cho online (argos bo qua o translate_parag
 tr = T.Translator(settings=_settings(), tm=_tm())
 txt = tr._protect_para("Journal of Cardiology - Vol 12", None, "medical")[0]
 check("_protect_para tra text thuan (prefetch == text gui)", txt == "Journal of Cardiology - Vol 12", repr(txt))
-check("cache online doi version (v5), offline giu v4", T.CACHE_VERSION == 5 and T._CACHE_VERSION_OFFLINE == 4)
+check("cache online doi version (>= v5; v6 FIXEYE F4), offline giu v4", T.CACHE_VERSION >= 5 and T._CACHE_VERSION_OFFLINE == 4)
 check(
     "khoa cache offline khong doi (khong bat dich lai offline)",
     T._hash("x", "en", "vi", provider="argos") != T._hash("x", "en", "vi", provider="google"),

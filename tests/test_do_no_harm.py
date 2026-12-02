@@ -589,7 +589,9 @@ def _scan_run(name, damage=None, culprit="line 4", low=()):
 def _px_same(sp, dp, rect):
     import numpy as np
 
-    a, b = sp.get_pixmap(clip=rect, dpi=72), dp.get_pixmap(clip=rect, dpi=72)
+    # FIXEYE F2: o vang danh dau (annotation highlight/ghi chu, xoa duoc) KHONG phai noi dung trang ->
+    # so noi dung voi annots=False; viec co danh dau duoc kiem rieng.
+    a, b = sp.get_pixmap(clip=rect, dpi=72), dp.get_pixmap(clip=rect, dpi=72, annots=False)
     A = np.frombuffer(a.samples, np.uint8).reshape(a.h, a.w, a.n)[:, :, :3].astype(int)
     B = np.frombuffer(b.samples, np.uint8).reshape(b.h, b.w, b.n)[:, :, :3].astype(int)
     h, w = min(A.shape[0], B.shape[0]), min(A.shape[1], B.shape[1])
@@ -750,6 +752,8 @@ def h2_ocr_failed_region():
     region = fitz.Rect(320, 0, 560, 842)
     check("H2 vung OCR hong: 0 pixel doi trong vung (giu nguyen anh goc)", _px_same(s[0], d[0], region) == 0,
           _px_same(s[0], d[0], region))
+    _ann = [a for a in d[0].annots() if a.rect.intersects(region)]
+    check("H2 vung hong CO danh dau vang nhin thay (FIXEYE F2)", len(_ann) >= 1, [a.type for a in d[0].annots()])
     check("H2 cot trai VAN DICH (8/8 dong)", all(f"Bản dịch: Left line {k}" in txt for k in range(8)), txt[:400])
     check("H2 tieu de bac qua vung hong: giu goc (khong dich, khong viet de)", "Bản dịch: Wide title" not in txt,
           txt[:200])

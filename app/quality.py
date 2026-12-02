@@ -142,6 +142,10 @@ def classify_warning(warning):
 
 
 NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)?")
+# FIX-F9: token placeholder __SD<n>__ / __SDF<n>__ (va cac tien to du phong
+# __SX/__SY/__SZ/__SQ/__SW/__SV/__SU, xem medical.SLOT_PREFIXES) - chu so
+# trong token la chi so key, khong phai so that; khong duoc dem khi so sanh so.
+_SLOT_NUM_RE = re.compile(r"__(?:SDF|SD|SX|SY|SZ|SQ|SW|SV|SU)\s*\d+\s*__", re.IGNORECASE)
 BRACKETS = [("(", ")"), ("[", "]"), ("{", "}"), ("“", "”"), ('"', '"'), ("'", "'")]
 URL_RE = re.compile(r"https?://\S+|www\.\S+")
 EMAIL_RE = re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.]+\b")
@@ -247,7 +251,7 @@ def _fr_frac(m):
     return _frac_str(n, d) or m.group(0)
 
 
-def _prep_num_text(text):
+def _prep_num_text(text, words=True):
     """Chuan hoa text de trich so so sanh ban goc - ban dich.
     - Dau thap phan/hang nghin KHONG xu ly o day: so sanh GIA TRI theo
       quy uoc tung ngon ngu nam o _num_key / compare_numbers (realfix G).
@@ -263,6 +267,14 @@ def _prep_num_text(text):
     # realfix G: chu/so TOAN KHO (ban tieng Nhat/Trung: "８．２％", "ＨｂＡ１ｃ")
     # -> dang thuong truoc khi so (NFKC), khong thi "８．２" tach thanh 2 so.
     t = unicodedata.normalize("NFKC", t)
+    # FIX-F9 (F8 G1 p8, goc that cua doan Regulatory-T giu goc): placeholder
+    # __SD<n>__ / __SDF<n>__ (pdf_translate chen vao text khoi truoc khi dich:
+    # "CD4+" -> __SDF0__, "CD25+" -> __SDF1__) co chu so la CHI SO key, khong
+    # phai so that. Dem so ma khong loai chung -> ban dich dung (CD4+, CD25+)
+    # bi loai nham E-NUM-01 ("Thieu so: goc 0"), doan giu goc tieng Anh + vang.
+    # Loai token nay truoc khi dem so (ca 2 phia; ban dich da khoi phuc gia tri
+    # that nen so that van duoc dem binh thuong).
+    t = _SLOT_NUM_RE.sub(" ", t)
     # 1. Ghep khoang trang hang nghin ('1 000', '12 345 678').
     # fix44: chi ghep khi day so DUNG RIENG (khong dinh chu dang truoc): "CD4
     # 500-1500" la ma CD4 + so 500, KHONG phai 4500 (do that: bang xet
@@ -302,6 +314,10 @@ def _prep_num_text(text):
             return m.group(0)
 
     t = re.sub(r"(\d+)/(\d+)", _frac, t)
+    if not words:
+        # FIXEYE-5 (nhom 1): che do "chi chu so" - so viet bang CHU cua ban goc khong
+        # duoc dem (xem number_words_only).
+        return t
     # 3. 'mot nua' = 1/2 (lam TRUOC khi doi chu so, keo 'mot' thanh '1').
     t = re.sub(r"\bmột\s+nửa\b|\bmot\s+nua\b", "0.5", t, flags=re.IGNORECASE)
     # 4. So viet bang chu -> chu so.
@@ -614,10 +630,12 @@ def _guess_convention(text, other=None):
     return "dot" if other == "comma" else None
 
 
-def _num_tokens(text):
+def _num_tokens(text, words=True):
     """[(chuoi_so, la_ma)] - la_ma: so dinh ngay sau 1 chu cai (I50.9, CD4,
     HbA1c) -> phai giu y nguyen tung ky tu."""
-    t = _prep_num_text(text or "")
+    t = _prep_num_text(text or "", words)
+    if words == "dst":
+        t = _ORD_DIGIT_RE.sub(lambda m: _ORD_DIGIT[m.group(0).lower()], t)
     out = []
     for m in NUM_TOKEN_RE.finditer(t):
         prev = t[m.start() - 1] if m.start() > 0 else ""
@@ -665,7 +683,7 @@ def _num_key(raw, conv):
     return ("a", raw)
 
 
-def compare_numbers(src, dst, src_lang=None, dst_lang=None):
+def compare_numbers(src, dst, src_lang=None, dst_lang=None, src_words=True):
     """So sanh so ban goc - ban dich theo GIA TRI. Tra dict:
     missing: so cua ban goc khong con (hoac doi gia tri) trong ban dich;
     ambiguous: [(goc, dich)] so ma cach viet dau co the lam doi gia tri;
@@ -677,8 +695,8 @@ def compare_numbers(src, dst, src_lang=None, dst_lang=None):
         sc = _guess_convention(src, dc or _guess_convention(dst))
     if dc is None:
         dc = _guess_convention(dst, sc)
-    a = _num_tokens(src)
-    b = _num_tokens(dst)
+    a = _num_tokens(src, src_words)
+    b = _num_tokens(dst, True if src_words else "dst")
     common = Counter(r for r, _ in a) & Counter(r for r, _ in b)
     left = Counter(common)
     rest_a = []
@@ -810,6 +828,29 @@ def _has_extra_numbers(r):
         return bool(Counter(str(x) for x in r.get("dst_numbers") or []) - Counter(str(x) for x in r.get("src_numbers") or []))
     except Exception:  # noqa: BLE001
         return True
+
+
+# FIXEYE-5 (nhom 1, G5/G2 that): so thu tu / so lan tieng Anh trong BAN DICH -> chu so, chi
+# dung cho phep so "chi chu so" (number_words_only).
+_ORD_DIGIT = {"first": "1", "second": "2", "third": "3", "fourth": "4", "fifth": "5", "sixth": "6",
+              "seventh": "7", "eighth": "8", "ninth": "9", "tenth": "10", "once": "1", "twice": "2",
+              "thrice": "3", "both": "2", "premier": "1", "première": "1", "deuxième": "2", "troisième": "3", "quatrième": "4"}
+_ORD_DIGIT_RE = re.compile(r"(?<![\w-])(?:" + "|".join(sorted(_ORD_DIGIT, key=len, reverse=True)) + r")(?![\w-])",
+                           re.IGNORECASE)
+
+
+def number_words_only(src, dst, src_lang=None, dst_lang=None):
+    """FIXEYE-5 (nhom 1 - G5 that 24/133 doan bi giu goc, G2 11/357): check_numbers bao lech
+    NHUNG moi CHU SO (0-9) cua ban goc deu con trong ban dich (ban dich duoc doi ca so viet chu,
+    so thu tu first/second, once/twice) -> lech chi do SO VIET BANG CHU ("cùng một loại" ->
+    "the same", "thứ hai" -> "second", "một tỷ lệ" -> "a percentage"). Khi do KHONG giu goc ca
+    doan: lop tren dich binh thuong va TO VANG khoi (co "num") de user xem lai. Chu so that bi
+    mat ("dẫn 1 lưu" -> "drained") van tra False -> van giu goc (do-no-harm)."""
+    try:
+        r = compare_numbers(src, dst, _lang_or_none(src_lang), _lang_or_none(dst_lang), src_words=False)
+        return not r["missing"] and not r["ambiguous"]
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def check_numbers(src, dst, src_lang=None, dst_lang=None):
@@ -1514,3 +1555,20 @@ def format_report(rep, lang="vi", src_lang=None):
     else:
         lines.append(T["no_warn"])
     return "\n".join(lines)
+
+
+# FIXEYE-5 (nhom 10): tu LAP lien tiep trong ban goc ("Hóa hóa trị", "the the") = thuong la loi go -> to vang
+# de nguoi dung xem lai (khong sua). Tu lay tieng Viet hop le hay gap (từ từ, rất rất, ...) khong tinh.
+_DUP_OK = {"từ", "rất", "dần", "đều", "xa", "lâu", "nhiều", "chậm", "mỗi", "có", "ha", "hi", "bye", "tom", "very",
+           "that", "had", "ngày", "năm", "tháng", "lần", "người", "nhà", "nơi", "ai", "gì", "đâu", "sao"}
+_DUP_RE = re.compile(r"(?<!\w)(\w{2,})\s+(\1)(?!\w)", re.I | re.UNICODE)
+
+
+def source_dup_words(text):
+    out = []
+    for m in _DUP_RE.finditer(unicodedata.normalize("NFC", str(text or ""))):
+        w = m.group(1)
+        if w.lower() in _DUP_OK or w.isdigit() or any(ch.isdigit() for ch in w):
+            continue
+        out.append(m.group(0))
+    return out

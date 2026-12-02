@@ -153,9 +153,9 @@ def _case_word(drawn, read, size=40):
 
 if _case_font():
     t, n, c = _case_word("jour.", "Jour.")
-    check("hoa/thuong: 'jour.' doc nham 'Jour.' -> sua 'jour.' + to vang", t == "jour." and n == 1 and c <= CROSSCHECK_FLAG_CONF, f"-> {t!r} n={n} conf={c}")
+    check("hoa/thuong FIX-F9 NOGUESS: 'Jour.' GIU NGUYEN + to vang (khong sua 'jour.')", t == "Jour." and n == 1 and c <= CROSSCHECK_FLAG_CONF, f"-> {t!r} n={n} conf={c}")
     t, n, _ = _case_word("Sonar", "sonar")
-    check("hoa/thuong: 'Sonar' doc nham 'sonar' -> sua 'Sonar'", t == "Sonar" and n == 1, f"-> {t!r}")
+    check("hoa/thuong FIX-F9 NOGUESS: 'sonar' GIU NGUYEN + to vang (khong sua 'Sonar')", t == "sonar" and n == 1, f"-> {t!r}")
     t, n, _ = _case_word("Contre", "Contre")
     check("hoa/thuong: chu HOA that giu nguyen", t == "Contre" and n == 0, f"-> {t!r}")
     t, n, _ = _case_word("colon", "colon")

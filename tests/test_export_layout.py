@@ -96,8 +96,16 @@ def _words_in_rect(page, rect):
     )
 
 
+def _no_annot(page):
+    """FIXEYE-4: o ngan duoc to vang 'lone' -> annot Highlight; PyMuPDF dem ca hinh cua annot trong
+    get_drawings -> dem luoi bang tren BAN SAO da bo annot (luoi ke cua trang van phai du nguyen)."""
+    d = fitz.open()
+    d.insert_pdf(page.parent, from_page=page.number, to_page=page.number, annots=False)
+    return d[0]
+
+
 def _line_items(page):
-    return sum(1 for d in page.get_drawings() for it in d["items"] if it[0] == "l")
+    return sum(1 for d in _no_annot(page).get_drawings() for it in d["items"] if it[0] == "l")
 
 
 def _scan_covers(page):
@@ -1066,18 +1074,16 @@ translate_pdf_layout(
 )
 _dI = fitz.open(_outI)
 _wsI = _word_styles(_dI[0])
-# Tu co kieu: cao (dam), nau (nghieng), cho + luoi. (do); tu thuong: Con.
-_styledI = {
-    "cáo": (True, False, 0),
-    "nâu": (False, True, 0),
-    "chó": (False, False, 16711680),
-    "lười.": (False, False, 16711680),
-}
-_okI = sum(1 for w, want in _styledI.items() if _wsI.get(w) == want)
+# FIX-F9 (item 4, quyet dinh "khong bao gio dat nham kieu"): kieu chi ap vao
+# chu xuat hien NGUYEN VAN trong ban dich (ten/viet tat); tu dich thuong
+# ("quick"->"nhanh", "brown"->"nâu") KHONG co trong ban dich nguyen van nen
+# KHONG duoc chia kieu theo vi tri tu nua - tat ca ve kieu nen (khong dat
+# nham "cáo" dam / "nâu" nghieng nhu truoc). Kieu chi giu khi gap lai nguyen
+# van - xem I1c (BRCA1).
 check(
-    "I1: (A-25a) tu dam/nghieng/do giu dung kieu (>=90% tu co kieu)",
-    _okI >= 4,
-    f"dung={_okI}/4 styles={_wsI}",
+    "I1: (A-25a) khong dat nham kieu theo vi tri tu (FIX-F9 item 4)",
+    all(v == (False, False, 0) for v in _wsI.values()),
+    f"styles={_wsI}",
 )
 check(
     "I1b: tu thuong khong bi dam/nghieng oan",
@@ -1085,6 +1091,29 @@ check(
     str(_wsI.get("Con")),
 )
 _dI.close()
+
+# I1c: chu kieu xuat hien NGUYEN VAN trong ban dich -> giu kieu dung cho do.
+_docI2 = fitz.open()
+_pI2 = _docI2.new_page(width=595, height=842)
+_pI2.insert_text((40, 80), "The ", fontsize=11, fontname="helv")
+_pI2.insert_text((67, 80), "BRCA1", fontsize=11, fontname="hebo")
+_pI2.insert_text((120, 80), " gene is important.", fontsize=11, fontname="helv")
+_srcI2 = _save(_docI2, "gI2.pdf")
+_outI2 = os.path.join(tmp, "gI2-vi.pdf")
+translate_pdf_layout(
+    _srcI2,
+    _outI2,
+    MapTranslator({"The BRCA1 gene is important.": "Gen BRCA1 rất quan trọng."}),
+    OPTS,
+)
+_dI2 = fitz.open(_outI2)
+_wsI2 = _word_styles(_dI2[0])
+check(
+    "I1c: ten giu nguyen van (BRCA1) dam thi giu dam dung cho do",
+    _wsI2.get("BRCA1") == (True, False, 0) and _wsI2.get("Gen") == (False, False, 0),
+    f"styles={_wsI2}",
+)
+_dI2.close()
 
 
 # I2: resolve_font tra font nghieng THAT (khong shear) khi co san.

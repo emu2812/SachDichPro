@@ -463,7 +463,9 @@ def _group_horiz_lines(recs):
             # that: 37/37 khe chu|chu lon deu khong co). O chi-so luon tach (nhan truc, o so).
             _cont = (cur[-1]["text"].endswith(" ") or nxt["text"].startswith(" ")) and not (
                 is_number_only(cur[-1]["text"]) or is_number_only(nxt["text"]))
-            if nxt["r0"] - s_r1 > 1.5 * size and not _cont:
+            # FIXEYE-5 (nhom 8, G4 p2 that: 3 o "Hypoxia | Cytotoxins | γ-irradiation" khe 10 pt o co 7.5 pt
+            # = 1.33 em bi gop 1 khoi -> dich gop + ve de 3 o): khe > 1.0 em giua 2 DONG rieng = o rieng.
+            if nxt["r0"] - s_r1 > 1.0 * size and not _cont:
                 cl_segs.append((cur, s_r0, s_r1))
                 cur, s_r0, s_r1 = [nxt], nxt["r0"], nxt["r1"]
             else:
@@ -516,6 +518,134 @@ def _group_horiz_lines(recs):
     return [[(r, " ") for r in g] for g in groups]
 
 
+def _table_row_text(t):
+    """FIX-F9b (a): dong OCR la 1 HANG BANG bi gop (bat dau bang 2 gia tri so lien tiep: '200.000 160 Hai...',
+    '117.000 25 Hai chuỗi')."""
+    toks = str(t or "").split()
+    return len(toks) >= 2 and all(re.fullmatch(r"[\d.,]+[%]?", x) and re.search(r"\d", x) for x in toks[:2])
+
+
+_BULLET_START_RE = re.compile(r"^\s*[\u2022\u25aa\u25cf\u25e6\u25a0\u25ab\u2023\u2043\u00b7]\s*\S")
+
+_RUNIN_LABEL_RE = re.compile(r"^\s*[A-Z][A-Za-z\u00C0-\u024F\-]{2,}(?: [A-Za-z\u00C0-\u024F\-]+){0,2}:\s+\S")
+_PCT_ITEM_RE = re.compile(r"^\s*\d{1,3}(?:[.,]\d+)?\s?%\s+\S")
+
+
+_HEAVY_FONT_RE = re.compile(r"bold|black|heavy|semibold|demi", re.I)
+
+
+def _line_heavy(rec):
+    """FIX-F10 (1): dong DAM TOAN BO (moi span co chu deu dam theo co flags hoac ten font)."""
+    sp = [s for s in (rec.get("spans") or []) if str(s.get("text") or "").strip()]
+    if not sp:
+        return False
+    return all(bool(int(s.get("flags") or 0) & 16) or bool(_HEAVY_FONT_RE.search(str(s.get("font") or "")))
+               for s in sp)
+
+
+def _heading_break(prev, r, g):
+    """FIX-F10 (1, R3): co tach giua dong `prev` va dong `r` trong 1 nhom dong ngang vi 1 trong 2 la TIEU DE
+    (dam/co lon hon) khong? Chi tach khi kieu chu khac nhau that (dam toan dong vs thuong, hoac co >= 1.15x)
+    va tieu de dung rieng: dong truoc khong ket thuc bang dau noi (- , ; –, gach mem), dong sau khong mo dau
+    chu thuong (cau dang chay tiep), va dong truoc KET THUC SOM (ngan hon mep phai nhom > 2 co chu) hoac ket
+    thuc bang dau ket cau. Dong tron bang chu dam o giua (run-in cung dong) khong phai dong dam toan bo ->
+    khong tach."""
+    try:
+        pt = str(prev.get("text") or "").rstrip()
+        rt = str(r.get("text") or "").lstrip()
+        if not pt or not rt:
+            return False
+        hp, hr = _line_heavy(prev), _line_heavy(r)
+        sp_, sr = float(prev.get("size") or 0), float(r.get("size") or 0)
+        big_p = sp_ >= 1.15 * sr > 0
+        big_r = sr >= 1.15 * sp_ > 0
+        if not ((hp != hr) or big_p or big_r):
+            return False
+        if re.search(r"[,;\-–\xad]$", pt):
+            return False
+        if rt[:1].islower():
+            return False
+        size = max(sp_, sr) or 1.0
+        rmax = max(float(it[0]["r1"]) for it in g)
+        short = float(prev["r1"]) < rmax - 2.0 * size
+        final = bool(re.search(r"[.:!?]['\")\]]?$", pt))
+        if (hp and not hr) or (big_p and not hr):
+            return short or final  # tieu de -> than
+        if (hr and not hp) or big_r:
+            return short or final  # than ket doan -> tieu de moi
+        return False
+    except Exception:  # noqa: BLE001 - du lieu dong thieu -> khong tach (nhu cu)
+        return False
+
+
+def _split_bullet_groups(groups):
+    """FIXEYE-5 (bo cuc: giu gach dau dong, G1 v3 Box 1.6 that: 5 muc '•' trong 1 block PyMuPDF ->
+    gop 1 doan dich, cac muc dinh lien nhau 'IPEX ... • Tế bào T ... • Cải thiện'). Moi dong BAT DAU bang
+    ky hieu dau dong (khong phai dong dau nhom) mo 1 nhom moi -> moi muc dich + ve rieng o dung vi tri."""
+    out = []
+    for g in groups:
+        cur = []
+        # FIX-F9b (b/c, F8 G4 p4 Fig 9.17 that: hop '90% Minimal change nephritis / 5% Focal ... / 5% Membrano...'
+        # gop 1 doan -> ban dich chay lien, mat xuong dong tung muc): >= 2 dong bat dau 'NN%' trong nhom = DANH
+        # SACH -> moi dong 'NN%' mo 1 muc moi (dong tiep 'nephritis' van theo muc tren).
+        _pct = sum(1 for it in g if _PCT_ITEM_RE.match(it[0].get("text") or "")) >= 2
+        _colon_list = False
+        try:
+            _ci = next((k for k, it in enumerate(g[:-1]) if str(it[0].get("text") or "").rstrip().endswith(":")), None)
+            if _ci is not None and len(g) - _ci >= 3:
+                _rmax = max(float(it[0]["r1"]) for it in g)
+                _l0 = min(float(it[0]["r0"]) for it in g)
+                _short = [it for it in g[_ci + 1:-1] if float(it[0]["r1"]) < _rmax - 0.25 * (_rmax - _l0)]
+                _colon_list = len(_short) >= 1 and all(
+                    abs(float(it[0]["r0"]) - float(g[_ci][0]["r0"])) <= 0.6 * float(it[0]["size"]) for it in g[_ci:])
+
+                def _list_break(prev, r, _rmax=_rmax, _l0=_l0):
+                    pt = str(prev.get("text") or "").rstrip()
+                    return pt.endswith(":") or float(prev["r1"]) < _rmax - 0.25 * (_rmax - _l0)
+        except Exception:  # noqa: BLE001 - du lieu dong thieu -> nhu cu
+            _colon_list = False
+        for _gi, item in enumerate(g):
+            r = item[0]
+            if cur and _BULLET_START_RE.match(r.get("text") or "") and r["r0"] <= cur[-1][0]["r0"] + 0.5 * r["size"]:
+                out.append(cur)
+                cur = []
+            elif cur and _pct and _PCT_ITEM_RE.match(r.get("text") or "") and r["r0"] <= cur[0][0]["r0"] + 1.2 * r["size"]:
+                out.append(cur)
+                cur = []
+            elif (cur and _RUNIN_LABEL_RE.match(r.get("text") or "")
+                  and abs(float(r["r0"]) - float(cur[0][0]["r0"])) <= 0.6 * float(r["size"])
+                  and not re.search(r"[,;\-–]$", str(cur[-1][0].get("text") or "").rstrip())
+                  and float(cur[-1][0]["r1"]) < max(float(it[0]["r1"]) for it in g) - 2.0 * float(r["size"])):
+                # FIX-F9b (c, F8 G4 p3 Bang 3.8 that: 'Negative for bacterial culture' / 'Pneumocystis: PCR
+                # positive...' gop 1 doan -> 'Âm tính với nuôi cấy vi khuẩn Pneumocystis:' (doc nhu Pneumocystis
+                # la ket qua cay)): dong truoc NGAN (ket thuc som) + dong sau mo dau 'Nhan:' = muc moi.
+                out.append(cur)
+                cur = []
+                r["_list_item"] = True
+            elif cur and _heading_break(cur[-1][0], r, g):
+                # FIX-F10 (1, REPLAY-F10 G1 p6 that: hop 'Antibody production according to Ehrlich' / 'Template
+                # theories' / 'Selection theories' (dong DAM rieng) nam chung 1 block PyMuPDF voi doan than ->
+                # gop 1 doan dich 'Template theories Ehrlich's hypothesis...', mat xuong dong + mat dam, khong
+                # vang). Quy tac R3: dong co DO DAM/CO CHU khac dong than ngay sau va ket thuc truoc khi than bat
+                # dau = don vi rieng (tieu de). Danh dau de _merge_paragraph_lines / o bang khong gop lai.
+                out.append(cur)
+                cur = []
+                r["_list_item"] = True
+                r["_after_heading"] = True
+            elif cur and _colon_list and _gi > _ci and _list_break(cur[-1][0], r):
+                # FIX-F9b (c, F8 G1 p5 Bang 12.2 o Efficacy that: 'Must evoke ...immunity:' / 'at the appropriate
+                # site' / 'of relevant nature (...CD8' / 'T-cell)' / 'of adequate duration' gop 1 doan -> mat xuong
+                # dong tung muc): sau dong ket thuc ':' moi dong NGAN (ket thuc som) = het 1 muc -> muc moi.
+                # Danh dau de _merge_paragraph_lines khong gop lai.
+                out.append(cur)
+                cur = []
+                r["_list_item"] = True
+            cur.append(item)
+        if cur:
+            out.append(cur)
+    return out
+
+
 def _group_block_lines(recs):
     """Chia cac dong cua 1 block PyMuPDF thanh nhom, moi nhom la 1
     block SDP. Block chi co dong ngang: 1 nhom duy nhat (giu nguyen
@@ -533,11 +663,11 @@ def _group_block_lines(recs):
     Tra ve list nhom; moi nhom la list (rec, sep_truoc) voi sep_truoc
     la " " hoac "" (noi sat khi la manh cua 1 tu)."""
     if all(r["dir"] == (1, 0) for r in recs):
-        return _group_horiz_lines(recs)
+        return _split_bullet_groups(_group_horiz_lines(recs))
     groups = []
     horiz = [r for r in recs if r["dir"] == (1, 0)]
     if horiz:
-        groups.extend(_group_horiz_lines(horiz))
+        groups.extend(_split_bullet_groups(_group_horiz_lines(horiz)))
     rot = [r for r in recs if r["dir"] != (1, 0)]
     # Cum baseline: dong xoay co baseline cach nhau <= 0.5*co chu thi
     # cung cum (1 dong vat ly).
@@ -667,6 +797,10 @@ def extract_blocks(page):
                 part = rec["text"]
                 if j == 0:
                     text = part
+                elif text.rstrip().endswith("\xad"):
+                    # FIX-F9 (F8 G1 p2 "polypep\xad tide"): soft hyphen U+00AD cuoi dong =
+                    # ngat tu mem -> noi lien, KHONG chen cach, bo ky tu \xad.
+                    text = text.rstrip()[:-1] + part.lstrip()
                 elif text.rstrip().endswith("-"):
                     # Gach noi cuoi dong: co 2 loai, xu ly khac nhau
                     # (loi that: "well-known" bi ghep thanh
@@ -706,6 +840,8 @@ def extract_blocks(page):
                 {
                     "bbox": (gx0, gy0, gx1, gy1),
                     "text": text,
+                    "_list_item": bool(group[0][0].get("_list_item")),
+                    "_after_heading": bool(group[0][0].get("_after_heading")),
                     "size": round(size, 1),
                     "bold": any(_is_bold(s) for s in gspans),
                     "italic": any(_is_italic(s) for s in gspans),
@@ -884,7 +1020,10 @@ def _join_marked_parts(parts):
     for txt, is_ph in parts:
         if is_ph is None:
             stem = send.rstrip()
-            if stem.endswith("-"):
+            if stem.endswith("\xad"):  # FIX-F9: soft hyphen = ngat tu mem
+                send = stem[:-1]
+                glue = True
+            elif stem.endswith("-"):
                 m = re.search(r"([A-Za-zÀ-ỹ]+)-$", stem)
                 send = stem[:-1] if (m and m.group(1).lower() not in HYPHEN_KEEP_FIRST) else stem
                 glue = True
@@ -905,7 +1044,8 @@ def _join_marked_parts(parts):
 def _restore_formula_placeholders(trans, formulas):
     """Khoi phuc placeholder __SDFn__ ve text cong thuc goc.
     Tra ve (text_da_khoi_phuc, ok). ok=False neu thieu/lech placeholder
-    (may dich xoa hoac nhan doi) - khi do phai giu nguyen ca block."""
+    (may dich xoa hoac nhan doi) - khi do phai giu nguyen ca block.
+    """
     seen = set()
 
     def _rep(m):
@@ -917,6 +1057,28 @@ def _restore_formula_placeholders(trans, formulas):
 
     out = FORMULA_PLACEHOLDER_RE.sub(_rep, trans)
     ok = len(seen) == len(formulas) and not FORMULA_PLACEHOLDER_RE.search(out)
+    if not ok and formulas:
+        # FIX-F9 (F8 G1 p8): dich vu doi khi KHONG sao chep placeholder ma de
+        # NGUYEN gia tri cong thuc trong ban dich ("CD4 __SDF0__" -> "CD4+").
+        # Neu moi cong thuc thieu token deu co gia tri literal trong ban dich
+        # (moi gia tri dem 1 lan xuat hien) thi ban dich da day du - khong
+        # giu ca khoi chi vi thieu token. Khong ap dung khi ban dich NHAN
+        # DOI token (loi that: 1 token xuat hien > 1 lan) hoac con token la.
+        _counts = {}
+        for _m in FORMULA_PLACEHOLDER_RE.finditer(trans):
+            _counts[int(_m.group(1))] = _counts.get(int(_m.group(1)), 0) + 1
+        if not any(v > 1 for v in _counts.values()) and not FORMULA_PLACEHOLDER_RE.search(out):
+            missing = [i for i in range(len(formulas)) if i not in seen]
+            _rest, _ok2 = out, True
+            for i in missing:
+                v = formulas[i]
+                if v and v in _rest:
+                    _rest = _rest.replace(v, "\x00", 1)
+                else:
+                    _ok2 = False
+                    break
+            if _ok2:
+                return out, True
     return out, ok
 
 
@@ -1071,6 +1233,7 @@ def _style_runs(block):
             if runs and runs[-1]["key"] == key:
                 runs[-1]["units"] += n
                 runs[-1]["size"] = max(runs[-1]["size"], size)
+                runs[-1]["text"] = runs[-1].get("text", "") + sp.get("text", "")
             else:
                 runs.append(
                     {
@@ -1081,9 +1244,87 @@ def _style_runs(block):
                         "color": key[2],
                         "dir": key[3],
                         "size": size,
+                        "text": sp.get("text", ""),
                     }
                 )
     return runs
+
+
+_STYLE_TRIM = ".,;:()[]{}\"'“”‘’«»"
+_CAPTION_LABEL_RE = re.compile(r"^\s*\S{1,12}\s*\d[\w.\-]*[.:]?\s*$")
+
+
+def _place_styles(runs, units, script):
+    """FIX-F9 (F8 G1 p1/p2/p6/p9/p10 that: nghieng/dam roi vao \"kèm với\", \"chuỗi (Hình\", \"đặc\"... thay vi
+    RAG/IgG/JAK-3 - quy tac nguoi dung 18:17 \"dam/nghieng dung chu\"): KHONG chia kieu theo ty le so tu nua.
+    Run kieu khac kieu nen (run nhieu don vi nhat) chi duoc ap DUNG vao chu cua no xuat hien NGUYEN VAN trong
+    ban dich (ten gen/protein, viet tat, chu Hy Lap/Latin giu nguyen); nhan dau doan ngan co so (\"Table 5.7\",
+    \"Box 1.6\") -> cac tu dau ban dich toi tu co CUNG so. Con lai viet kieu nen (khong bao gio dat nham kieu).
+    Tra ve (runs_moi, alloc_moi) - moi phan tu runs_moi la ban sao run goc, alloc_moi = so don vi lien tiep."""
+    if not runs or not units or script in ("cjk", "thai"):
+        return None
+    if any(tuple(r.get("dir") or (1, 0)) != (1, 0) for r in runs):
+        return None
+    base_i = max(range(len(runs)), key=lambda i: runs[i]["units"])
+    base_key = runs[base_i]["key"]
+    tag = [base_i] * len(units)
+    norm = [u.strip(_STYLE_TRIM) for u in units]
+    used = [False] * len(units)
+
+    def _find(seq, start=0):
+        n = len(seq)
+        for k in range(start, len(norm) - n + 1):
+            if not any(used[k:k + n]) and all(norm[k + j] == seq[j] for j in range(n)):
+                return k
+        return -1
+
+    for ri, r in enumerate(runs):
+        if r["key"] == base_key:
+            continue
+        toks = [t.strip(_STYLE_TRIM) for t in str(r.get("text") or "").split()]
+        toks = [t for t in toks if t]
+        if not toks:
+            continue
+        if ri == 0 and len(toks) <= 3 and _CAPTION_LABEL_RE.match(str(r.get("text") or "")):
+            num = re.search(r"\d[\w.\-]*\d|\d", r["text"]).group(0)
+            for k in range(min(len(units), 4)):
+                if num in units[k]:
+                    for j in range(k + 1):
+                        tag[j], used[j] = ri, True
+                    break
+            else:
+                k = -1
+            if k >= 0:
+                continue
+        if ri == 0 and re.search(r"[.:]\s*$", str(r.get("text") or "")):
+            # tieu de chen dau doan ("Symptomatic infection." dam): kieu cho cac tu dau ban dich toi
+            # tu dau tien ket thuc bang "."/":" (neu trong gioi han do dai hop ly).
+            lim = min(len(units), 2 * len(toks) + 3)
+            k = next((j for j in range(lim) if re.search(r"[.:]$", units[j])), -1)
+            if k >= 0 and k < len(units) - 1:
+                for j in range(k + 1):
+                    tag[j], used[j] = ri, True
+                continue
+        k = _find(toks)
+        if k >= 0:
+            for j in range(k, k + len(toks)):
+                tag[j], used[j] = ri, True
+            continue
+        # tung tu kieu "ten rieng" (co chu hoa / so / ky tu ngoai ASCII / gach noi) giu nguyen van
+        for t in toks:
+            if re.fullmatch(r"[a-z]+", t):
+                continue
+            k = _find([t])
+            if k >= 0:
+                tag[k], used[k] = ri, True
+    new_runs, alloc = [], []
+    for ri in tag:
+        if new_runs and new_runs[-1] is runs[ri]:
+            alloc[-1] += 1
+        else:
+            new_runs.append(runs[ri])
+            alloc.append(1)
+    return [dict(r) for r in new_runs], alloc
 
 
 def _is_mixed_style(block):
@@ -1788,6 +2029,31 @@ def _snap_cell(rect, vlines, hlines):
     )
 
 
+def _cell_entry(flat, inside, srect):
+    """FIX-F9b: 1 o (con) bang tu cac span 'inside' - cung cau truc voi o thuong cua _detect_table_cells."""
+    text = " ".join(flat[si][0]["text"] for si in inside)
+    if not text.strip():
+        return None
+    sizes = sorted(flat[si][0]["size"] for si in inside)
+    longest = max(inside, key=lambda si: len(flat[si][0]["text"]))
+    return {
+        "rect": tuple(srect),
+        "text": text,
+        "text_bbox": (
+            min(flat[si][0]["bbox"][0] for si in inside),
+            min(flat[si][0]["bbox"][1] for si in inside),
+            max(flat[si][0]["bbox"][2] for si in inside),
+            max(flat[si][0]["bbox"][3] for si in inside),
+        ),
+        "redact_rects": [tuple(flat[si][0]["bbox"]) for si in inside],
+        "size": sizes[len(sizes) // 2],
+        "bold": any(flat[si][0]["bold"] for si in inside),
+        "color": flat[longest][2]["color"],
+        "src_indices": sorted({flat[si][1] for si in inside}),
+        "src_fonts": [(flat[si][0]["font"], len(flat[si][0]["text"].strip())) for si in inside],
+    }
+
+
 def _detect_table_cells(src_page, blocks):
     """Phat hien bang co luoi bang find_tables() (A-09).
     Tra ve (cells, handled_idx):
@@ -1846,6 +2112,28 @@ def _detect_table_cells(src_page, blocks):
                 if not inside:
                     continue
                 inside.sort(key=lambda si: (flat[si][0]["bbox"][1], flat[si][0]["bbox"][0]))
+                # FIX-F9b (c, F8 G1 p5 Bang 12.2 o 'Efficacy' that: 'Must evoke ...immunity:' + 3 muc danh sach
+                # gop 1 doan dich -> mat xuong dong tung muc): block nguon co co _list_item (muc sau ':' do
+                # _split_bullet_groups danh dau) mo 1 O CON rieng - dich + ve rieng tu dong cua muc do.
+                _parts, _seen_b = [[]], set()
+                for si in inside:
+                    _bi = flat[si][1]
+                    if _parts[-1] and _bi not in _seen_b and blocks[_bi].get("_list_item"):
+                        _parts.append([])
+                    _seen_b.add(_bi)
+                    _parts[-1].append(si)
+                if len(_parts) > 1:
+                    _tops = [min(flat[si][0]["bbox"][1] for si in pp) for pp in _parts]
+                    for _k, pp in enumerate(_parts):
+                        _y0 = srect[1] if _k == 0 else _tops[_k] - 0.5
+                        _y1 = srect[3] if _k == len(_parts) - 1 else _tops[_k + 1] - 0.5
+                        _sub = _cell_entry(flat, pp, (srect[0], _y0, srect[2], _y1))
+                        if _sub is not None:
+                            _sub["list_item"] = _k > 0
+                            _sub["list_part"] = True
+                            cells.append(_sub)
+                    consumed.update(inside)
+                    continue
                 text = " ".join(flat[si][0]["text"] for si in inside)
                 if not text.strip():
                     continue
@@ -1953,10 +2241,136 @@ def _group_rejected(exc):
         return False
 
 
+def _raise_kept(e, report, where):
+    """Doan bi giu goc (loi da raise) -> bao ro ly do so lech roi raise lai."""
+    if report is not None and "E-NUM-01" in str(e):
+        from . import i18n
+
+        report["num_kept_blocks"] = report.get("num_kept_blocks", 0) + 1
+        log_event(
+            "WARNING",
+            "E-NUM-01",
+            "Giữ nguyên bản gốc: số trong bản dịch không khớp bản gốc",
+            {"where": str(where or "")},
+        )
+        raise RuntimeError(
+            i18n.STRINGS["vi"]["warn_num_kept_original"].format(a=_num_detail_text(e))
+        ) from e
+    raise e
+
+
+def _split_reject(translator, text, src, dst, glossary, specialty, e, report, where):
+    """FIXEYE-5 (nhom 1/2, luat don vi nho nhat): doan PDF (trang text / scan / o bang) bi KIEM TRA
+    loai (chu so / gia tri bao ve lech) -> TACH CAU nhu translate_text, chi giu goc + to vang DUNG
+    cau loi; cac cau khac dich binh thuong. Tra ban dich hoac None (=giu goc ca doan nhu cu)."""
+    try:
+        if not (hasattr(translator, "_translate_rejected_split") and translator._is_content_reject(e)
+                and translator._split_allowed()):
+            return None
+        pg = str(where or "").partition(": ")[0]
+        bud = report.setdefault("_split_budget", {}) if report is not None else {}
+        b = bud.setdefault(pg, [getattr(translator, "SPLIT_EXTRA_REQUESTS", 3)])
+        old = getattr(translator, "_split_budget_page", None)
+        translator._split_budget_page = b
+        try:
+            out_p, kept_p = translator._translate_rejected_split(text, src, dst, glossary, specialty, e)
+        finally:
+            translator._split_budget_page = old
+        if not kept_p:
+            return out_p
+        if len(kept_p) == 1 and kept_p[0][0] == text:
+            return None
+        if report is not None:
+            report["split_kept_units"] = report.get("split_kept_units", 0) + len(kept_p)
+            if where:
+                report.setdefault("_flag_where", []).append((str(where), "kept"))
+            report.setdefault("_split_kept_txt", {}).update({" ".join(k[0].split()): 1 for k in kept_p})
+        return out_p
+    except RuntimeError:
+        return None
+    except Exception:  # noqa: BLE001 - loi mang/xac minh di theo duong cu
+        raise
+
+
+# FIX-F9: "tu" that (>= 4 chu cai lien) - ban dich giong goc ma KHONG co tu nao = ky hieu/cong thuc/so.
+_WORDISH_RE = re.compile(r"[^\W\d_]{4,}")
+
+
+def _same_as_src(text, trans):
+    """Ban dich giong het ban goc (bo khoang trang)."""
+    a = re.sub(r"\s+", "", str(text or ""))
+    return bool(a) and a == re.sub(r"\s+", "", str(trans or ""))
+
+
+def _same_block_has_word(text, src):
+    """FIX-F9 (ROOTCAUSE-2b item 5 / C6): khoi dich giong het goc (<= 4 tu) co chua TU THAT
+    cua ngon ngu goc khong? "DD", "UV", so, ky hieu, viet tat in hoa <= 4 ky tu thi KHONG
+    phai tu that. Tu dien: tieng Viet -> VI_WORDS; tieng Anh -> EN_LOWER / EN_CAP_ONLY
+    (chi co tu >= 4 chu cai); tu >= 4 chu cai (khong viet hoa toan bo) khong co trong tu
+    dien van tinh la tu that (co the la tu doc sai - vang de xem lai)."""
+    try:
+        toks = re.findall(r"[^\W\d_]+", str(text or ""), flags=re.UNICODE)
+    except Exception:  # noqa: BLE001
+        return False
+    sl = str(src or "").lower()
+    vi_words = en_lower = en_cap = None
+    if sl.startswith("vi"):
+        try:
+            from .vi_lexicon import VI_WORDS as vi_words
+        except Exception:  # noqa: BLE001
+            vi_words = None
+    elif sl.startswith("en"):
+        try:
+            from .en_lexicon import EN_CAP_ONLY as en_cap
+            from .en_lexicon import EN_LOWER as en_lower
+        except Exception:  # noqa: BLE001
+            en_lower = en_cap = None
+    for tok in toks:
+        core = tok.strip()
+        if len(core) < 2:
+            continue
+        if core.isupper() and len(core) <= 4:
+            continue  # viet tat / ky hieu (DD, UV, DNA)
+        low = core.lower()
+        if vi_words is not None and low in vi_words:
+            return True
+        if en_lower is not None and (low in en_lower or core in (en_cap or ())):
+            return True
+        if len(core) >= 4 and not core.isupper():
+            return True
+    return False
+
+
+def _translator_vi_src(translator, src, text):
+    """Ban goc tieng Viet? (viet tat KN/KT/TB tieng Viet duoc mo rong o translator, khong giu nguyen)."""
+    try:
+        f = getattr(translator, "_vi_source", None)
+        if callable(f):
+            return bool(f(src, text))
+    except Exception:  # noqa: BLE001
+        pass
+    return str(src or "").lower().startswith("vi")
+
+
+def _num_words_differ(text, out, src=None, dst=None):
+    """FIXEYE-5 (nhom 1): ban dich DA chap nhan nhung so viet bang chu khong khop (moi chu so
+    van con) -> True de lop tren to vang khoi. Doc lap voi TM/memo (khong dua vao bo dem)."""
+    try:
+        from .quality import number_words_only
+
+        return bool(check_numbers(text, out, src, dst)) and number_words_only(text, out, src, dst)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _translate_one(translator, text, src, dst, glossary, specialty, report=None, where=None):
+    if _caps_abbr(text) and not _translator_vi_src(translator, src, text):
+        # FIXEYE-5 (nhom 5): viet tat in hoa dung 1 minh (DISC, DD, TNF) -> giu nguyen, khong gui Google
+        return (text or "").strip()
     before = offline_count(translator)
     rv0 = _tr_counter(translator, "review_count")
     nr0 = _tr_counter(translator, "num_reject_count")
+    tf0 = _tr_counter(translator, "term_flag_count")
     # FIXP (luat user 21:54): chot giu-goc dung lai trang nhieu lan -> dung lai DUNG ban dich
     # da co cua doan (ket qua + co offline/kiem tra/so lech), KHONG goi bo dich lan nua.
     _rt = getattr(_DNH_TL, "rt", None)
@@ -1985,33 +2399,38 @@ def _translate_one(translator, text, src, dst, glossary, specialty, report=None,
                 _tr_counter(translator, "review_count") > rv0,
                 offline_count(translator) > before,
                 _num_reject_detail(translator) if _tr_counter(translator, "num_reject_count") > nr0 else None,
+                _tr_counter(translator, "term_flag_count") > tf0,
             )
             if _rt is not None:
                 _rt["memo"][_key] = ("ok", out, _flags)
     except RuntimeError as e:
-        # realfix G (P-F3): doan bi giu ban goc vi SO lech -> noi ro ly do
-        # (khong de user chi thay "loi dich"). Log giu ma loi, chu cho user
-        # khong co ma ky thuat.
-        if report is not None and "E-NUM-01" in str(e):
-            from . import i18n
-
-            report["num_kept_blocks"] = report.get("num_kept_blocks", 0) + 1
-            log_event(
-                "WARNING",
-                "E-NUM-01",
-                "Giữ nguyên bản gốc: số trong bản dịch không khớp bản gốc",
-                {"where": str(where or "")},
-            )
-            raise RuntimeError(
-                i18n.STRINGS["vi"]["warn_num_kept_original"].format(a=_num_detail_text(e))
-            ) from e
-        raise
+        _sp = _split_reject(translator, text, src, dst, glossary, specialty, e, report, where)
+        if _sp is None:
+            _raise_kept(e, report, where)
+        out, _flags = _sp, (False, False, False, None, False)
+    _term_bad = bool(_flags and len(_flags) > 4 and _flags[4])
+    if report is not None and out and (_term_bad or _lone_short(translator, text, src, dst)):
+        # FIXEYE-3 (G2 v2 that: "5. DỰ PHÒNG" -> "5. BACKUP", "Phân tử lượng" -> "Quantum fraction",
+        # khong co co): cum tieng Viet NGAN dung 1 minh (tieu de / nhan / tieu de cot) khong co trong
+        # tu dien tieu de -> Google dich thieu ngu canh -> TO VANG dung khoi do de xem lai.
+        _why = "term" if _term_bad else "lone"
+        report[_why + "_blocks"] = report.get(_why + "_blocks", 0) + 1
+        report.setdefault("_lone_txt", {})[" ".join(str(text).split())] = 1
+        if where:
+            report.setdefault("_flag_where", []).append((str(where), _why))
+    if report is not None and out and _num_words_differ(text, out, src, dst):
+        # FIXEYE-5 (nhom 1): so viet bang CHU lech ("thứ hai" -> "second", "cùng một loại" ->
+        # "the same") - chu so van du -> doan DUOC DICH (khong giu goc) nhung TO VANG khoi "num".
+        report["num_word_blocks"] = report.get("num_word_blocks", 0) + 1
+        if where:
+            report.setdefault("_flag_where", []).append((str(where), "num"))
     if report is not None and _flags[0]:
         # realfix G: ban online bi loai vi so lech, doan da duoc dich bang dich
         # vu sau (thuong la offline) -> bao ro, khong roi xuong im lang.
         from . import i18n
 
         report["num_fallback_blocks"] = report.get("num_fallback_blocks", 0) + 1
+        report.setdefault("_flag_where", []).append((str(where or ""), "num"))  # FIXEYE F2
         report["warnings"].append(
             f"{where or 'Đoạn'}: "
             + i18n.STRINGS["vi"]["warn_num_fallback"].format(
@@ -2025,6 +2444,7 @@ def _translate_one(translator, text, src, dst, glossary, specialty, report=None,
 
         syms = " ".join(symbol_diff(text, out or "")) or "?"
         report["review_blocks"] = report.get("review_blocks", 0) + 1
+        report.setdefault("_flag_where", []).append((str(where or ""), "review"))  # FIXEYE F2
         report["warnings"].append(
             f"{where or 'Đoạn'}: " + i18n.STRINGS["vi"]["warn_symbol_item"].format(s=syms)
         )
@@ -2062,6 +2482,66 @@ def _translate_one(translator, text, src, dst, glossary, specialty, report=None,
     return out
 
 
+def _lone_short(translator, text, src, dst):
+    """FIXEYE-3: doan tieng Viet ngan dung 1 minh, dich sang ngon ngu khac, KHONG co trong tu dien
+    tieu de (vi_protect.VI_EN_HEADINGS) -> True (can to vang)."""
+    try:
+        if str(dst or "").lower().startswith("vi"):
+            return _short_en_label(translator, text, src)
+        from .vi_protect import heading_gloss, short_vi_segment
+
+        f = getattr(translator, "_vi_source", None)
+        if not (callable(f) and f(src, text)):
+            return False
+        return short_vi_segment(text) and heading_gloss(text, dst) is None
+    except Exception:  # noqa: BLE001 - co phu tro
+        return False
+
+
+_EN_LABEL_RE = re.compile(r"[A-Za-z][a-z]+(?:-[a-z]+)?(?:\s+[a-z][a-z]+(?:-[a-z]+)?)?")
+# FIXEYE-5 (nhom 5, G1/G4 that: "MHC class I-bound peptide", "Normal carrier", "Chemotaxis &" dich 1 minh
+# sai nghia, KHONG co co): nhan ngan toi 5 tu (chu/so/gach noi/&/dau phay), khong ket cau -> to vang 'lone'.
+_EN_LABEL5_RE = re.compile(r"(?=.*[a-z]{3})[A-Za-z0-9][\w'’-]*(?:[ ,&/+]+[\w'’-]+){0,4}\s*&?", re.UNICODE)
+# FIXEYE-5 (nhom 5, G4 that: DISC -> "ĐĨA", DD -> "ĐĐ"): viet tat IN HOA 2-5 ky tu dung 1 minh -> GIU NGUYEN.
+_CAPS_ABBR_RE = re.compile(r"[A-ZĐ][A-ZĐ0-9]{1,4}(?:[-/][A-Z0-9]{1,4})?")
+
+
+def _caps_abbr(text):
+    """'DISC', 'DD', 'DD DD DD', 'TNF-R1', '9 DED' -> True (moi manh la viet tat in hoa / so)."""
+    toks = (text or "").split()
+    if not toks or len(toks) > 6:
+        return False
+    if not all(_CAPS_ABBR_RE.fullmatch(x) or x.isdigit() for x in toks):
+        return False
+    return any(_CAPS_ABBR_RE.fullmatch(x) and sum(c.isalpha() for c in x) >= 2 for x in toks)
+
+
+def _short_en_label(translator, text, src):
+    """FIXEYE-4 (G1 v2 that: "Bid" -> "Giá thầu", "Healing" -> "Chữa bệnh", "Host factors" -> "Yếu tố
+    chủ nhà" - KHONG co co): nhan tieng Anh 1-2 tu (chu thuong / Viet hoa dau, khong so, khong viet
+    tat) dung 1 minh, khong co trong tu dien nhan / thuat ngu -> Google dich tu don thieu ngu canh ->
+    TO VANG de xem lai."""
+    t = (text or "").strip().rstrip(":.")
+    if not t or len(t) > 45 or not (_EN_LABEL_RE.fullmatch(t) or _EN_LABEL5_RE.fullmatch(t)):
+        return False
+    try:
+        f = getattr(translator, "_vi_source", None)
+        if callable(f) and f(src, text):
+            return False
+        from .medical import EN_VI_LABELS, MEDICAL_GLOSSARY
+
+        k = " ".join(t.lower().split())
+        if k in EN_VI_LABELS or k in MEDICAL_GLOSSARY:
+            return False
+        from .medical import _is_drug
+
+        if " " not in t and _is_drug(t):
+            return False  # ten thuoc: duoc bao ve, giu nguyen
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
 def _translator_mode3(translator):
     """FIXH-P (G-3) / FIXM: che do hien tai cua translator la (3) "Chỉ dịch offline"?"""
     try:
@@ -2081,7 +2561,8 @@ def _prefetch_page(translator, texts, src, dst, glossary, specialty):
     if fn is None or (_rt is not None and _rt.get("retry")):
         return 0  # FIXP: dung lai trang (chot giu-goc) -> khong gui gi di dich lai
     try:
-        return fn([t for t in texts if t and t.strip()], src, dst, glossary, specialty)
+        return fn([t for t in texts if t and t.strip() and not (_caps_abbr(t) and not _translator_vi_src(
+            translator, src, t))], src, dst, glossary, specialty)
     except Exception as e:  # noqa: BLE001
         log_event("INFO", "E-TR-01", f"Lay truoc ca trang loi - dich tung dong: {type(e).__name__}")
         return 0
@@ -2218,6 +2699,8 @@ def _join_line_text(text, part):
     """Noi text dong ke (giong extract_blocks: xu ly gach noi cuoi dong)."""
     stem = text.rstrip()
     part = part.lstrip()
+    if stem.endswith("\xad"):  # FIX-F9: soft hyphen cuoi dong = ngat tu mem
+        return stem[:-1] + part
     if stem.endswith("-"):
         m = re.search(r"([A-Za-zÀ-ỹ]+)-$", stem)
         if m and m.group(1).lower() not in HYPHEN_KEEP_FIRST:
@@ -2299,6 +2782,8 @@ def _merge_paragraph_lines(blocks, skip_idx, obstacles):
                 if re.search(r"[.!?:]['\")\]]?$", p["text"].strip()) and pw < 0.75 * max(widths):
                     ok = False
                 if _LIST_START_RE.match(b["text"]):
+                    ok = False
+                if b.get("_list_item"):  # FIX-F9b (c): muc danh sach sau ':' (Bang 12.2) -> giu xuong dong
                     ok = False
             if ok:
                 u = fitz.Rect(first["bbox"]) | fitz.Rect(b["bbox"])
@@ -2906,7 +3391,9 @@ def _inline_atoms(block):
             # E-PLACE-01 khi Google noi lai tu. Gach noi cuoi dong: tu ghep that giu gach,
             # ngat tu mem bo gach, khong phai chu (vd "5-") giu nguyen, khong chen cach.
             stem = send.rstrip()
-            if stem.endswith("-"):
+            if stem.endswith("\xad"):  # FIX-F9: soft hyphen = ngat tu mem
+                send = stem[:-1] + "\x00"
+            elif stem.endswith("-"):
                 m = re.search(r"([A-Za-zÀ-ỹ]+)-$", stem)
                 send = stem[:-1] if (m and m.group(1).lower() not in HYPHEN_KEEP_FIRST) else stem
                 send += "\x00"  # bo khoang trang dau dong sau (xoa o duoi)
@@ -3195,6 +3682,7 @@ def translate_text_page(page, src_page, translator, opts, report, pno):
         pass
     try:
         _translate_text_page_core(page, src_page, translator, opts, report, pno)
+        _flag_where_to_marks(report, pno)  # FIXEYE F2
     finally:
         try:
             translator.src_lang_hint = _prev_hint
@@ -3266,12 +3754,17 @@ def _protect_neighbor_text(page, planned):
         if not chars:
             return []
         own_by_entry = []
+        # FIX-F9: manh cau da chuyen sang khoi B (cot ke) - chu goc thuoc A neu B cung se duoc viet
+        _heads = {e["block"].get("_xcol_head_of") for e in planned
+                  if isinstance(e.get("block"), dict) and e["block"].get("_xcol_head_of") is not None}
         for e in planned:
             if e.get("kind") == "cell":
                 own = [tuple(r) for r in e["redact_rects"]]
             else:
                 own = [tuple(sp["bbox"]) for ln in (e["block"].get("spans") or ()) for sp in ln
                        if sp.get("bbox")] or [tuple(e["orig_rect"])]
+                if e["block"].get("_xcol_pair") is not None and e["block"]["_xcol_pair"] in _heads:
+                    own = own + [tuple(r) for r in e["block"].get("_xcol_tail_bbs") or ()]
             own_by_entry.append(own)
         all_own = [r for own in own_by_entry for r in own]
         prot = [c for c in chars if not _inside(c[4], c[5], all_own)]
@@ -3318,6 +3811,266 @@ def _protect_neighbor_text(page, planned):
         return []
 
 
+_XCOL_END_RE = re.compile(r"[.!?:;)\]\"”’]\s*$")
+
+
+_XCOL_PAIR_IDS = __import__("itertools").count(1)  # FIX-F9: ma cap khoi A (manh cuoi) <-> B (nhan manh)
+
+
+def _xcol_move_spans(a, b, frag):
+    """Chuyen cac span chua manh cau `frag` (nam tron trong DONG CUOI cua A) sang dau dong dau cua B
+    (chu de dich = span: _inline_atoms). Cat span o giua theo ti le ky tu. Khong tim thay -> False."""
+    sa, sb = a.get("spans") or [], b.get("spans") or []
+    if not sa or not sb or not sa[-1] or not sb[0]:
+        return False
+    last = sa[-1]
+    lt = "".join(sp.get("text", "") for sp in last)
+    k = lt.rfind(frag)
+    if k <= 0 or lt[k + len(frag):].strip():
+        return False
+    keep, move, pos = [], [], 0
+    for sp in last:
+        t = sp.get("text", "")
+        e = pos + len(t)
+        if e <= k:
+            keep.append(sp)
+        elif pos >= k:
+            move.append(dict(sp))
+        else:
+            c = k - pos
+            x0, y0, x1, y1 = sp["bbox"]
+            xm = x0 + (x1 - x0) * c / max(1, len(t))
+            sp1 = dict(sp, text=t[:c], bbox=(x0, y0, xm, y1))
+            sp2 = dict(sp, text=t[c:], bbox=(xm, y0, x1, y1))
+            o = sp.get("origin") or (x0, y1)
+            sp2["origin"] = (xm, o[1])
+            keep.append(sp1)
+            move.append(sp2)
+        pos = e
+    if not move or not "".join(sp["text"] for sp in move).strip():
+        return False
+    f0 = sb[0][0]
+    bx0, by0, _bx1, by1 = f0["bbox"]
+    oy = (f0.get("origin") or (bx0, by1))[1]
+    # FIX-F9 (PC F8 G1 tr.8 that: ca doan "After initial scepticism..." GIU TIENG ANH, khong vang): chu goc cua
+    # manh chuyen cot VAN nam cuoi doan A tren trang -> khung GOC cua no ghi lai (A so huu khi B cung duoc viet ->
+    # A xoa no; B khong viet -> A khong so huu -> giu goc A, manh khong mat). Cap A<->B qua _xcol_pair.
+    _pair = next(_XCOL_PAIR_IDS)
+    a["_xcol_tail_bbs"] = list(a.get("_xcol_tail_bbs") or ()) + [tuple(sp["bbox"]) for sp in move]
+    a["_xcol_pair"] = _pair
+    b["_xcol_head_of"] = _pair
+    out = []
+    for sp in move:
+        w = sp["bbox"][2] - sp["bbox"][0]
+        out.append(dict(sp, bbox=(bx0, by0, bx0 + 0.0 * w, by1), origin=(bx0, oy)))
+    if out and not out[-1]["text"].endswith(" "):
+        out[-1]["text"] = out[-1]["text"] + " "
+    out[0]["text"] = out[0]["text"].lstrip()
+    sa[-1] = keep
+    sb[0] = out + list(sb[0])
+    return True
+
+
+def _xcol_join_fragments(blocks, report):
+    """FIXEYE-5 (nhom 4, G1 v3 hang 46 that: cau "These natural regulatory // T cells (natural Tregs)..."
+    bi cat o CUOI COT TRAI / DAU COT PHAI -> gui Google 2 manh -> "Những quy định tự nhiên này // Tế bào T").
+    Doan A (nhieu dong, ket thuc GIUA CAU - khong dau cham cau) la khoi THAP NHAT cua cot; doan B la khoi
+    CAO NHAT cua cot ngay ben phai; cung font chinh + co chu: MANH CAU cuoi cua A (<= 15 tu, sau dau cham
+    cuoi cung) chuyen sang dau B -> ca cau dich chung 1 lan, ve trong khung B. A giu phan cau tron."""
+    tb_ = [b for b in blocks if str(b.get("text") or "").strip() and not b.get("running_hf") and not b.get("list_seg")]
+
+    def _col(x, y):
+        return [c for c in tb_ if c["bbox"][0] < y and c["bbox"][2] > x]
+
+    for a in tb_:
+        ta = str(a["text"])
+        if _XCOL_END_RE.search(ta) or not ta[-1:].isalpha() or len(a.get("spans") or []) < 2:
+            continue
+        ax0, ay0, ax1, ay1 = a["bbox"][:4]
+        if any(c is not a and c["bbox"][1] >= ay1 - 1 for c in _col(ax0, ax1)):
+            continue  # A khong phai khoi cuoi cot
+        cands = [b for b in tb_ if b is not a and b["bbox"][0] >= ax1 - 2 and b["bbox"][1] < ay0
+                 and b["bbox"][0] - ax1 < 0.6 * (ax1 - ax0)]
+        if not cands:
+            continue
+        bx = min(c["bbox"][0] for c in cands)
+        col_b = [c for c in cands if abs(c["bbox"][0] - bx) < 3]
+        b = min(col_b, key=lambda c: c["bbox"][1])
+        if any(c is not b and c["bbox"][3] <= b["bbox"][1] + 1 for c in _col(b["bbox"][0], b["bbox"][2])):
+            continue  # B khong phai khoi dau cot
+        tb = str(b["text"])
+        if not tb[:1].isalpha() or len(b.get("spans") or []) < 2:
+            continue
+        if abs(float(a.get("size") or 0) - float(b.get("size") or 0)) > 0.3 or a.get("font") != b.get("font"):
+            continue
+        cut = max(ta.rfind(". "), ta.rfind("? "), ta.rfind("! "))
+        frag = ta[cut + 2:].strip() if cut >= 0 else ""
+        if not frag or len(frag.split()) > 15:
+            continue
+        if not _xcol_move_spans(a, b, frag):
+            continue
+        a["text"] = ta[:cut + 1].rstrip()
+        b["text"] = frag + " " + tb
+        a["_xcol_frag"] = frag
+        report["xcol_join"] = report.get("xcol_join", 0) + 1
+    _xcol_pair_blocks(tb_, report)
+
+
+_XCOL_OPEN_WORDS = frozenset((
+    "and", "or", "but", "nor", "the", "a", "an", "of", "to", "in", "on", "at", "by", "for", "with", "from", "as",
+    "than", "that", "which", "whose", "whereas", "while", "between", "into", "onto", "via", "such", "its", "their",
+    "is", "are", "was", "were", "be", "been", "has", "have", "had", "not", "also", "both", "either", "neither",
+    "và", "hoặc", "của", "các", "những", "là", "có", "được", "bị", "với", "trong", "cho", "từ", "theo", "do", "khi",
+    "nhưng", "mà", "như", "để", "về", "tại", "bằng", "hay", "một", "này", "đó",
+))
+
+
+def _xcol_pair_blocks(tb_, report):
+    """FIX-F10 (3, REPLAY-F10: 8/9 doan cat qua cot van GUI 2 MANH giua cau - G1 p2/p4/p6 hop/p9/p10, G4 p1-p3;
+    G1 p2 ghep hong mat 'trong'). Luat chung (R-xcol cua READING_PROFILE): khoi A ket thuc GIUA CAU (khong dau
+    ket cau) va khoi B la khoi THAN BAI KE TIEP theo thu tu doc - cung font + co chu than (hinh, chu thich, hop,
+    header khac font/co nen tu bo qua) - B mo dau chu thuong / '(' (hoac A dung o tu noi 'and', 'the', 'của'...)
+    -> A+B la 1 CAU: danh dau cap (_xcol_pid); khi dich gui CA A+B 1 lan, ban dich tach lai theo ti le do dai o
+    ranh gioi tu (moi nua ve trong cot/khung cua no - khong lap, khong mat). Ke tiep theo thu tu doc:
+    (1) khoi cung font ngay DUOI A trong cung cot (bo qua hinh/chu thich chen giua), khong co -> (2) khoi cung
+    font CAO NHAT cua cot ngay ben phai (B bat dau tren day A)."""
+    def _sz(o):
+        return float(o.get("size") or 0)
+
+    def _same_font(x, y):
+        return x.get("font") == y.get("font") and abs(_sz(x) - _sz(y)) <= 0.3
+
+    def _free(o):
+        return (o.get("_xcol_pid") is None and not o.get("_xcol_frag") and o.get("_xcol_head_of") is None
+                and (not o.get("_list_item") or o.get("_after_heading"))  # than ngay sau tieu de (R3) van la doan van
+                and not o.get("list_seg") and not o.get("running_hf"))
+
+    def _hd(o):
+        return all(tuple(sp.get("dir") or (1, 0)) == (1, 0) for ln in (o.get("spans") or []) for sp in ln)
+
+    for a in tb_:
+        ta = str(a.get("text") or "").rstrip()
+        if not ta or _XCOL_END_RE.search(ta) or not ta[-1:].isalnum() or not _free(a) or not _hd(a):
+            continue
+        if len(ta.split()) < 4:
+            continue  # nhan/tieu de ngan - khong phai doan than
+        ax0, ay0, ax1, ay1 = [float(v) for v in a["bbox"][:4]]
+        aw = max(1.0, ax1 - ax0)
+        below = [c for c in tb_ if c is not a and _same_font(a, c) and float(c["bbox"][1]) >= ay1 - 1
+                 and min(ax1, float(c["bbox"][2])) - max(ax0, float(c["bbox"][0])) > 0.5 * min(aw, float(c["bbox"][2]) - float(c["bbox"][0]))]
+        cands = []
+        if below:
+            cands.append(min(below, key=lambda c: float(c["bbox"][1])))
+        right = [c for c in tb_ if c is not a and _same_font(a, c) and float(c["bbox"][0]) >= ax1 - 2
+                 and float(c["bbox"][0]) - ax1 < 0.6 * aw and float(c["bbox"][1]) < ay1]
+        if right:
+            bx = min(float(c["bbox"][0]) for c in right)
+            col_b = [c for c in right if abs(float(c["bbox"][0]) - bx) < 3]
+            cands.append(min(col_b, key=lambda c: float(c["bbox"][1])))
+        _last = re.sub(r"[^\w]", "", ta.split()[-1].lower())
+        b = None
+        for c in cands:
+            tb = str(c.get("text") or "").lstrip()
+            if not tb or not _free(c) or not _hd(c) or _LIST_START_RE.match(tb) or _BULLET_START_RE.match(tb):
+                continue
+            if tb[:1].islower() or tb[:1] == "(" or _last in _XCOL_OPEN_WORDS:
+                b = c
+                break
+        if b is None:
+            continue
+        pid = next(_XCOL_PAIR_IDS)
+        a["_xcol_pid"], a["_xcol_role"] = pid, "a"
+        b["_xcol_pid"], b["_xcol_role"] = pid, "b"
+        report["xcol_pair"] = report.get("xcol_pair", 0) + 1
+
+
+def _xcol_pair_send(A, B):
+    """FIX-F10 (3): chu gui dich cho CA CAU A+B (placeholder cong thuc cua B danh so tiep sau A).
+    Tra (send, formulas, co_cong_thuc)."""
+    sa, sb = _formula_segments(A), _formula_segments(B)
+    ta_s, fa = sa if sa is not None else (A["text"], [])
+    tb_s, fb = sb if sb is not None else (B["text"], [])
+    tb_s = FORMULA_PLACEHOLDER_RE.sub(lambda m: f"__SDF{int(m.group(1)) + len(fa)}__", tb_s)
+    return str(ta_s).rstrip() + " " + str(tb_s).lstrip(), list(fa) + list(fb), (sa is not None or sb is not None)
+
+
+def _xcol_split_trans(trans, ta, tb):
+    """FIX-F10 (3): tach ban dich CA CAU A+B lai thanh 2 nua theo ti le do dai goc, o RANH GIOI TU. Uu tien
+    diem cat ma moi nua giu du CHU SO cua khoi goc cua no (kiem tra so theo khoi khong bao mat). Khong co diem
+    cat hop le -> None (dich rieng tung khoi nhu cu)."""
+    trans = re.sub(r"\s+", " ", str(trans or "")).strip()
+    la, lb = len(str(ta or "")), len(str(tb or ""))
+    if not trans or la <= 0 or lb <= 0:
+        return None
+    target = len(trans) * la / float(la + lb)
+    cuts = [m.start() for m in re.finditer(r" ", trans)]
+    if not cuts:
+        return None
+    da = Counter(ch for ch in str(ta) if ch.isdigit())
+    db = Counter(ch for ch in str(tb) if ch.isdigit())
+    for k in sorted(cuts, key=lambda k: abs(k - target)):
+        p1, p2 = trans[:k].strip(), trans[k:].strip()
+        if not p1 or not p2:
+            continue
+        if da - Counter(ch for ch in p1 if ch.isdigit()) or db - Counter(ch for ch in p2 if ch.isdigit()):
+            continue
+        if abs(k - target) > 0.35 * len(trans):
+            break
+        return p1, p2
+    return None
+
+
+def _join_stacked_labels(blocks, report):
+    """FIXEYE-5 (nhom 5, G4 p2 that: nhan hinh "Cell" / "membrane" 2 dong chong nhau la 2 block rieng ->
+    dich rieng -> "tế bào" (chu ti hon) tren "màng" = sai thu tu nghia; G1 "Normal carrier" / "liver
+    histology"): 2 khoi 1 dong, ngan (<= 3 tu), cung font/co/mau, CHONG DOC sat nhau (khe <= 0.4 co),
+    can giua/chong ngang, dong tren khong ket thuc bang dau cau, dong duoi bat dau CHU THUONG, khong
+    phai viet tat in hoa -> 1 nhan (dich chung, ve trong khung hop nhat)."""
+    def _one(b):
+        t = str(b.get("text") or "").strip()
+        return (len(b.get("spans") or []) == 1 and t and len(t.split()) <= 3 and not _caps_abbr(t)
+                and not b.get("running_hf") and not b.get("list_seg")
+                and all(tuple(sp.get("dir") or (1, 0)) == (1, 0) for sp in b["spans"][0]))
+
+    used = set()
+    out = []
+    for i, a in enumerate(blocks):
+        if i in used:
+            continue
+        if _one(a) and not re.search(r"[.!?:;,]$", a["text"].strip()):
+            for j, b in enumerate(blocks):
+                if j == i or j in used or not _one(b):
+                    continue
+                tb = b["text"].strip()
+                if not tb[:1].islower():
+                    continue
+                if (a.get("font") != b.get("font") or abs(float(a["size"]) - float(b["size"])) > 0.3
+                        or tuple(a.get("color") or ()) != tuple(b.get("color") or ())):
+                    continue
+                ax0, ay0, ax1, ay1 = a["bbox"][:4]
+                bx0, by0, bx1, by1 = b["bbox"][:4]
+                sz = float(a["size"])
+                if not (-0.5 * sz <= by0 - ay1 <= 0.4 * sz):
+                    continue
+                if min(ax1, bx1) - max(ax0, bx0) < 0.5 * min(ax1 - ax0, bx1 - bx0):
+                    continue
+                u = fitz.Rect(a["bbox"]) | fitz.Rect(b["bbox"])
+                if any(k not in (i, j) and k not in used and (fitz.Rect(o["bbox"]) & u).get_area() > 0.5
+                       for k, o in enumerate(blocks)):
+                    continue
+                nb = dict(a)
+                nb["text"] = a["text"].strip() + " " + tb
+                nb["bbox"] = (u.x0, u.y0, u.x1, u.y1)
+                nb["spans"] = list(a["spans"]) + list(b["spans"])
+                nb["merged_lines"] = 2
+                used.add(j)
+                a = nb
+                report["stacked_labels"] = report.get("stacked_labels", 0) + 1
+                break
+        out.append(a)
+    return out
+
+
 def _translate_text_page_core(page, src_page, translator, opts, report, pno):
     """Dich 1 trang co lop chu, de len dung vi tri cu.
 
@@ -3334,6 +4087,11 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
     specialty = opts.get("specialty", "general")
     glossary = dict(opts.get("glossary", {}))
     script = script_of_lang(dst)
+    # FIXEYE F2: khoi dang xu ly (khung goc) -> moi duong giu goc danh dau dung khoi do
+    _flag_reset(report, pno)
+    _fl_cur = [None]
+    _fl_bb = report.setdefault("_flag_bb", {}).setdefault(pno, {})
+    _fl_bb.clear()
     rtl = bool(config.LANGS.get(dst, {}).get("rtl"))
     page_w, page_h = src_page.rect.width, src_page.rect.height
     blocks = sort_blocks(extract_blocks(src_page), page_w, page_h)
@@ -3360,8 +4118,17 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
             _body = [b for i, b in enumerate(blocks) if i not in _hf0]
             if _column_split(_body, page_w) is not None:
                 blocks = sort_blocks(_body, page_w, page_h) + [blocks[i] for i in sorted(_hf0)]
-    except Exception:
+    except Exception as _e_sw:
+        log_event("WARNING", "E-LAY-01", f"FIX-F9d: sap cot header/footer loi (khong im lang): {type(_e_sw).__name__}: {_e_sw}")
         pass
+    try:
+        blocks = _join_stacked_labels(blocks, report)
+    except Exception as e:  # noqa: BLE001 - FIX-F9 (ROOTCAUSE-2b item 7): lop doi chu that bai
+        # KHONG duoc im lang - ghi log + canh bao de trang duoc xem lai (giu nguyen cac khoi).
+        log_event("WARNING", "E-LAY-01", f"Trang {pno + 1}: gop nhan xep chong loi: {e}")
+        report["warnings"].append(
+            f"Trang {pno + 1}: gộp nhãn xếp chồng lỗi ({e}) - giữ nguyên các khối, kiểm tra lại trang này"
+        )
     # Bao cao ad-hoc (vd: test cu) co the thieu khoa moi - bo sung de
     # khong KeyError khi ghi ly do giu nguyen.
     report.setdefault("failure_reasons", Counter())
@@ -3370,12 +4137,20 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
     # trang (dich trich dan lam sai ten tac gia / ten bai / tap chi). Muc luc / Index /
     # Bang ky hieu: dich nhu trang thuong, so muc / dau cham dan / so trang / chu viet
     # tat tach thanh manh GIU NGUYEN dung cho (layout.split_list_page_blocks).
+    # FIX-F9 (ROOTCAUSE-2b item 7): lop tach manh that bai KHONG duoc giet ca cuon sach
+    # trong im lang - ghi log + canh bao, giu nguyen cac khoi (fail-soft).
     preserved = classify_preserved_page(src_page.get_text("text"))
-    if preserved and preserved != "references":
-        blocks, _lk = split_list_page_blocks(src_page, blocks, preserved)
-        preserved = None
-    elif not preserved:
-        blocks, _lk = split_list_page_blocks(src_page, blocks, None)  # muc luc so trang canh phai
+    try:
+        if preserved and preserved != "references":
+            blocks, _lk = split_list_page_blocks(src_page, blocks, preserved)
+            preserved = None
+        elif not preserved:
+            blocks, _lk = split_list_page_blocks(src_page, blocks, None)  # muc luc so trang canh phai
+    except Exception as e:  # noqa: BLE001
+        log_event("WARNING", "E-LAY-01", f"Trang {pno + 1}: tach manh muc luc/index loi: {e}")
+        report["warnings"].append(
+            f"Trang {pno + 1}: tách mảnh mục lục/index lỗi ({e}) - giữ nguyên các khối, kiểm tra lại trang này"
+        )
     if not preserved and any(b.get("list_seg") for b in blocks):
         _list_leader_reclaim(src_page, blocks, page_w)  # MINORFIX-C A10
     if preserved:
@@ -3429,6 +4204,15 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
             handled_idx = {_map[i] for i in handled_idx}
             hf_idx = {_map[i] for i in hf_idx}
             blocks = _nb
+        try:
+            _sk2 = {_map[i] for i in _skip} if len(_nb) != len(blocks) or blocks is _nb else set(_skip)
+            _xcol_join_fragments([b for i, b in enumerate(blocks) if i not in _sk2 and i not in hf_idx], report)
+        except Exception as e:  # noqa: BLE001 - FIX-F9 (ROOTCAUSE-2b item 7): lop noi manh cau
+            # qua cot that bai KHONG duoc im lang - ghi log + canh bao (giu nguyen cac khoi).
+            log_event("WARNING", "E-LAY-01", f"Trang {pno + 1}: noi manh cau qua cot loi: {e}")
+            report["warnings"].append(
+                f"Trang {pno + 1}: nối mảnh câu qua cột lỗi ({e}) - giữ nguyên các khối, kiểm tra lại trang này"
+            )
         m_ctx = {
             "blocks": blocks,
             "obstacles": _page_obstacles(src_page, blocks, table_cells, f_regions),
@@ -3452,6 +4236,16 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
 
     def _note_skip(reason):
         report["failure_reasons"][reason] += 1
+        if reason not in ("chi_so", "cong_thuc") and _fl_cur[0] is not None:
+            _flag_add(report, pno, _fl_cur[0], "kept")  # FIXEYE F2
+
+    def _fl_set(x, ref=None):
+        try:
+            _fl_cur[0] = _dnh_bb(x)
+        except Exception:  # noqa: BLE001
+            _fl_cur[0] = None
+        if ref is not None and _fl_cur[0] is not None:
+            _fl_bb[ref] = _fl_cur[0]
 
     # FIXP (do no harm THEO KHOI): chot cuoi trang thay ban dich cua cac khoi nay se
     # chong/tran -> dich lai trang, cac khoi nay GIU NGUYEN chu goc (khong redact, khong
@@ -3467,6 +4261,7 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
         if hit is None:
             return False
         why, _nums = hit
+        _fl_cur[0] = tuple(bb)  # FIXEYE F2
         from .warn_i18n import wmsg
 
         report["skipped_blocks"] += 1
@@ -3477,27 +4272,103 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
         return True
 
     _pf = []
+    _pf_pairs = {}
     for i, b in enumerate(blocks):
         if i in handled_idx or is_number_only(b["text"]) or is_math_block(b):
             continue
+        if b.get("_xcol_pid") is not None:
+            # FIX-F10 (3): cap cat qua cot -> lay truoc CA CAU A+B (khong gui manh A / B rieng)
+            _pf_pairs.setdefault(b["_xcol_pid"], {})[b.get("_xcol_role")] = b
+            continue
         try:
             _at = None if rtl else _inline_atoms(b)
-        except Exception:
+        except Exception as _e_sw:
+            log_event("WARNING", "E-LAY-01", f"FIX-F9d: inline atoms (lay truoc) loi (khong im lang): {type(_e_sw).__name__}: {_e_sw}")
             _at = None
         if _at is not None:
             _pf.append(_at[0])
             continue
         _segs = _formula_segments(b)
         _pf.append(_segs[0] if _segs is not None else b["text"])
+    for _pp in _pf_pairs.values():
+        if "a" in _pp and "b" in _pp:
+            try:
+                _pf.append(_xcol_pair_send(_pp["a"], _pp["b"])[0])
+            except Exception:  # noqa: BLE001 - lay truoc chi la toi uu; dich van chay o vong duoi
+                pass
     _pf.extend(
         c["text"] for c in table_cells
         if not is_number_only(c["text"]) and not is_math_block({"text": c["text"], "font": ""})
     )
     _prefetch_page(translator, _pf, src, dst, glossary, specialty)
+    _xp_parts, _xp_done = {}, set()
+
+    def _xp_plain(k):
+        o = blocks[k]
+        if k in handled_idx or is_number_only(o["text"]) or is_math_block(o):
+            return False
+        if block_is_formula_region(o["bbox"], f_regions) or is_display_equation(o, text_left, text_right):
+            return False
+        if _keep:
+            c = fitz.Point((o["bbox"][0] + o["bbox"][2]) / 2, (o["bbox"][1] + o["bbox"][3]) / 2)
+            if any(c in r for r, _w, _n in _keep):
+                return False
+        if not rtl and _inline_atoms(o) is not None:
+            return False
+        return True
+
+    def _xcol_pair_trans(i):
+        """FIX-F10 (3): cap A/B cat qua cot (_xcol_pair_blocks) -> dich CA CAU 1 lan, tach lai 2 nua. Moi loi /
+        dieu kien khong du -> None: moi khoi dich rieng nhu cu (khong mat chu)."""
+        pid = blocks[i].get("_xcol_pid")
+        if pid is None:
+            return None
+        if pid not in _xp_done:
+            _xp_done.add(pid)
+            try:
+                mem = [k for k, o in enumerate(blocks) if o.get("_xcol_pid") == pid]
+                ia = next(k for k in mem if blocks[k].get("_xcol_role") == "a")
+                ib = next(k for k in mem if blocks[k].get("_xcol_role") == "b")
+                if not (_xp_plain(ia) and _xp_plain(ib)):
+                    return None
+                A, B = blocks[ia], blocks[ib]
+                send, fab, _has_f = _xcol_pair_send(A, B)
+                wa = f"Trang {pno + 1}: {_block_ref(pno, ia)}"
+                wb = f"Trang {pno + 1}: {_block_ref(pno, ib)}"
+                n0 = len(report.get("_flag_where") or [])
+                trans = _translate_one(translator, send, src, dst, glossary, specialty, report, wa)
+                if not trans or not trans.strip():
+                    return None
+                if fab:
+                    trans, ok = _restore_formula_placeholders(trans, fab)
+                    if not ok:
+                        return None
+                src_plain = str(A["text"]).rstrip() + " " + str(B["text"]).lstrip()
+                if _same_as_src(src_plain, trans):
+                    return None
+                parts = _xcol_split_trans(trans, A["text"], B["text"])
+                if parts is None:
+                    return None
+                # co vang (offline / so lech / thuat ngu...) cua CA CAU -> ap cho CA 2 nua
+                fw = report.setdefault("_flag_where", [])
+                for w_, why in list(fw[n0:]):
+                    if w_ == wa:
+                        fw.append((wb, why))
+                for w in check_paragraph(src_plain, trans, src, dst):
+                    report["warnings"].append(f"Trang {pno + 1}: {w} | {_block_ref(pno, ia)}+{_block_ref(pno, ib)}")
+                _xp_parts[ia] = (parts[0], _has_f)
+                _xp_parts[ib] = (parts[1], _has_f)
+                report["xcol_pair_sent"] = report.get("xcol_pair_sent", 0) + 1
+            except Exception as _e_xp:  # noqa: BLE001 - dich rieng tung khoi nhu cu, KHONG im lang
+                log_event("WARNING", "E-LAY-01", f"FIX-F10: dich cap cat qua cot loi: {type(_e_xp).__name__}: {_e_xp}")
+                return None
+        return _xp_parts.get(i)
+
     for i, b in enumerate(blocks):
         bref = _block_ref(pno, i)
         if i in handled_idx:
             continue
+        _fl_set(b, bref)
         if _dnh_kept(_dnh_bb(b), bref):
             continue
         if is_number_only(b["text"]):
@@ -3512,11 +4383,17 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
             report["skipped_blocks"] += 1
             _note_skip("cong_thuc")
             continue
+        _xpt = _xcol_pair_trans(i)
+        if _xpt is not None:
+            to_write.append({"block": b, "trans": _xpt[0], "kind": "block", "formula": _xpt[1], "idx": i,
+                             "xcol_pair": b.get("_xcol_pid")})
+            continue
         # fix45 digital_b: cong thuc noi dong co chi so/bien nghieng ->
         # atom (ve lai glyph). Placeholder hong / loi -> duong cu ben duoi.
         try:
             _at = None if rtl else _inline_atoms(b)
-        except Exception:
+        except Exception as _e_sw:
+            log_event("WARNING", "E-LAY-01", f"FIX-F9d: inline atoms loi (khong im lang): {type(_e_sw).__name__}: {_e_sw}")
             _at = None
         if _at is not None:
             try:
@@ -3524,7 +4401,8 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
                     translator, _at[0], src, dst, glossary, specialty, report,
                     f"Trang {pno + 1}: {bref}",
                 )
-            except Exception:
+            except Exception as _e_sw:
+                log_event("WARNING", "E-LAY-01", f"FIX-F9d: dich khoi cong thuc noi dong loi (khong im lang): {type(_e_sw).__name__}: {_e_sw}")
                 _tph = None
             _aw = _atom_tokens(_tph, _at[1]) if _tph else None
             if _aw is not None:
@@ -3534,6 +4412,21 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
                 # "thieu so" (do that digital_c inline_scripts).
                 _src_aw = _atom_tokens(_at[0], _at[1])
                 _src_plain = _atoms_plain(_src_aw, _at[1]) if _src_aw is not None else b["text"]
+                if _same_as_src(_src_plain, trans) and not _WORDISH_RE.search(trans):
+                    # FIX-F9 (F8 G1 p2 Bang 3.1: khoi 2 hang "(μ2, L2)5, J" + "ε2, L2" ve lai -> "J"
+                    # xuong dong sang hang IgE): ban dich GIONG HET goc, chi ky hieu/chi so (khong tu
+                    # >= 4 chu cai) -> KHONG xoa, KHONG ve lai; giu nguyen glyph goc (da dich = giu nguyen).
+                    report["translated_blocks"] += 1
+                    report["same_kept_blocks"] = report.get("same_kept_blocks", 0) + 1
+                    if _same_block_has_word(_src_plain, src):
+                        # FIX-F9 (ROOTCAUSE-2b item 5 / C6): giong het goc NHUNG co tu that
+                        # (vd "Titre") -> giu glyph goc nhung TO VANG + canh bao (truoc: im lang).
+                        report["warnings"].append(
+                            f"Trang {pno + 1}: đoạn giữ nguyên gốc (chưa dịch, có từ thật): {bref} - {_src_plain[:60]}"
+                        )
+                        if _fl_cur[0] is not None:
+                            _flag_add(report, pno, _fl_cur[0], "kept")
+                    continue
                 for w in check_paragraph(_src_plain, trans, src, dst):
                     report["warnings"].append(f"Trang {pno + 1}: {w} | {bref}")
                 to_write.append(
@@ -3569,6 +4462,8 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
                 # fix45 final S4: giu goc -> dem cho page_coverage (KHONG vao
                 # failure_reasons/skipped: A-11 van tu choi file khi 0 dich, 0 ly do)
                 report["empty_translations"] = report.get("empty_translations", 0) + 1
+                if _fl_cur[0] is not None:
+                    _flag_add(report, pno, _fl_cur[0], "kept")  # FIXEYE F2
                 continue
             trans, ok = _restore_formula_placeholders(trans, formulas)
             if not ok:
@@ -3601,9 +4496,29 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
                 # fix45 final S4: giu goc -> dem cho page_coverage (KHONG vao
                 # failure_reasons/skipped: A-11 van tu choi file khi 0 dich, 0 ly do)
                 report["empty_translations"] = report.get("empty_translations", 0) + 1
+                if _fl_cur[0] is not None:
+                    _flag_add(report, pno, _fl_cur[0], "kept")  # FIXEYE F2
                 continue
+        if _same_as_src(b["text"], trans) and (len(str(b["text"]).split()) <= 4 or not _WORDISH_RE.search(trans)):
+            # FIXEYE-5 (nhom 8, G4 p2 that: nhan hinh "DD DD DD" / "9 Cyt c" / "UV" ban dich = ban goc
+            # -> van xoa + ve lai GOP 1 dong -> o den, mat chu, gop o): ban dich GIONG HET goc -> KHONG
+            # xoa, KHONG ve lai: giu NGUYEN chu goc dung vi tri, mau, khoang cach (da dich = giu nguyen).
+            report["translated_blocks"] += 1
+            report["same_kept_blocks"] = report.get("same_kept_blocks", 0) + 1
+            if _same_block_has_word(b["text"], src):
+                # FIX-F9 (ROOTCAUSE-2b item 5 / C6): giong het goc NHUNG co tu that (vd "Hen",
+                # "Titre") -> giu chu goc nhung TO VANG + canh bao (truoc: im lang, L3954 cu).
+                report["warnings"].append(
+                    f"Trang {pno + 1}: đoạn giữ nguyên gốc (chưa dịch, có từ thật): {bref} - {str(b['text'])[:60]}"
+                )
+                if _fl_cur[0] is not None:
+                    _flag_add(report, pno, _fl_cur[0], "kept")
+            continue
         for w in check_paragraph(b["text"], trans, src, dst):
             report["warnings"].append(f"Trang {pno + 1}: {w} | {bref}")
+        if _same_as_src(b["text"], trans) and _fl_cur[0] is not None:
+            # FIX-F9b (e/g): doan DAI ban dich giong het goc (chua dich) -> to vang (truoc: chi canh bao)
+            _flag_add(report, pno, _fl_cur[0], "kept")
         # "formula": block da tach placeholder cong thuc - duong viet
         # hon hop kieu (A-25) khong ap dung cho no (word-count cua run
         # khong khop voi text da khoi phuc placeholder).
@@ -3612,6 +4527,7 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
         )
     for ci, cell in enumerate(table_cells):
         cref = _block_ref(pno, ci, "cell")
+        _fl_set(cell, cref)
         if _dnh_kept(_dnh_bb(cell), cref):
             continue
         if is_number_only(cell["text"]) or is_math_block({"text": cell["text"], "font": ""}):
@@ -3638,9 +4554,14 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
         if not trans or not trans.strip():
             # fix45 final S4: o giu goc (ban dich trong) -> dem cho page_coverage
             report["empty_translations"] = report.get("empty_translations", 0) + 1
+            if _fl_cur[0] is not None:
+                _flag_add(report, pno, _fl_cur[0], "kept")  # FIXEYE F2
             continue
         for w in check_paragraph(cell["text"], trans, src, dst):
             report["warnings"].append(f"Trang {pno + 1}: {w} | ô bảng {cref}")
+        if _same_as_src(cell["text"], trans) and _fl_cur[0] is not None and _same_block_has_word(cell["text"], src):
+            # FIX-F9b (e/g): o bang ban dich giong het goc co tu that (chua dich) -> to vang
+            _flag_add(report, pno, _fl_cur[0], "kept")
         to_write.append({"block": cell, "trans": trans, "kind": "cell", "idx": ci})
     if not to_write:
         return
@@ -3654,10 +4575,12 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
             trans = item["trans"]
             kind = item["kind"]
             bref = _block_ref(pno, item.get("idx", 0), kind)
+            _fl_set(b)
             if item.get("atoms"):
                 try:
                     _ae = _plan_atoms(item, b, dst, script, m_ctx, pno)
-                except Exception:
+                except Exception as _e_sw:
+                    log_event("WARNING", "E-LAY-01", f"FIX-F9d: ve atom cong thuc loi (khong im lang): {type(_e_sw).__name__}: {_e_sw}")
                     _ae = None
                 if _ae is not None:
                     planned.append(_ae)
@@ -3711,6 +4634,12 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
                 runs = _style_runs(b)
                 units = _split_units(trans, script)
                 alloc = _allocate_units(len(units), [r["units"] for r in runs])
+                try:
+                    _ps = _place_styles(runs, units, script)  # FIX-F9: kieu dung chu, khong chia ty le
+                except Exception:  # noqa: BLE001 - loi -> kieu nen cho ca doan (khong dat nham)
+                    _ps = None
+                if _ps is not None:
+                    runs, alloc = _ps
                 run_specs, run_fonts = [], []
                 run_texts, _pos = [], 0
                 for cnt in alloc:
@@ -3896,6 +4825,10 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
             # _spill_budget) - ban dich khong bao gio an het gap.
             if kind == "cell":
                 budget_h = (y1 - y0) + 2
+                if b.get("list_part"):
+                    # FIX-F9b (c): o con 1 muc danh sach cao dung 1 buoc dong; need_h cua fit_font_size co
+                    # ~8pt du phong ngoai dong -> cho them phan du phong do (chu van nam trong buoc dong goc).
+                    budget_h += 8.0
             else:
                 nxt = _img_limit(_img_rects, b, _next_block_top(blocks, b))  # FIXP
                 budget_h = _spill_budget(y0, rect_h, nxt, base_size, page_h)
@@ -3943,7 +4876,8 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
                         size if rc >= 0 else max(_min_size_for(base_size), 0.5 * base_size),
                         script, dst, m_ctx,
                     )
-                except Exception:
+                except Exception as _e_sw:
+                    log_event("WARNING", "E-LAY-01", f"FIX-F9d: vua ban dich (arm M) loi (khong im lang): {type(_e_sw).__name__}: {_e_sw}")
                     _m = None
                 if _m is not None:
                     size, rect, _lh, _xr, _crect = _m
@@ -3953,6 +4887,8 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
                     f"Trang {pno + 1}: bản dịch tràn khỏi khung - giữ nguyên gốc: {bref}"
                 )
                 _note_skip("o_khong_vua" if kind == "cell" else "khong_vua_khung")
+                log_event("WARNING", "E-FIT-01", f"Trang {pno + 1}: khoi giu nguyen ban goc (ban dich khong vua "
+                          f"khung): {bref}", {"page": pno + 1})  # FIX-F9: khoi giu goc luon co dong log
                 continue
             if size <= base_size * 0.56:
                 report["warnings"].append(
@@ -4066,9 +5002,14 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
         for _e in _unsafe:
             planned.remove(_e)
             report["skipped_blocks"] += 1
+            # FIX-F9: vet vang DUNG khoi bi giu goc (truoc: _fl_cur = khoi xu ly CUOI -> vang nham cho khac,
+            # khoi giu goc khong vang) + dong log (truoc: chi co canh bao trong bao cao)
+            _fl_cur[0] = tuple(_e["orig_rect"][:4]) if _e.get("orig_rect") else _fl_cur[0]
             _note_skip("khong_vua_khung")
             report["warnings"].append(f"Trang {pno + 1}: " + wmsg(
                 "pt_dnh_block", why=wmsg("pt_dnh_why_lost"), ref=_e.get("ref", "?")))
+            log_event("WARNING", "E-FIT-01", f"Trang {pno + 1}: khoi giu nguyen ban goc (khung xoa cham chu ben "
+                      f"canh): {_e.get('ref', '?')}", {"page": pno + 1})
     # MINORFIX-C A10: vung dau cham dan cua ten muc se viet -> xoa cung ten muc (ve lai sau)
     for entry in planned:
         _L = (entry.get("block") or {}).get("leader")
@@ -4076,10 +5017,26 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
             entry["redact_rects"] = list(entry["redact_rects"]) + [
                 (_L["x0"] - 0.5, _L["y0"] - 1, _L["num_x0"] - 0.3, _L["y1"] + 1)]
     # Chi redact cac block SE VIET THAT (A-04) - giu hinh anh + ke bang.
+    # FIXEYE-1 (EYEBALL 01/12: tieu de bang/hop ca benh/nhan hinh CHU TRANG tren thanh MAU
+    # -> o xoa TRANG che mat thanh mau, ban dich viet chu trang = vo hinh, 16 cho / 5 trang):
+    # nen THAT duoi moi o xoa (anh trang da go het chu) - nen trang -> to trang nhu cu;
+    # nen co mau -> KHONG to (chu cu van bi go, giu nguyen thanh mau/anh/shading).
+    _bgs = _redact_backgrounds(page, [r for e in planned for r in e["redact_rects"]])
     for entry in planned:
         for r in entry["redact_rects"]:
-            page.add_redact_annot(fitz.Rect(r[0], r[1], r[2], r[3]), fill=(1, 1, 1))
+            _bg = _bgs.get(tuple(r))
+            _fill = (1, 1, 1) if _bg is None or _bg[1] else False
+            page.add_redact_annot(fitz.Rect(r[0], r[1], r[2], r[3]), fill=_fill)
+        _fix_text_contrast(entry, [_bgs.get(tuple(r)) for r in entry["redact_rects"]])
     page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_NONE)
+    # FIX-F9c (ROOTCAUSE2 A4, PC G4 p2 Hinh 9.8 that: nhan 2 dong "Cell / membrane" dich 1 dong
+    # "Màng tế bào" ve SAT DINH khung -> lech len ~6-10 pt so voi nhan goc): nhan NGAN -> can GIUA THEO CHIEU DOC
+    # trong khung nhan goc (chi dich xuong, khong bao gio ra ngoai khung goc, khong doi co chu).
+    for entry in planned:
+        try:
+            _label_vcenter(page, entry, dst, rtl)
+        except Exception as _e_vc:  # noqa: BLE001
+            log_event("WARNING", "E-LAY-01", f"Trang {pno + 1}: can giua nhan loi: {type(_e_vc).__name__}: {_e_vc}")
     # Viet ban dich vao dung o cu; neu that bai du da preflight thi
     # viet lai text goc (khong de trang).
     written = []
@@ -4090,6 +5047,7 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
                 written.append(entry)
             else:
                 _restore_original_text(page, entry)
+                _flag_add(report, pno, entry.get("orig_rect", entry["bbox"]), "kept")  # FIXEYE F2
                 report["warnings"].append(
                     f"Trang {pno + 1}: viết công thức nội dòng thất bại - đã khôi phục chữ gốc: "
                     f"{entry.get('ref', '?')}"
@@ -4102,6 +5060,7 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
                 report["translated_blocks"] += 1
                 written.append(entry)
             else:
+                _flag_add(report, pno, entry.get("orig_rect", entry["bbox"]), "kept")  # FIXEYE F2
                 if _restore_original_text(page, entry):
                     report["warnings"].append(
                         f"Trang {pno + 1}: viết bản dịch hỗn hợp kiểu thất bại - "
@@ -4126,6 +5085,7 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
             lineheight=entry.get("lineheight") or _leading_for(dst, entry["size"]),
         )
         if rc < 0:
+            _flag_add(report, pno, entry.get("orig_rect", entry["bbox"]), "kept")  # FIXEYE F2
             if _restore_original_text(page, entry):
                 report["warnings"].append(
                     f"Trang {pno + 1}: viết bản dịch thất bại dù đã kiểm tra - "
@@ -4145,6 +5105,99 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
     _draw_list_leaders(page, planned, report, pno)  # MINORFIX-C A10
 
 
+def _stacked_label_geometry(span_lines):
+    """FIX-F9d (item 3, user 07:11 'nhom dong nhan theo hinh hoc + font'): cac dong la 1 NHAN XEP CHONG khi
+    CUNG co chu (+-12 %), CUNG font (khi biet), CHONG nhau theo x (xep doc, khong phai 2 nhan canh nhau) va
+    khoang dong <= 1.6 x co chu (khong phai 2 nhan cach xa). Thieu du lieu hinh hoc -> chi dung so tu (nhu cu)."""
+    try:
+        info = []
+        for ln in span_lines:
+            sps = [sp for sp in ln if str(sp.get("text") or "").strip()]
+            if not sps:
+                continue
+            sz = max(float(sp.get("size") or 0) for sp in sps)
+            fonts = {str(sp.get("font") or "") for sp in sps}
+            bbs = [sp.get("bbox") for sp in sps if sp.get("bbox")]
+            r = None
+            for bb in bbs:
+                r = fitz.Rect(bb) if r is None else r | fitz.Rect(bb)
+            info.append((sz, fonts, r))
+        if len(info) < 2:
+            return False
+        szs = [i[0] for i in info if i[0] > 0]
+        if szs and max(szs) > 1.12 * min(szs):
+            return False
+        fs = [i[1] - {""} for i in info]
+        if all(fs) and not set.intersection(*fs):
+            return False
+        rs = [i[2] for i in info]
+        if all(r is not None for r in rs):
+            sz = max(szs) if szs else 10.0
+            for a, b in zip(rs, rs[1:]):
+                if min(a.x1, b.x1) - max(a.x0, b.x0) <= 0:
+                    return False
+                if b.y0 - a.y0 > 1.6 * sz or b.y0 < a.y0:
+                    return False
+        return True
+    except Exception as e:  # noqa: BLE001
+        log_event("WARNING", "E-LAY-01", f"FIX-F9d: kiem hinh hoc nhan xep chong loi (khong im lang): {type(e).__name__}: {e}")
+        return False
+
+
+def _label_vcenter(page, entry, dst, rtl=False):
+    """FIX-F9c: khoi NHAN NGAN (<= 6 tu goc, duong viet don font, ngang, khong phai o bang) ma chu dich
+    THAP hon khung nhan goc -> dich rect xuong de tam doc chu dich = tam doc khung goc. Do chu dich bang
+    viet that tren trang nhap (cung font/co/leading). Tra so pt da dich (0 = khong doi)."""
+    if entry.get("atoms") or entry.get("mixed") or entry.get("vertical") or entry.get("kind") != "block":
+        return 0.0
+    b = entry.get("block") or {}
+    if len(str(b.get("text") or "").split()) > 6 or len(str(entry.get("trans") or "").split()) > 8:
+        return 0.0
+    # FIX-F9d: CHI nhan XEP CHONG (>= 2 dong goc, moi dong <= 3 tu - 'Cell' / 'membrane') ma ban dich ve 1 DONG.
+    # Doan van ngan 2 dong binh thuong (test_export_layout B2: cot trai/phai) giu nguyen vi tri tren.
+    _sl = b.get("spans")
+    if _sl is not None:
+        _lines = [" ".join(str(sp.get("text") or "") for sp in ln).split() for ln in _sl]
+        _lines = [ln for ln in _lines if ln]
+        if len(_lines) < 2 or any(len(ln) > 3 for ln in _lines):
+            return 0.0
+        if not _stacked_label_geometry(_sl):
+            return 0.0
+    o = fitz.Rect(entry.get("orig_rect") or entry["bbox"])
+    rect = fitz.Rect(entry["rect"])
+    if o.height < 1 or rect.width < 1:
+        return 0.0
+    spec = entry["spec"]
+    sdoc = fitz.open()
+    try:
+        sp = sdoc.new_page(width=page.rect.width, height=page.rect.height)
+        rc = sp.insert_textbox(rect, entry["trans"], fontsize=entry["size"], fontname=spec["fontname"],
+                               fontfile=spec["fontfile"], align=2 if rtl else 0,
+                               lineheight=entry.get("lineheight") or _leading_for(dst, entry["size"]))
+        if rc < 0:
+            return 0.0
+        ws = [fitz.Rect(w[:4]) for w in sp.get_text("words")]
+    finally:
+        sdoc.close()
+    if not ws:
+        return 0.0
+    t = ws[0]
+    for w in ws[1:]:
+        t |= w
+    if t.height > o.height + 0.5 or t.height > 1.6 * float(entry.get("size") or 10.0):
+        return 0.0  # ban dich > 1 dong -> khong phai nhan gop thanh 1 dong
+    dy = (o.y0 + o.y1) / 2.0 - (t.y0 + t.y1) / 2.0
+    dy = min(dy, o.y1 - t.y1)  # khong bao gio xuong duoi day khung goc
+    if dy < 0.75:
+        return 0.0
+    entry["rect"] = fitz.Rect(rect.x0, rect.y0 + dy, rect.x1, rect.y1 + dy)
+    if entry.get("check_rect") is not None:
+        cr = fitz.Rect(entry["check_rect"])
+        entry["check_rect"] = fitz.Rect(cr.x0, cr.y0 + dy, cr.x1, cr.y1 + dy)
+    entry["vcenter_dy"] = round(dy, 2)
+    return dy
+
+
 def _script_lang_of_text(text):
     """Ngon ngu de chon font theo SCRIPT cua text (B-02): CJK ->
     china-s/japan/korea, Arabic -> ar, con lai -> vi (DejaVu co dau
@@ -4158,6 +5211,64 @@ def _script_lang_of_text(text):
     if any("\u0600" <= ch <= "\u06ff" for ch in text):
         return "ar"
     return "vi"
+
+
+def _redact_backgrounds(page, rects, dpi=60):
+    """FIXEYE-1: nen THAT duoi tung o se xoa chu = anh cua trang da go HET chu (giu
+    hinh, ve vector, shading). Tra {tuple(rect): ((r,g,b) trung vi 0..1, la_nen_trang)}.
+    Loi / o qua nho -> khong co muc (nguoi goi to trang nhu cu)."""
+    out = {}
+    if not rects:
+        return out
+    try:
+        import numpy as np
+
+        tmp = fitz.open()
+        tmp.insert_pdf(page.parent, from_page=page.number, to_page=page.number)
+        tp = tmp[0]
+        tp.add_redact_annot(tp.rect, fill=False)
+        tp.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_NONE)
+        pm = tp.get_pixmap(dpi=dpi, alpha=False, annots=False)
+        arr = np.frombuffer(pm.samples, dtype=np.uint8).reshape(pm.height, pm.width, pm.n)[:, :, :3]
+        mat = tp.rotation_matrix * fitz.Matrix(dpi / 72.0, dpi / 72.0)
+        tmp.close()
+    except Exception:  # noqa: BLE001 - khong do duoc -> hanh vi cu (to trang)
+        return out
+    for r in rects:
+        try:
+            rr = fitz.Rect(r[0], r[1], r[2], r[3]) * mat
+            x0, y0 = max(0, int(rr.x0)), max(0, int(rr.y0))
+            x1, y1 = min(pm.width, int(round(rr.x1))), min(pm.height, int(round(rr.y1)))
+            if x1 - x0 < 2 or y1 - y0 < 2:
+                continue
+            px = arr[y0:y1, x0:x1].reshape(-1, 3)
+            white = float((px.min(axis=1) >= 240).mean())
+            med = tuple(float(v) / 255.0 for v in np.median(px, axis=0))
+            out[tuple(r)] = (med, white >= 0.85)
+        except Exception:  # noqa: BLE001
+            continue
+    return out
+
+
+def _fix_text_contrast(entry, bgs):
+    """FIXEYE-1 luoi an toan: chu dich phai doc duoc tren nen THAT (chi khi nen co mau;
+    chu trang tren nen trang goc = chu an co y, khong dong vao)."""
+    cols = [b[0] for b in bgs if b is not None and not b[1]]
+    if not cols:
+        return
+    bg = tuple(sorted(c[k] for c in cols)[len(cols) // 2] for k in range(3))
+    blk = entry.get("block") or {}
+    col = blk.get("color", (0, 0, 0))
+    if isinstance(col, int):
+        col = _color_tuple(col)
+    if _wcag_contrast(col, bg) < 2.0:
+        blk["color"] = _text_color_for_bg(bg)
+    for run in entry.get("runs") or []:
+        rc = run.get("color", 0)
+        rct = _color_tuple(rc) if isinstance(rc, int) else rc
+        if _wcag_contrast(rct, bg) < 2.0:
+            nc = _text_color_for_bg(bg)
+            run["color"] = (int(nc[0] * 255) << 16) | (int(nc[1] * 255) << 8) | int(nc[2] * 255)
 
 
 def _text_color_for_bg(bg):
@@ -4298,6 +5409,102 @@ def _sample_bg_color(img, bbox_px, margin=6):
     gs = sorted(p[1] for p in ring)
     bs = sorted(p[2] for p in ring)
     return (rs[n // 2] / 255.0, gs[n // 2] / 255.0, bs[n // 2] / 255.0)
+
+
+# FIXEYE-5 (nhom 10): ten te bao/phan tu + 1 chu Hy Lap/chi so (Bα, Bγ, Bμ, T_H, MC₁, IFN-γ) - OCR tieng Viet hay
+# doc thanh nguyen am co dau ("Bơ"), dau ":" ("MC:") hoac chu thuong ("Tn", "Th") -> danh dau de xem lai.
+_CELL_NAME_DOUBT_RE = re.compile(
+    r"(?<![\w])(?:(?:B|T|MC|NK|Tc|Ts)[αβγδεμθλ₀-₉¹²³]"
+    r"|(?<=bào )(?:B|T)[ơờớợởỡôồốộổỗăằắặẳẵâầấậẩẫ]|(?<=lympho )(?:B|T)[ơờớợởỡôồốộổỗăằắặẳẵâầấậẩẫ]"
+    r"|(?:MC|Th?)[:;](?=[\s)]|$)|\(T[nh]\)|T[nh](?=\s+(?:cells?|helper|tế bào|hỗ trợ)))(?!\w)",
+    re.UNICODE)
+
+
+# FIX-F9d (goc re, ROOTCAUSE.md muc 1): Tesseract 'vie'/'eng' KHONG co ky tu Hy Lap -> chu Hy Lap luon bi
+# doc thanh chu Latin GIONG HINH voi tin cay CAO. Tap chu Latin giong hinh chu Hy Lap lay tu bang confusables
+# Unicode (hinh dang chu, khong phai tu trang thu): A/α B/β E/ε Z H/η I/ι K/κ M/μ N/ν O/ο P/ρ T/τ X/χ Y/γ
+# a/α d/δ e/ε i/ι k/κ n/η o/ο,σ p/ρ t/τ u/μ,υ v/ν w/ω x/χ y/γ.
+_GREEK_LOOK = frozenset("ABEZHIKMNOPTXYadeiknoptuvwxy")
+# Chu cai Latin co trong tieng Viet; chu cai Latin KHAC (œ, æ, ø, ß, ü, ñ, ç...) tren dong tieng Viet = OCR doc nham.
+_VI_LETTERS = frozenset("abcdefghijklmnopqrstuvwxyzàáảãạăằắẳẵặâầấẩẫậđèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợ"
+                        "ùúủũụưừứửữựỳýỷỹỵ")
+
+
+def _vi_script_anomaly(text):
+    """FIX-F9d (goc re muc 1): dong OCR tieng Viet co DI THUONG CHU VIET -> True (chi de TO VANG):
+    (a) chu cai khong thuoc bang chu tieng Viet (khong tinh chu Hy Lap/µ that - do la chu dung);
+    (b) chu Latin DUNG 1 MINH giong hinh chu Hy Lap, sat dau gach / chu so (_lone_greek_confusable)."""
+    try:
+        import unicodedata as _ud
+
+        t = _ud.normalize("NFC", str(text or ""))
+        for ch in t:
+            if ch.isalpha() and ch.lower() not in _VI_LETTERS:
+                n = _ud.name(ch, "")
+                if n.startswith("GREEK") or ch in "\u00b5":
+                    continue
+                if n.startswith("LATIN"):
+                    return True
+        return _lone_greek_confusable(t)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _lone_greek_confusable(text):
+    """FIX-F9c: dong OCR tieng Viet co CHU LATIN DUNG 1 MINH ma OCR hay doc nham tu chu Hy Lap
+    (beta->B, gamma->y, alpha->a, nu/upsilon->v, rho->P) dung SAT dau gach '-' hoac mot tu co chu so
+    ('-5,', '2s', '2') -> True. Chi dung de TO VANG, khong bao gio thay chu."""
+    try:
+        toks = str(text or "").split()
+    except Exception:  # noqa: BLE001
+        return False
+
+    def _core(t):
+        return t.strip(".,;:()[]{}")
+
+    def _gl(c):
+        return len(c or "") >= 1 and (c or "")[0] in _GREEK_LOOK and bool(re.fullmatch(r"[A-Za-z]\d{0,2}", c or ""))
+
+    def _numdash(t):
+        c = t.strip(".,;:()[]{}")
+        return c in ("-", "\u2013", "\u2014", "\u2212") or bool(re.search(r"\d", c)) or c[:1] in ("-", "\u2013")
+
+    for i, t in enumerate(toks):
+        if not _gl(_core(t)):
+            continue
+        # chu don (co the kem chi so 'B2', 'y1') sat dau gach / tu co so; hoac sat 1 chu don khac
+        # ('B, y') ma chu do sat dau gach / so
+        for j in (i - 1, i + 1):
+            if not 0 <= j < len(toks):
+                continue
+            if _numdash(toks[j]) and not _gl(_core(toks[j])):
+                return True
+            if _gl(_core(toks[j])):
+                if any(_numdash(toks[k]) and not _gl(_core(toks[k])) for k in (j - 1, j + 1)
+                       if 0 <= k < len(toks) and k != i):
+                    return True
+    return False
+
+
+def _cell_name_doubt(text):
+    import unicodedata
+
+    t = unicodedata.normalize("NFC", str(text or ""))
+    return bool(_CELL_NAME_DOUBT_RE.search(t)) or bool(re.search(r"[αβγδεμθλ₀-₉]", t))
+
+
+def _ocr_lowconf_joinable(block):
+    """FIXEYE-5: dong OCR tin cay thap nhung la CHU THAT (>= 2 tu chu cai, >= 60% manh la tu chu) ->
+    duoc dich cung doan/o cua no (to vang dam ca dong); rac/ky hieu (khong phai chu) -> khong."""
+    try:
+        c = float(block.get("conf"))
+    except (TypeError, ValueError):
+        return False
+    if c != c or c < 0:
+        return False
+    toks = (block.get("text") or "").split()
+    wl = [t for t in toks if sum(ch.isalpha() for ch in t) >= max(1, (len(t.strip(".,;:()")) + 1) // 2)]
+    return len(wl) >= 2 and len(wl) >= 0.6 * len(toks)
 
 
 def _ocr_conf_ok(block):
@@ -4499,6 +5706,43 @@ def _page_is_pure_scan(page):
         return False
 
 
+def _ink_tail_x1(img, bbox, others):
+    """FIXEYE-5 (bo cuc, G2 v3 tr.3 that: hop Tesseract dong "...thở máy, thông" ket thuc TRUOC net cuoi
+    cua chu -> phan chu goc ngoai hop KHONG duoc xoa, con mo ben phai chu dich = chong chu). Tra x1 (px)
+    noi toi het NET CHU LIEN TIEP ben phai hop (khe < 0.6 chieu cao dong), khong vuot hop OCR khac
+    cung hang, toi da 3 lan chieu cao dong. Khong co net -> x1 cu."""
+    import numpy as np
+
+    x0, y0, x1, y1 = (float(v) for v in bbox)
+    h = max(1.0, y1 - y0)
+    W, H = img.size
+    lim = min(W - 1, x1 + 3 * h)
+    for o in others:
+        if not o:
+            continue
+        if o[0] >= x1 - 1 and min(o[3], y1) - max(o[1], y0) > 0.3 * h:
+            lim = min(lim, o[0] - 1)
+    if lim <= x1 + 1:
+        return x1
+    ya, yb = int(y0 + 0.15 * h), int(y1 - 0.15 * h)
+    if yb <= ya:
+        return x1
+    band = np.asarray(img.crop((int(x1), ya, int(lim) + 1, yb)).convert("L"), dtype=np.int16)
+    if band.size == 0:
+        return x1
+    bg = int(np.median(np.asarray(img.crop((int(x0), ya, int(x1), yb)).convert("L"))))
+    ink = (band < bg - 60).any(axis=0)
+    end, gap = 0, 0
+    for i, v in enumerate(ink):
+        if v:
+            end, gap = i + 1, 0
+        else:
+            gap += 1
+            if gap > 0.6 * h:
+                break
+    return x1 + end if end > 0 else x1
+
+
 def overlay_ocr_page(page, img, ocr_blocks, translator, opts, report, pno):
     """Ve ban dich len dung vi tri tung dong OCR cua trang scan.
     img: anh PIL cua trang. ocr_blocks: [{text, bbox (pixel), conf}].
@@ -4508,6 +5752,7 @@ def overlay_ocr_page(page, img, ocr_blocks, translator, opts, report, pno):
     quanh (trung vi vong vien) thay vi hinh chu nhat trang - giu mau
     panel/anh duoi dong dich."""
     from PIL import Image as _PILImage  # noqa
+    _flag_reset(report, pno)  # FIXEYE F2
 
     page_w, page_h = page.rect.width, page.rect.height
     if not _page_is_pure_scan(page):
@@ -4857,6 +6102,514 @@ def _rule_between(rules, a, b):
         return True  # khong chac -> coi nhu co ke (khong gop)
 
 
+def _cell_span(rules, bbox):
+    """FIXEYE F3: o bang chua dong OCR = (x duong ke DOC gan nhat ben trai, ben phai) cat
+    qua giua dong (>= 80% chieu cao dai giua dong). Khong co du 2 ke -> None."""
+    import numpy as np
+
+    if rules is None:
+        return None
+    try:
+        x0, y0, x1, y1 = (float(v) for v in bbox)
+        h = max(2.0, y1 - y0)
+        a, b = int(y0 + 0.2 * h), int(y1 - 0.2 * h)
+        if b - a < 2:
+            return None
+        band = rules[max(0, a):max(0, b), :]
+        if band.size == 0:
+            return None
+        cols = np.where((band > 0).mean(axis=0) >= 0.8)[0]
+        if cols.size == 0:
+            return None
+        left = cols[cols <= x0 + 2]
+        right = cols[cols >= x1 - 2]
+        if left.size == 0 or right.size == 0:
+            return None
+        return float(left.max()), float(right.min())
+    except Exception:  # noqa: BLE001
+        return None
+
+
+OCR_MARK_HARD_CONF = 25.0  # FIXEYE-3: duoi muc nay Tesseract that su khong doc ra -> luon danh dau
+
+
+def _ocr_word_doubt(w, text, conf):
+    """FIXEYE-3 (G: G2 v2 that 84 % dong bi gach song -> co vo dung): tu chu (khong so) trong danh
+    sach vang co THAT SU dang ngo tren file khong? Do that trang 9: 57/69 tu vang co conf < 60, phan
+    lon = 40 (2 lan doc OCR khong khop, CROSSCHECK_FLAG_CONF) nhung tu doc ra la TU TIENG VIET CO THAT
+    ("chống", "tiểu", "huyết"). Giu danh dau khi: conf <= 0 / < 25 (khong doc duoc), tu da bi SUA hay
+    gan co (tone_*, flag_*, case_fix, ink_gap), hoac tu doc ra KHONG co trong tu dien tieng Viet
+    (vi_lexicon.VI_WORDS: "gôm" (gồm), "Nưế", rac ky hieu) -> loi OCR that van bi danh dau.
+    FIX-F9 (ROOTCAUSE-2b item 1 / C3): NGOAI LE tren KHONG ap dung cho tu cac cach doc BAT DONG
+    nhau (vote/kiem cheo doi chu: de->de, lan->lan, Hen...): tu do LUON vang o muc tu, BAT KE
+    tu doc ra co that trong tu dien (truoc day: de, he, Hen... thoat vang - chi 0-2% dien tich
+    vang trong file v4 - duong ro ri vang chinh). "crosscheck" la tuple cac ban doc hoac True."""
+    core = re.sub(r"^[\W_]+|[\W_]+$", "", text).lower()
+    if not core:
+        return False  # chi dau cau / gach dau dong ("-_", "—_"): khong co chu de doc sai
+    if conf <= 0 or conf < OCR_MARK_HARD_CONF:
+        return True
+    if any(str(k).startswith(("tone_", "flag_")) or k in ("case_fix", "ink_gap", "fixed") for k in w):
+        return True
+    # FIX-F9 (ROOTCAUSE-2b item 1): cac cach doc khong thong nhat ve tu nay -> vang.
+    # vote_words: phan tu CUOI cua tuple = ban doc chinh; crosscheck_words / fix_merged_words:
+    # phan tu DAU = ban doc chinh. Quy tac chung: tap cac ban doc khac nhau co > 1 phan tu,
+    # hoac chi 1 phan tu nhung khac chinh tu nay (vd "(canh cho bi sot)" - tu lay lai tu cho
+    # bi sot) -> bat dong that su -> vang. Truong hop duy nhat KHONG vang: tuple chi lap
+    # lai dung tu nay (vd (t, t) cua flag_tone_alternatives - tu do da co co tone_ rieng).
+    # Ca truong hop GIU ban doc chinh (cac view bat dong nhung vote giu ban goc) cung vang:
+    # bat dong = nghi ngo, theo luat user "co sao dung do / khong duoc thi boi vang".
+    cc = w.get("crosscheck")
+    if cc:
+        try:
+            if cc is True:
+                return True
+            vals = {str(x) for x in cc if x}
+            if len(vals) > 1 or vals != {str(text)}:
+                return True
+        except TypeError:  # noqa: BLE001 - crosscheck khong lap duoc -> vang cho an toan
+            return True
+    try:
+        from .vi_lexicon import VI_WORDS
+    except Exception:  # noqa: BLE001
+        return True
+    parts = [x for x in re.split(r"[-–/]", core) if x]
+    return not parts or not all(x in VI_WORDS for x in parts)
+
+
+_TERM_BASE = None
+
+
+def _term_confusable(words, k):
+    """FIXEYE-3: tu thu k cung tu ben canh, sau khi BO DAU THANH, trung 1 thuat ngu tieng Viet trong
+    tu dien y khoa (vi_protect.VI_EN_MEDICAL / VI_EN_HEADINGS) nhung CHINH XAC thi khong -> OCR co the
+    doc sai dau ("Chồng A" thay "chống A")."""
+    global _TERM_BASE
+    try:
+        from .vi_syllable import _strip_tone
+
+        if _TERM_BASE is None:
+            from .vi_protect import VI_EN_HEADINGS, VI_EN_MEDICAL
+
+            base = {}
+            for t in list(VI_EN_MEDICAL) + list(VI_EN_HEADINGS):
+                ws = t.lower().split()
+                for a, b in zip(ws, ws[1:]):
+                    base.setdefault((_strip_tone(a)[0], _strip_tone(b)[0]), set()).add((a, b))
+            _TERM_BASE = base
+
+        def _c(i):
+            return re.sub(r"^[^\w]+|[^\w]+$", "", str(words[i].get("text") or "")).lower()
+
+        me = _c(k)
+        for a, b in ((k - 1, k), (k, k + 1)):
+            if a < 0 or b >= len(words):
+                continue
+            pa, pb = _c(a), _c(b)
+            hit = _TERM_BASE.get((_strip_tone(pa)[0], _strip_tone(pb)[0]))
+            if hit and (pa, pb) not in hit and me:
+                return True
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
+def ocr_row_anchored(blocks, exclude=()):
+    """FIXEYE-3 (G2 v2 that, Google that): dong chu co 1 o SO (chi so: so trang muc luc "17",
+    so lieu bang "410.000") NAM CUNG HANG, tach rieng ben trai/phai = dong THEO HANG (muc luc,
+    cot ten / cot mo ta cua bang so lieu). Gop cac dong nay thanh doan / o roi rai lai -> muc lech
+    hang voi so cua no ("2 Infectious meningitis. Chickenpox" nam canh so 17, "Clq Clr C1s C2" chung
+    1 o lech hang so lieu) - KHONG co co. Tra tap chi so dong phai dich TUNG DONG (giu dung hang)."""
+    ex = set(exclude)
+    nums = []
+    for j, b in enumerate(blocks):
+        t = (b.get("text") or "").strip()
+        if t and b.get("bbox") and is_number_only(t):
+            nums.append(tuple(float(v) for v in b["bbox"][:4]))
+    if len(nums) < 3:
+        return set()
+    out = set()
+    for i, b in enumerate(blocks):
+        t = (b.get("text") or "").strip()
+        if i in ex or not t or not b.get("bbox") or is_number_only(t) or b.get("layout_protected"):
+            continue
+        x0, y0, x1, y1 = (float(v) for v in b["bbox"][:4])
+        h = max(1.0, y1 - y0)
+        for nx0, ny0, nx1, ny1 in nums:
+            nh = max(1.0, ny1 - ny0)
+            if not (0.5 <= nh / h <= 2.0):
+                continue
+            ov = min(y1, ny1) - max(y0, ny0)
+            if ov < 0.6 * min(h, nh):
+                continue
+            if nx0 >= x1 + 0.5 * h or nx1 <= x0 - 0.5 * h:  # so tach rieng (khong phai so trong dong)
+                out.add(i)
+                break
+    # chi la cau truc HANG khi >= 3 dong co so cung hang (muc luc / bang) - 1-2 dong le: nhu cu
+    return out if len(out) >= 3 else set()
+
+
+def ocr_row_table(blocks, exclude=(), rules=None):
+    """FIXEYE-4 (ROOTCAUSE RC10: bang KHONG co cot so - VI.2 cot "Tên gọi", bang ABO tr.7 - van bi gop vao
+    doan van roi rai lai -> lech hang / gop o). Dong OCR NGAN (<= 35 % be ngang vung chu) co it nhat 1 dong
+    khac CUNG HANG cach mot khoang trong lon (>= 2 lan chieu cao dong) = o bang; >= 3 hang nhu vay -> cac dong
+    do dich TUNG DONG (giu dung hang, o ngan van to vang 'lone' nhu cu). Dong nam trong o co ke doc (FIXEYE F3
+    gop ca o) va 2 cot van xuoi (dong dai) KHONG thuoc luat nay."""
+    ex = set(exclude)
+    box = []
+    for i, b in enumerate(blocks):
+        t = (b.get("text") or "").strip()
+        if not t or not b.get("bbox") or b.get("layout_protected"):
+            continue
+        box.append((i, tuple(float(v) for v in b["bbox"][:4])))
+    if len(box) < 6:
+        return set()
+    X0 = min(bb[0] for _i, bb in box)
+    X1 = max(bb[2] for _i, bb in box)
+    W = max(1.0, X1 - X0)
+    short = [(i, bb) for i, bb in box if (bb[2] - bb[0]) <= 0.35 * W and i not in ex
+             and not is_number_only((blocks[i].get("text") or "").strip())]
+    cand, rows = set(), []
+    for i, (x0, y0, x1, y1) in short:
+        h = max(1.0, y1 - y0)
+        mates = []
+        for j, (a0, b0, a1, b1) in box:
+            if j == i:
+                continue
+            hh = max(1.0, b1 - b0)
+            if not (0.4 <= hh / h <= 2.5):
+                continue
+            if min(y1, b1) - max(y0, b0) < 0.5 * min(h, hh):
+                continue
+            gap = a0 - x1 if a0 >= x1 else x0 - a1
+            if gap >= 2.0 * h:
+                mates.append(j)
+        if mates:
+            cand.add(i)
+            rows.append(round((y0 + y1) / 2 / h))
+    if rules is not None:
+        try:
+            cand = {i for i in cand if _cell_span(rules, blocks[i]["bbox"]) is None}
+        except Exception:  # noqa: BLE001
+            pass
+    if len(set(rows)) < 3 or len(cand) < 4:
+        return set()
+    # vung bang = khoang doc cua cac o tim duoc; moi dong NGAN khac nam trong vung (ke ca o chi co so,
+    # o ten "C7", "A/O") cung dich tung dong -> khong bi gop vao doan.
+    ya = min(blocks[i]["bbox"][1] for i in cand)
+    yb = max(blocks[i]["bbox"][3] for i in cand)
+    for i, (x0, y0, x1, y1) in box:
+        if i in ex or i in cand or (x1 - x0) > 0.35 * W:
+            continue
+        if ya - 2 <= (y0 + y1) / 2 <= yb + 2:
+            cand.add(i)
+    # o da duoc OCR noi bang " | " (bang co ke) -> de nhanh o-ke xu ly, khong dung luat nay
+    if any(" | " in (blocks[i].get("text") or "") for i in cand):
+        return set()
+    return cand
+
+
+def _cell_value_line(b):
+    """FIX-F9b (a): dong o bang chi la GIA TRI (so, khoang so, so + don vi) -> 1 o rieng."""
+    t = (b.get("text") or "").strip()
+    if not t:
+        return False
+    try:
+        return bool(re.search(r"\d", t) and is_number_only(t))  # don vi tran ('mg/kg/ngày.') = dong cuoi o; 'so + don vi' ('6-12 giờ/lần.') co the la dong cuoi cua o -> khong tinh
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _cell_row_partners(blocks, i):
+    """FIX-F9b (a): khoi CUNG HANG voi dong i o cot khac (khong chong theo x, chong theo y >= 50 %)."""
+    x0, y0, x1, y1 = blocks[i]["bbox"][:4]
+    h = max(1.0, y1 - y0)
+    out = []
+    for k, o in enumerate(blocks):
+        if k == i or not o.get("bbox") or not (o.get("text") or "").strip():
+            continue
+        a0, b0, a1, b1 = o["bbox"][:4]
+        if a1 > x0 and a0 < x1:
+            continue  # cung cot
+        if min(y1, b1) - max(y0, b0) >= 0.5 * min(h, max(1.0, b1 - b0)):
+            out.append(k)
+    return out
+
+
+def _loose_value_partners(blocks, k, frac=0.15):
+    """FIX-F9b (a): cac dong GIA TRI (so / '(chưa rõ)') o cot khac (khong chong x) chong y >= frac chieu cao."""
+    x0, y0, x1, y1 = [float(v) for v in blocks[k]["bbox"][:4]]
+    out = set()
+    for q, b in enumerate(blocks):
+        if q == k or not _cell_value_line(b):
+            continue
+        a0, b0, a1, b1 = [float(v) for v in b["bbox"][:4]]
+        if a0 < x1 and a1 > x0:
+            continue
+        ov = min(y1, b1) - max(y0, b0)
+        if ov >= frac * max(1.0, min(y1 - y0, b1 - b0)):
+            out.add(q)
+    return out
+
+
+def _value_columns(blocks, min_cells=3):
+    """FIX-F9d (ROOTCAUSE item 2, user 07:11: bang phai duoc hieu theo CAU TRUC, khong va tung trang): mo hinh
+    COT cua bang scan dung toa do x cua cac o GIA TRI (so / khoang so / '(chưa rõ)'). Cac o gia tri chong nhau
+    theo x (>= 50 % be ngang o hep hon) = 1 cot; chi la cot that khi co >= min_cells o. Tra list tap chi so."""
+    vals = [q for q, b in enumerate(blocks) if b.get("bbox") and _cell_value_line(b)]
+    cols = []
+    for q in sorted(vals, key=lambda q: float(blocks[q]["bbox"][0])):
+        a0, _b0, a1, _b1 = [float(v) for v in blocks[q]["bbox"][:4]]
+        for col in cols:
+            c0, c1 = col["x"]
+            if min(a1, c1) - max(a0, c0) >= 0.5 * max(1.0, min(a1 - a0, c1 - c0)):
+                col["m"].add(q)
+                col["x"] = (min(c0, a0), max(c1, a1))
+                break
+        else:
+            cols.append({"x": (a0, a1), "m": {q}})
+    return [c["m"] for c in cols if len(c["m"]) >= min_cells]
+
+
+def _value_row_owners(blocks, idx, vcols):
+    """FIX-F9d: voi chuoi dong idx (1 cot ten), moi o gia tri cua cac cot gia tri (khac cot, cung khoang y cua
+    chuoi) thuoc ve DONG chong y nhieu nhat voi no. Tra {dong: tap o gia tri no so huu}."""
+    own = {}
+    if not vcols or not idx:
+        return own
+    xs0 = min(float(blocks[k]["bbox"][0]) for k in idx)
+    xs1 = max(float(blocks[k]["bbox"][2]) for k in idx)
+    for col in vcols:
+        for q in col:
+            a0, b0, a1, b1 = [float(v) for v in blocks[q]["bbox"][:4]]
+            if a0 < xs1 and a1 > xs0:
+                continue  # cung cot voi chuoi -> khong phai o cua cot ben
+            best, bo = None, 0.0
+            for k in idx:
+                y0, y1 = float(blocks[k]["bbox"][1]), float(blocks[k]["bbox"][3])
+                ov = min(y1, b1) - max(y0, b0)
+                if ov > bo:
+                    best, bo = k, ov
+            if best is not None:
+                own.setdefault(best, set()).add(q)
+    return own
+
+
+def _touching(blocks, k, qs):
+    """FIX-F9d: cac o gia tri trong qs cham (chong y > 0) dong k - o canh giua 2 dong cua 1 o -> khong cat."""
+    y0, y1 = float(blocks[k]["bbox"][1]), float(blocks[k]["bbox"][3])
+    return {q for q in qs if min(y1, float(blocks[q]["bbox"][3])) - max(y0, float(blocks[q]["bbox"][1])) > 0}
+
+
+def ocr_cell_groups(blocks, rules, exclude=(), max_lines=14):
+    """FIXEYE F3 (PC gate G2 trang 3, bang thuoc: chu 1 o bang xuong 2-6 dong OCR -> dich
+    TUNG DONG: "6-12 giờ/lần" -> "6-12 now..", "nấu chín" -> "nine", "Trẻ em" -> "Young I";
+    dong tin cay thap giu goc nua xoa): cac dong LIEN TIEP trong CUNG 1 O BANG (cung cap
+    duong ke doc trai/phai, khong co ke ngang giua, khoang cach dong <= 1 dong) -> 1 nhom,
+    dich ca o 1 lan. Tra list nhom (>= 2 dong). Dong khong nam giua 2 ke doc -> khong gop."""
+    if rules is None:
+        return []
+    ex = set(exclude)
+    cand = []
+    for i, b in enumerate(blocks):
+        t = (b.get("text") or "").strip()
+        if i in ex or not t or not b.get("bbox") or b.get("layout_protected") or b.get("figure_label"):
+            continue
+        sp = _cell_span(rules, b["bbox"])
+        # o bang that hep hon nua trang; khung/hop van ban rong ca trang -> de doan van xu ly
+        if sp is None or sp[1] - sp[0] < 4 or sp[1] - sp[0] > 0.5 * rules.shape[1]:
+            continue
+        cand.append((i, sp))
+    cand.sort(key=lambda c: (float(blocks[c[0]]["bbox"][1]), float(blocks[c[0]]["bbox"][0])))
+    chains = []  # [ [idx...], span ]
+    for i, sp in cand:
+        x0, y0, x1, y1 = blocks[i]["bbox"]
+        h = max(1.0, y1 - y0)
+        # chi xet chuoi CUNG O co dong cuoi GAN NHAT phia tren (khong nhay qua dong khac cua o)
+        same = [c for c in chains if abs(c[1][0] - sp[0]) <= 0.6 * h and abs(c[1][1] - sp[1]) <= 0.6 * h]
+        hit = None
+        if same:
+            c = max(same, key=lambda cc: float(blocks[cc[0][-1]]["bbox"][3]))
+            j = c[0][-1]
+            px0, py0, px1, py1 = blocks[j]["bbox"]
+            ph = max(1.0, py1 - py0)
+            hh = max(h, ph)
+            # hop OCR dong co dau tieng Viet / chu xuong chong nhau toi ~ 0.45 dong
+            if (len(c[0]) < max_lines
+                    and 0.4 <= h / ph <= 2.5  # dong cuoi o chi chu thap ("chín.") hop thap
+                    and -0.45 * hh <= y0 - py1 <= 1.0 * hh
+                    and y0 > py0
+                    and not _rule_between(rules, blocks[j]["bbox"], blocks[i]["bbox"])
+                    # FIX-F9b (a, F8 G2 p4 Bang VI.1: cot so 340/72/330/.../(chưa rõ) gop thanh 1 'o' -> dich
+                    # 1 lan, rai lai -> 80/88 sai hang, mat '(chưa rõ)'): 1 GIA TRI (so / so+don vi) luon la
+                    # 1 o rieng - khong bao gio gop voi dong tren/duoi.
+                    and not _cell_value_line(blocks[i]) and not _cell_value_line(blocks[j])):
+                hit = c
+        if hit is not None:
+            hit[0].append(i)
+            continue
+        chains.append([[i], sp])
+    # FIX-F9b (a, F8 G2 p4: 'Tiền thromboplastin (XI) huyết / tương / Yếu tố Hageman (XII) / Prekallicrein'
+    # gop thanh 1 o -> ten yeu to dinh nhau, gia tri lech hang): bang KHONG co ke ngang giua cac hang -> dong
+    # co 'ban cung hang' (khoi o cot khac, cung dai y) KHAC han ban cung hang cua cac dong tren trong chuoi,
+    # va cac ban do KHONG cung 1 o (chuoi) o cot ben -> la HANG MOI, cat chuoi tai do.
+    _cid = {}
+    for _n, c in enumerate(chains):
+        for k in c[0]:
+            _cid[k] = _n
+    _cid_of = lambda k: _cid.get(k, ("solo", k))  # noqa: E731
+    _vcols = _value_columns(blocks)  # FIX-F9d: mo hinh COT tu toa do x cua cac o gia tri
+    _rc = []
+    for c in chains:
+        idx = c[0]
+        if len(idx) < 2:
+            _rc.append(c)
+            continue
+        _own = _value_row_owners(blocks, idx, _vcols)
+        cur = [idx[0]]
+        pcur = set(_cell_row_partners(blocks, idx[0]))
+        for k in idx[1:]:
+            pk = set(_cell_row_partners(blocks, k))
+            _plast = set(_cell_row_partners(blocks, cur[-1])) if cur else set()
+            _new_row = (pk and pcur and any(_cell_value_line(blocks[q]) for q in pk)
+                        and not ({_cid_of(q) for q in pk} & {_cid_of(q) for q in pcur}))
+            # dong khong co ban cung hang nhung dong tren co GIA TRI cung hang va dong nay bat dau CHU HOA
+            # ('Calci (Ca++) (IV)' sau 'Yếu tố ổn định fibrin (XIII) | 320 | 1-2') -> hang moi; 'tương' (chu
+            # thuong, dong tiep cua o 'Tiền thromboplastin (XI) huyết') -> van cung o.
+            _new_row = _new_row or (not pk and any(_cell_value_line(blocks[q]) for q in _plast)
+                                    and (blocks[k].get("text") or "").strip()[:1].isupper())
+            # FIX-F9b (a, PC G2 p4 that: OCR that ve gia tri '80' lech nua dong so voi 'Yếu tố Hageman (XII)'
+            # (ty le chong y < 50% -> khong la 'ban cung hang') -> ca cot ten gop 1 o): gia tri cot ben chong y
+            # LONG (>= 15%) voi dong nay ma KHONG chong voi dong tren (hoac dong tren co, dong nay khong) +
+            # dong bat dau CHU HOA -> hang moi.
+            if not _new_row and cur and (blocks[k].get("text") or "").strip()[:1].isupper():
+                _lk, _lp = _loose_value_partners(blocks, k), _loose_value_partners(blocks, cur[-1])
+                _new_row = bool((_lk and not (_lk & _lp)) or (not _lk and _lp))
+            # FIX-F9d (cau truc bang, user 07:11 "hieu cach sach doc"): QUY TAC CHUNG - dong nay SO HUU 1 o gia
+            # tri cua 1 cot gia tri (cot >= 3 o so cung x) ma o do KHONG cham dong tren -> dong bat dau HANG MOI.
+            _new_row = _new_row or (cur and k in _own and not (_own[k] & _touching(blocks, cur[-1], _own[k])))
+            if _new_row:
+                _rc.append([cur, c[1]])
+                cur, pcur = [], set()
+            cur.append(k)
+            pcur |= pk
+        _rc.append([cur, c[1]])
+    chains = _rc
+    # khoang trong LON HON han khoang dong thuong cua chinh o do = DOAN MOI trong cung o (vd 2 thuoc
+    # Penicillin / Metronidazol) -> don vi rieng (don vi nho nhat: 1 doan loi khong keo ca o)
+    split = []
+    for c in chains:
+        idx = c[0]
+        if len(idx) < 3:
+            split.append(c)
+            continue
+        gaps = [float(blocks[b]["bbox"][1]) - float(blocks[a]["bbox"][3]) for a, b in zip(idx, idx[1:])]
+        hs = sorted(float(blocks[k]["bbox"][3]) - float(blocks[k]["bbox"][1]) for k in idx)
+        med_g = sorted(gaps)[len(gaps) // 2]
+        thr = med_g + 0.35 * hs[len(hs) // 2]
+        cur = [idx[0]]
+        for k, g in zip(idx[1:], gaps):
+            # FIX-F9b: hop OCR chong nhau (khoang am) lam nguong thap -> dong cuoi o 'mg/kg/ngày.' (chu thuong,
+            # cach 8 px) bi tach khoi o Ceftriaxon. Doan moi trong o = bat dau CHU HOA (ten thuoc) hoac cach xa that.
+            if g > thr and ((blocks[k].get("text") or "").strip()[:1].isupper() or g > 0.6 * hs[len(hs) // 2]):
+                split.append([cur, c[1]])
+                cur = []
+            cur.append(k)
+        split.append([cur, c[1]])
+    out = []
+    for c in split:
+        if len(c[0]) >= 2:
+            for k in c[0]:
+                blocks[k]["_cell_r_px"] = c[1][1]
+                blocks[k]["_cell_group"] = True
+            out.append(c[0])
+    return out
+
+
+_SCAN_HEADING_RE = re.compile(r"\s*(?:(?:\d{1,2}\.)+|[a-zđA-ZĐ]\.|[IVXLC]{1,5}\.)\s+\S")
+_SCAN_BULLET_RE = re.compile(r"\s*(?:[—–\-+•*▪●○■]\s|[a-zđ]\.\s|\d{1,2}[.)]\s)")
+
+
+def _col_right(blocks, cur, i):
+    """FIX-F9b (c): mep phai cot cua doan dang gop = x1 lon nhat cua cac dong CUNG LE TRAI (dong dau / dong
+    tren / dong dang xet, +-1.5 dong) trong +-6 dong quanh do. Dong tieu de/ban rong khac le khong tinh."""
+    px0, py0, px1, py1 = blocks[cur[-1]]["bbox"][:4]
+    hh = max(1.0, py1 - py0)
+    lefts = {float(blocks[cur[0]]["bbox"][0]), float(px0), float(blocks[i]["bbox"][0])}
+    r = float(px1)
+    near = []
+    for o in blocks:
+        bb = o.get("bbox")
+        if not bb or not (o.get("text") or "").strip():
+            continue
+        if abs(float(bb[1]) - float(py0)) > 10 * hh:
+            continue
+        if not any(abs(float(bb[0]) - L) <= 1.5 * hh for L in lefts):
+            continue
+        near.append((float(bb[2]) - float(bb[0]), float(bb[2])))
+    if not near:
+        return r
+    # FIX-F10 (2, REPLAY-F10 G2 p2 that: tieu de ngan 'c. Kiểm soát co giật và co cứng cơ' + 'Nguyên tắc:' gop 1
+    # doan): truoc day loc 'dong rong bat thuong' so voi be rong CAC DONG DANG GOP -> khi ca 2 dong deu ngan
+    # (tieu de, nhan) moi dong than that (rong 1650 px) bi loai, mep cot sup ve mep phai tieu de -> tieu de ngan
+    # trong nhu dong day -> gop. Nay so voi TRUNG VI be rong cac dong cung le trai quanh do (than doan cua cot),
+    # chi loai dong rong hon 1.6x trung vi (tieu de trai 2 cot).
+    ws = sorted(w for w, _x1 in near)
+    med = max(1.0, ws[len(ws) // 2])
+    for w, x1 in near:
+        if w > 1.6 * med:
+            continue  # dong rong bat thuong (tieu de 2 cot) - khong phai cot nay
+        r = max(r, x1)
+    return r
+
+
+def ocr_stacked_label_groups(blocks, exclude=()):
+    """FIX-F9b (b, F8 G5 p3 Hinh XVIII.1 that: nhan truc 'Tiêm' / 'lần 1' xep 2 dong dich RIENG -> 'Injection'
+    + 'unicorn 2'): 2 dong NGAN (<= 3 tu, khong ket thuc cau) xep chong sat nhau (khe <= 0.8 dong), tam ngang
+    lech < 0.5 be rong nho, cung co chu (+-35 %) -> 1 nhan dich ca cum. Moi dong vao toi da 1 cap (cap sat
+    nhat), khong noi chuoi dai."""
+    ex = set(exclude)
+    cand = []
+    for i, b in enumerate(blocks):
+        t = (b.get("text") or "").strip()
+        if i in ex or not t or not b.get("bbox") or b.get("layout_protected") or "|" in t:
+            continue
+        if len(t.split()) > 3 or re.search(r"[.!?:;]$", t) or not re.search(r"[^\W\d_]{2,}", t):
+            continue
+        cand.append(i)
+
+    def _pair(a, c):
+        ax0, ay0, ax1, ay1 = [float(v) for v in blocks[a]["bbox"][:4]]
+        cx0, cy0, cx1, cy1 = [float(v) for v in blocks[c]["bbox"][:4]]
+        ha, hc = max(1.0, ay1 - ay0), max(1.0, cy1 - cy0)
+        if not (0.65 <= hc / ha <= 1.55) or cy0 <= ay0:
+            return False
+        # dong duoi la PHAN TIEP cua cum (bat dau chu thuong: 'lần 1', 'membrane'); 2 hang bang ten rieng
+        # ('Nhóm A' / 'Nhóm B') bat dau chu hoa -> khong ghep
+        if not (blocks[c].get("text") or "").strip()[:1].islower():
+            return False
+        gap = cy0 - ay1
+        if not (-0.45 * max(ha, hc) <= gap <= 0.8 * max(ha, hc)):
+            return False
+        wmin = max(1.0, min(ax1 - ax0, cx1 - cx0))
+        return abs((ax0 + ax1) / 2 - (cx0 + cx1) / 2) < 0.5 * wmin + 0.25 * max(ha, hc)
+
+    pairs = [(a, c) for a in cand for c in cand if a != c and _pair(a, c)]
+    # ghep tham lam theo khe doc nho nhat (nhan 'Ngày' cua truc nam tren 'Tiêm' xa hon 'lần 4' -> khong ghep)
+    pairs.sort(key=lambda p: float(blocks[p[1]]["bbox"][1]) - float(blocks[p[0]]["bbox"][3]))
+    used, out = set(), []
+    for a, c in pairs:
+        if a in used or c in used:
+            continue
+        used.update((a, c))
+        out.append([a, c])
+    out.sort(key=lambda g: (float(blocks[g[0]]["bbox"][1]), float(blocks[g[0]]["bbox"][0])))
+    for g in out:
+        for k in g:
+            blocks[k]["_stacked_label"] = True
+    return out
+
+
 def ocr_prose_groups(blocks, exclude=(), max_lines=14, rules=None, cjk=False):
     """fix45 p3 (do that h6h9 medical_p: dich TUNG DONG cat cau giua nghia -
     "...Nếu" / "be given over 2 minutes" -> "được cho hơn 2 phút"): cac dong
@@ -4889,7 +6642,13 @@ def ocr_prose_groups(blocks, exclude=(), max_lines=14, rules=None, cjk=False):
             and "|" not in t
             and not is_number_only(t)
             and not _is_caps_title(t)
-            and _ocr_conf_ok(b)
+            # FIX-F9b (a, F8 G2 p5 Bang VI.2: '200.000 160 Hai chuỗi -8, 7s - B1' (OCR gop 3 o 1 hang) bi gop
+            # thanh DOAN -> rai lai -> hang D/P dinh nhau, so lech hang): dong bat dau bang >= 2 so = HANG BANG
+            and not _table_row_text(t)
+            # FIXEYE-5 (nhom 3/4, G5 p3 that: dong "giá kháng thê cao..." tin cay thap bi loai khoi doan ->
+            # doan cat doi o ngat dong, gui Google tung khuc -> "many sugars", dong do giu goc): dong chu
+            # that tin cay thap VAN thuoc doan (dich ca doan) - chi TO VANG DAM dong do.
+            and (_ocr_conf_ok(b) or _ocr_lowconf_joinable(b))
             # dong CUOI doan co the chi 1 tu ("receptors." - do that syn_twocol)
             and (_nw(t) >= 2 or (cont and len(t) >= 3 and (t[:1].islower() or cjk)))
         )
@@ -4907,11 +6666,37 @@ def ocr_prose_groups(blocks, exclude=(), max_lines=14, rules=None, cjk=False):
         # theo chu xuong/ngoac cua dong -> nguong 0.65-1.54.
         return (
             len(cur) < max_lines
-            and 0.65 <= h / ph <= 1.54
-            and -0.25 * hh <= gap <= 1.0 * hh
+            # FIXEYE-5: dong tiep theo bat dau chu THUONG (cau dang tiep: "lympho B.") -> hop thap hon nhieu
+            # vi khong co dau tren - nguong duoi 0.5
+            and (0.5 if (blocks[i].get("text") or "").strip()[:1].islower() else 0.65) <= h / ph <= 1.54
+            # FIXEYE-5 (nhom 4, G5 p3 that: hop OCR dong tieng Viet cao ~1.7x buoc dong vi dau chong
+            # -> 2 dong lien tiep chong nhau -36 px > 0.25*hh -> CA doan bi cat tung dong): dong duoi
+            # hop le khi day hop xuong >= 0.3*hh (dong moi that, khong phai cung dong) du hop chong nhau.
+            and (-0.25 * hh <= gap or (y1 - py1) >= 0.3 * hh) and gap <= 1.0 * hh
             and min(px1, x1) - max(px0, x0) > 0.5 * min(px1 - px0, x1 - x0)
-            and (abs(x0 - px0) <= 1.2 * hh or (first and 0 < px0 - x0 <= 4.0 * hh))
+            # FIXEYE-5: dong tren la dau muc thut le ("+ Tính gây dị ứng...", "* Lần vào...") -> dong duoi
+            # ve le trai van la cung muc (G5 p3: "dẫn đến bệnh lý quá mẫn typ I." bi tach rieng)
+            and (abs(x0 - px0) <= 1.2 * hh
+                 or ((first or re.match(r"\s*[+*•\-–]\s", blocks[cur[-1]].get("text") or ""))
+                     and 0 < px0 - x0 <= 4.0 * hh))
             and px1 >= x1 - 2.5 * hh  # dong tren chay het dong -> doan tiep
+            # FIX-F9b (c, F8 G2 p3: '— Điều chỉnh cân bằng nước...' (dong ngan, het muc) + 'Điều trị suy thận:...'
+            # + 'Lọc máu...' gop 1 doan -> gach dau dong lech): dong tren phai chay toi gan MEP PHAI COT (dong
+            # dai nhat cung le trai o gan do), khong chi dai hon dong duoi; dong duoi bat dau bang dau muc
+            # ('—', '-', '+', '•', 'a.', '1.') = MUC MOI, khong bao gio la dong tiep.
+            and px1 >= _col_right(blocks, cur, i) - 2.5 * hh
+            and not _SCAN_BULLET_RE.match((blocks[i].get("text") or ""))  # noqa: UP034
+            # FIX-F10 (2, REPLAY-F10 G2 p2 that): dong tren la TIEU DE DANH SO/CHU ('c. Kiểm soát...', '4.2. Điều
+            # trị...', 'II. ...') va dong duoi mo dau CHU HOA = than/muc moi -> khong bao gio gop (dong tren dang
+            # do dang ',', ';', '-' thi van la cau chay tiep).
+            and not (_SCAN_HEADING_RE.match((blocks[cur[-1]].get("text") or ""))  # noqa: UP034
+                     and len(cur) == 1
+                     and (blocks[i].get("text") or "").strip()[:1].isupper()
+                     and not re.search(r"[,;\-–]\s*$", (blocks[cur[-1]].get("text") or "")))
+            # het cau o cuoi dong tren + dong duoi bat dau CHU HOA = muc/cau moi (F8 G2 p3: '...nếu có chỉ định.' +
+            # 'Điều trị hỗ trợ và hồi sức' (tieu de c.) bi gop) - cat o ranh gioi CAU nen ban dich khong doi nghia
+            and not (re.search(r"[.!?…]\s*$", (blocks[cur[-1]].get("text") or ""))
+                     and (blocks[i].get("text") or "").strip()[:1].isupper())
             # dong tren phai la dong van xuoi DAI (o bang "Serum IgG" /
             # "CD4 count" xep doc cung le trai - do that interior_200)
             # fix45 p3c (do that real_book_scan300: cot hep 4 tu/dong "meet
@@ -4922,7 +6707,17 @@ def ocr_prose_groups(blocks, exclude=(), max_lines=14, rules=None, cjk=False):
                      and px1 - px0 >= 0.85 * max(blocks[k]["bbox"][2] - blocks[k]["bbox"][0] for k in cur)
                      and len(cur) >= 2))
             and not _rule_between(rules, blocks[cur[-1]]["bbox"], blocks[i]["bbox"])
+            and not _new_table_row(cur[-1], i)
         )
+
+    def _new_table_row(a, i):
+        # FIX-F9b (a, PC G2 p4 Bang VI.1 that: 'Kininogen cao phân tử (HMW)' / 'Yếu tố ổn định íibrin (XIII)' /
+        # 'Calci (Ca++) (IV)' gop 1 doan van -> dich lien, ve tran 3 hang): dong duoi bat dau CHU HOA va
+        # tap o GIA TRI cung hang (so o cot khac) khac dong tren = HANG BANG MOI.
+        if not (blocks[i].get("text") or "").strip()[:1].isupper():
+            return False
+        pa, pi = _loose_value_partners(blocks, a), _loose_value_partners(blocks, i)
+        return bool(pa or pi) and pa != pi
 
     # fix45 p3c (do that wintest syn_twocol: OCR tra dong 2 COT XEN KE theo y
     # - 0 cot trai, 1 cot phai, 2 cot trai... - nen dieu kien "dong lien ke
@@ -5004,7 +6799,9 @@ def _join_prose(texts):
     out = ""
     for t in texts:
         t = t.strip()
-        if out.endswith("-") and len(out) > 1 and out[-2].isalpha() and t[:1].islower():
+        if out.endswith("\xad"):  # FIX-F9: soft hyphen = ngat tu mem
+            out = out[:-1] + t
+        elif out.endswith("-") and len(out) > 1 and out[-2].isalpha() and t[:1].islower():
             out = out[:-1] + t
         elif out and t and _CJK_CHAR_RE.match(out[-1]) and _CJK_CHAR_RE.match(t[0]):
             out = out + t
@@ -5078,9 +6875,30 @@ def _layout_prose_groups(blocks, groups, translator, src, dst, glossary, special
             )
             continue
         tr = re.sub(r"\s+", " ", tr or "").strip()
+        _cellg = all(blocks[i].get("_cell_group") for i in g)
+
+        def _cell_keep(code):
+            # FIXEYE F3: o bang KHONG dat (trong / thieu glyph / khong vua o) -> GIU CA O goc +
+            # to vang; KHONG roi ve dich tung dong (chinh la loi manh vo "6-12 now..")
+            for i in g:
+                blocks[i]["_group_failed"] = code
+                # FIXEYE-5 (RC-PENDING): o giu goc vi thieu glyph / khong vua o = KET QUA CO DINH (thu lai cung
+                # ket qua) -> KHONG phai viec cho Google nang cap o nen (khong dem pending_blocks)
+                blocks[i]["_group_online_rejected"] = True
+            report["warnings"].append(
+                f"Trang {pno + 1} (scan): ô bảng {_block_ref(pno, g[0], 'scan')} ({len(g)} dòng) bản dịch không "
+                f"vừa ô ({code}) - giữ NGUYÊN CẢ Ô gốc, tô vàng để xem lại")
+
         if not tr or _missing_glyph_chars(font, tr):
+            if _cellg:
+                _cell_keep("E-GLYPH-01" if tr else "E-TR-02")
             continue
         r_px = max(blocks[i]["bbox"][2] for i in g)
+        if _cellg:
+            # chu dich duoc dung tron be ngang o (toi duong ke phai, tru le = le trai thuc te)
+            _rp = float(blocks[g[0]]["_cell_r_px"])
+            _h = sorted(blocks[i]["bbox"][3] - blocks[i]["bbox"][1] for i in g)[len(g) // 2]
+            r_px = max(r_px, _rp - max(4.0, 0.25 * _h))
         hs = sorted((blocks[i]["bbox"][3] - blocks[i]["bbox"][1]) * sy for i in g)
         # Hop OCR 1 dong ~ tu dinh chu hoa toi chan chu -> co chu goc ~ chieu cao
         # hop. Khong lon hon co goc (khong pha bo cuc), san = SHRINK_FLOOR.
@@ -5106,6 +6924,8 @@ def _layout_prose_groups(blocks, groups, translator, src, dst, glossary, special
                 break
             size = round(size - 0.25, 2)
         if fit is None:
+            if _cellg:
+                _cell_keep("E-FIT-01")
             continue
         plans.append({"g": g, "tr": tr, "size": size, "s_max": s_max, "fit": fit, "r_px": r_px, "geo": geo,
                       "font": font, "size0": size})
@@ -5151,6 +6971,24 @@ def _layout_prose_groups(blocks, groups, translator, src, dst, glossary, special
         report.setdefault("prose_plan", []).append(
             {"page": pno + 1, "lines": len(g), "s_max": round(p["s_max"], 2), "own": round(p["size0"], 2),
              "final": round(size, 2), "extra": len(extra or [])})
+        if len(g) >= 2 and all(by is None for by in bases):
+            # FIXEYE-5 (nhom 9, G5 p3: 2 dong dich de nhau): baseline tung dong uoc RIENG (do tu muc / dinh
+            # hop + ascender) - hop OCR tieng Viet cao lech -> 2 dong ke nhau chi cach 7 pt voi chu 12 pt.
+            # Khong tang dan du (< 1.08 x co) -> rai DEU giua baseline dong dau va dong cuoi.
+            try:
+                _asc = min(1.0, float(getattr(p["font"], "ascender", 0.9) or 0.9))
+                cand = []
+                for i in g:
+                    _x0, _y0, _x1, _y1 = blocks[i]["bbox"]
+                    _m = _src_baseline_px(blocks[i], img, rules) if img is not None else None
+                    cand.append(_m * sy if _m is not None else min(_y0 * sy + _asc * size, _y1 * sy))
+                if any(b2 - b1 < 1.08 * size for b1, b2 in zip(cand, cand[1:])):
+                    _pt = (cand[-1] - cand[0]) / (len(cand) - 1)
+                    if _pt >= 1.08 * size:
+                        bases = [cand[0] + k * _pt for k in range(len(g))]
+                        report["prose_rebased"] = report.get("prose_rebased", 0) + 1
+            except Exception:  # noqa: BLE001 - giu cach cu
+                pass
         for i, ln, by in zip(g, lines, bases):
             blocks[i]["_para_text"] = ln
             blocks[i]["_para_size"] = size
@@ -6167,6 +8005,18 @@ def _overlay_ocr_blocks(
     -> do vua -> dry-run -> MOI che dong -> viet that. Dong nao khong
     qua duoc buoc kiem tra thi giu nguyen dong goc (khong che)."""
     _in_group = {i for g in ocr_title_groups(blocks) for i in g}
+    _rt = set()
+    try:
+        _rows = ocr_row_anchored(blocks, exclude=_in_group)  # FIXEYE-3: muc luc / bang so -> tung dong
+        _rt = ocr_row_table(blocks, exclude=set(_in_group) | _rows, rules=opts.get("_page_rules"))
+        if _rt:  # FIXEYE-4 RC10: bang khong co cot so (ABO, ten bo the) -> tung dong
+            report["scan_table_lines"] = report.get("scan_table_lines", 0) + len(_rt)
+            _rows = set(_rows) | _rt
+    except Exception as e:  # noqa: BLE001
+        log_event("WARNING", "E-TR-01", f"Do dong theo hang loi: {type(e).__name__}: {e}")
+        _rows = set()
+    if _rows:
+        report["scan_row_lines"] = report.get("scan_row_lines", 0) + len(_rows)
     _prose = []
     # fix45 S2: ban goc Trung/Nhat (khong dau cach) -> ban dich co dau cach (vi,
     # en...) van gop doan theo KY TU (truoc day: dich tung dong, cau bi cat giua,
@@ -6175,13 +8025,60 @@ def _overlay_ocr_blocks(
     _cjk_src = _src_l.startswith(("zh", "zt", "ja"))
     if opts.get("ocr_para_group", True) and not rtl and not str(dst or "").lower().startswith(_NO_SPACE_DST) \
             and (_cjk_src or not _src_l.startswith(_NO_SPACE_DST + ("ko",))):
-        _prose = ocr_prose_groups(blocks, exclude=_in_group, rules=opts.get("_page_rules"), cjk=_cjk_src)
-    _in_prose = {i for g in _prose for i in g}
+        # FIXEYE F3: chu 1 O BANG xuong nhieu dong -> dich ca o 1 lan (khong dich manh tung dong).
+        # Gop o TRUOC doan van: doan van khong duoc cat ngang 1 o (dong dau o le ra ngoai nhom).
+        _cells = []
+        if opts.get("ocr_cell_group", True):
+            try:
+                _cells = ocr_cell_groups(blocks, opts.get("_page_rules"), exclude=set(_in_group) | _rows)
+            except Exception as e:  # noqa: BLE001 - khong gop duoc -> nhu cu
+                log_event("WARNING", "E-TR-01", f"Gop o bang scan loi: {type(e).__name__}: {e}")
+                _cells = []
+        _prose = ocr_prose_groups(blocks, exclude=set(_in_group) | _rows | {i for g in _cells for i in g},
+                                  rules=opts.get("_page_rules"), cjk=_cjk_src)
+        try:
+            # nhan truc hinh ('Tiêm' / 'lần 1') bi ocr_row_table coi la 'hang bang khong cot so' -> van xet
+            _stk = ocr_stacked_label_groups(blocks, exclude=set(_in_group) | (set(_rows) - set(_rt or ()))
+                                            | {i for g in _cells for i in g} | {i for g in _prose for i in g})
+            if _stk:
+                _rows = set(_rows) - {i for g in _stk for i in g}
+                _prose = list(_prose) + _stk
+                report["scan_stacked_labels"] = report.get("scan_stacked_labels", 0) + len(_stk)
+        except Exception as e:  # noqa: BLE001 - khong gop duoc -> tung dong nhu cu
+            log_event("WARNING", "E-TR-01", f"Gop nhan xep chong loi: {type(e).__name__}: {e}")
+        if _cells:
+            try:
+                # o co dong tin cay thap / dong so-only van gop (ca o 1 don vi); dong tin cay thap ->
+                # ca o giu goc + to vang (khong dich manh)
+                for _g in _cells:
+                    if not all(_ocr_conf_ok(blocks[i]) for i in _g):
+                        # FIXEYE-5 (nhom 2, G2 p3 / G5 p4 that: ca o giu goc vi 1 dong nghi ngo): o van
+                        # DICH ca o; DUNG dong tin cay thap duoc TO VANG DAM (khong giu goc ca o).
+                        for i in _g:
+                            if not _ocr_conf_ok(blocks[i]):
+                                blocks[i]["_cell_lowconf"] = True
+                        report["scan_cell_lowconf"] = report.get("scan_cell_lowconf", 0) + 1
+                _prose = list(_prose) + [g for g in _cells if not blocks[g[0]].get("_group_failed")]
+                _cell_kept = [g for g in _cells if blocks[g[0]].get("_group_failed")]
+                report["scan_cell_groups"] = report.get("scan_cell_groups", 0) + len(_cells)
+            except Exception as e:  # noqa: BLE001
+                log_event("WARNING", "E-TR-01", f"Gop o bang scan loi: {type(e).__name__}: {e}")
+                _cell_kept = []
+        else:
+            _cell_kept = []
+    else:
+        _cell_kept = []
+    for _g in _prose:  # FIXEYE-5 nhom 3/4: dong tin cay thap trong doan -> dich cung doan + to vang dam
+        for _i in _g:
+            if not _ocr_conf_ok(blocks[_i]):
+                blocks[_i]["_cell_lowconf"] = True
+    _in_prose = {i for g in _prose for i in g} | {i for g in _cell_kept for i in g}
     # FIXP (luat user 21:47/21:56): DON VI giu goc tren trang scan = nhom tieu de / doan van /
     # dong le (dung don vi dich). Ghi khung pt tung don vi cho chot cuoi trang; don vi nam
     # trong vung giu goc (opts["_dnh_keep"]) -> KHONG xoa, KHONG viet: giu nguyen anh goc
     # dung vung do, bao rieng tung doan, phan con lai van dich (ban dich da co duoc dung lai).
     _dnh_units = [list(g) for g in ocr_title_groups(blocks)] + [list(g) for g in _prose] + [
+        list(g) for g in _cell_kept] + [
         [li] for li in range(len(blocks)) if li not in _in_group and li not in _in_prose]
     _dnh_plan, _dnh_skip = [], {}
     _dnh_kr = [(fitz.Rect(r[:4]), (r[4] if len(r) > 4 else "overlap")) for r in (opts.get("_dnh_keep") or ())]
@@ -6265,6 +8162,9 @@ def _overlay_ocr_blocks(
         except Exception:  # noqa: BLE001
             _med_hdr = {}
     _deferred_text = []  # fix45 p3b: chu doan viet sau cung (tren moi mieng va)
+    _deferred_li = []  # FIX-F9b (C1/C2): dong OCR (li) cua tung muc _deferred_text (song song)
+    _drawn = {}  # FIX-F9b: li -> [(Rect chu DA VE that, chuoi da ve)] (to vang len chu da ve, kiem bat bien)
+    _trans_of = {}  # FIX-F9b (e): li -> ban dich da dung (so sanh giong goc khong dau)
     _outcome = {}  # fix45 p3c: ket qua tung dong (dem do phu dich theo trang)
     # fix45 S2b: nhom nhan cung hang -> CUNG font + CUNG co (min vua, san 70%)
     try:
@@ -6285,6 +8185,7 @@ def _overlay_ocr_blocks(
             _title_gid[i] = ("t", g[0], _sub)
     _lab_style = {}
     _label_defer = {}  # chi so trong _deferred_text -> (id_nhom, co_toi_da)
+    _cleaned_rects = []  # FIXEYE-5: vung dong DA xoa/ve (pt) - vung dong sau khong dan lai muc goc len do
     for li, b in enumerate(blocks):
         sref = _block_ref(pno, li, "scan")
         text = (b.get("text") or "").strip()
@@ -6318,7 +8219,7 @@ def _overlay_ocr_blocks(
                 _outcome[li] = "number"
             report["skipped_blocks"] += 1
             continue
-        if not _ocr_conf_ok(b):
+        if not _ocr_conf_ok(b) and not (b.get("_cell_lowconf") and li in pre_trans):
             report["skipped_blocks"] += 1
             report["failure_reasons"]["trang_scan_ocr_loi"] += 1
             # V-42: conf None/am khong duoc in thanh "(None)"/"(-5)" -
@@ -6418,6 +8319,14 @@ def _overlay_ocr_blocks(
             report["failure_reasons"]["loi_dich"] += 1
         is_fallback = failed
         x0, y0, x1, y1 = b["bbox"]
+        if not is_fallback:
+            try:
+                _x1t = _ink_tail_x1(img, (x0, y0, x1, y1), [o.get("bbox") for o in blocks if o is not b])
+                if _x1t > x1:
+                    x1 = _x1t
+                    report["ink_tail_ext"] = report.get("ink_tail_ext", 0) + 1
+            except Exception:  # noqa: BLE001 - khong do duoc -> khung OCR nhu cu
+                pass
         cover = fitz.Rect(x0 * sx - 2, y0 * sy - 2, x1 * sx + 2, y1 * sy + 2)
         # fix45 p3c (do that interior_200: "500-1500 /uL" -> "500-1500 / uL" chi
         # khac dau cach -> bi ve lai bang font khac giua cac o so giu anh goc):
@@ -6434,6 +8343,7 @@ def _overlay_ocr_blocks(
             report["translated_blocks" if _same else "skipped_blocks"] += 1
             if _same:
                 _outcome[li] = "same"
+                _trans_of[li] = trans
             if not _same:
                 # fix45 p3b: MOI dong giu tieng goc duoc liet ke (trang co dong
                 # nay = CHUA dich 100%)
@@ -6712,12 +8622,21 @@ def _overlay_ocr_blocks(
             _psize = float(b["_para_size"])
             _px1 = min(page.rect.x1 - 1, float(b.get("_para_x1") or x1) * sx + 2)
             _pcover = fitz.Rect(cover.x0, cover.y0, max(cover.x1, _px1), cover.y1)
+            # FIXEYE-5 (bo cuc, G2 v3 tr.3 that: hop OCR 2 dong ke nhau chong doc 1563 < 1582 px; dong tren che
+            # 1 mau, anh va dong duoi (lay tu anh GOC) dan lai chan chu goc "...và thông" len vung da xoa ->
+            # chu goc mo duoi chu dich). Vung dong sau bat dau DUOI vung dong truoc da xoa.
+            # -> vung chung voi dong truoc: XOA ca net chu goc o do (mat na theo khung hop nhat).
+            _mbb = fitz.Rect(x0, y0, x1, y1)
+            for _cr in _cleaned_rects:
+                _ov = fitz.Rect(_cr) & _pcover
+                if not _ov.is_empty and _ov.width > 1 and _ov.height > 1:
+                    _mbb |= fitz.Rect(_ov.x0 / sx, _ov.y0 / sy, _ov.x1 / sx, _ov.y1 / sy)
             _patch = None
             if opts.get("ocr_inpaint", True):
                 from .ocr_inpaint import clean_line_patch
 
                 _patch = clean_line_patch(
-                    img, (x0, y0, x1, y1),
+                    img, (_mbb.x0, _mbb.y0, _mbb.x1, _mbb.y1),
                     (_pcover.x0 / sx, _pcover.y0 / sy, _pcover.x1 / sx, _pcover.y1 / sy),
                     protect=opts.get("_page_rules"),
                 )
@@ -6742,6 +8661,7 @@ def _overlay_ocr_blocks(
             else:
                 bg = _sample_bg_color(img, (x0 - 2, y0 - 2, x1 + 2, y1 + 2))
                 page.draw_rect(_pcover, color=bg, fill=bg, overlay=True)
+            _cleaned_rects.append(fitz.Rect(_pcover))
             if trans.strip():
                 _asc = float(getattr(_pfont, "ascender", 0.9) or 0.9)
                 _base_y = y0 * sy + min(_asc, 1.0) * _psize
@@ -6799,12 +8719,15 @@ def _overlay_ocr_blocks(
             if trans.strip():
                 _deferred_text.append((fitz.Point(_tx0, _base_y), trans, _psize, _pspec,
                                        _pcol, bool(b.get("_tbl_cell"))))
+                _deferred_li.append(li)
             for _et, _ex, _ey in b.get("_para_extra") or ():
                 # dong THEM vao khoang trang that ben duoi doan (_fit_prose):
                 # vung do da kiem trang muc tren anh goc -> khong can va
                 _deferred_text.append((fitz.Point(_ex, _ey), _et, _psize, _pspec, _pcol, False))
+                _deferred_li.append(li)
             report["translated_blocks"] += 1
             _outcome[li] = "translated"
+            _trans_of[li] = trans
             continue
         # fix45 p3: o bang da tach (app/scan_rules) - ban dich duoc dung cho
         # trong ben phai trong CUNG o (khong lan sang o ke ben / duong ke doc).
@@ -6963,7 +8886,7 @@ def _overlay_ocr_blocks(
             # B-02/B-11: dung font theo script cua dong goc (helv lam
             # mat dau tieng Viet) va mau tuong phan voi nen.
             _rspec = resolve_font(_script_lang_of_text(text), False)
-            page.insert_textbox(
+            _rc2 = page.insert_textbox(
                 fitz.Rect(cover.x0, cover.y0 - 1, cover.x1, cover.y0 - 1 + cover.height + 2),
                 text,
                 fontsize=base,
@@ -6972,6 +8895,26 @@ def _overlay_ocr_blocks(
                 color=_tcol,
                 lineheight=_leading_for(src, base),
             )
+            if _rc2 < 0:
+                # FIXEYE-5 (du chu, user 18:54): dong goc cung khong viet lai vua -> dan lai DUNG anh goc vung
+                # do (truoc day: nen da bi xoa, insert loi im lang -> mat chu tren trang).
+                try:
+                    import io as _io
+
+                    _bx = img.crop((int(max(0, x0 - 2)), int(max(0, y0 - 2)),
+                                    int(min(img.size[0], x1 + 2)), int(min(img.size[1], y1 + 2))))
+                    _bio = _io.BytesIO()
+                    _bx.convert("RGB").save(_bio, format="PNG")
+                    page.insert_image(fitz.Rect((x0 - 2) * sx, (y0 - 2) * sy, (x1 + 2) * sx, (y1 + 2) * sy),
+                                      stream=_bio.getvalue(), overlay=True)
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                _flag_add(report, pno, (x0 * sx, y0 * sy, x1 * sx, y1 * sy), "kept")
+            except Exception as _e_sw:  # noqa: BLE001
+                log_event("WARNING", "E-LAY-01", f"FIX-F9d: TO VANG dong giu goc loi (khong im lang): {type(_e_sw).__name__}: {_e_sw}")
+                _flag_failed(report, pno, "TO VANG dong giu goc", _e_sw)  # FIX-F9d: khong to vang duoc -> bao user ro trang nao
+                pass
             report["warnings"].append(
                 f"Trang {pno + 1} (scan): viết bản dịch thất bại - đã khôi phục dòng gốc: {sref}"
             )
@@ -6980,6 +8923,12 @@ def _overlay_ocr_blocks(
         if not is_fallback:
             report["translated_blocks"] += 1
             _outcome[li] = "translated"
+            _trans_of[li] = trans
+            try:  # FIX-F9b: vung chu da ve that (textbox: phan tren khung da dung)
+                _ry1 = rect.y1 - max(0.0, float(rc)) if rc >= 0 else rect.y1
+                _drawn.setdefault(li, []).append((fitz.Rect(rect.x0, rect.y0, rect.x1, max(rect.y0 + 1, _ry1)), trans))
+            except Exception:  # noqa: BLE001
+                pass
     # fix45 p3b (do that interior_200: o bang 6.8 / 8.0 / 9.75pt lan lon): CUNG
     # 1 BANG -> CUNG CO CHU = co nho nhat ma moi o vua (thu nho chu tai cung
     # baseline luon an toan: hep hon, khong cham ke). O nao can < 75% co
@@ -7020,14 +8969,101 @@ def _overlay_ocr_blocks(
                 f"cỡ chung {_u:.1f} pt của nhóm nhãn để không đè hình"
             )
         report.setdefault("label_group_sizes", []).append(round(_u, 2))
-    for _pt, _tx, _fs, _sp, _col, _ in _deferred_text:
+    _fcache = {}
+    for _di, (_pt, _tx, _fs, _sp, _col, _) in enumerate(_deferred_text):
         page.insert_text(_pt, _tx, fontsize=_fs, fontname=_sp["fontname"], fontfile=_sp["fontfile"], color=_col)
+        try:  # FIX-F9b (C2): khung chu VUA VE (to vang dung chu da ve, khong theo khung dong goc)
+            _fk = (_sp.get("fontfile"), _sp.get("fontname"))
+            if _fk not in _fcache:
+                _fcache[_fk] = fitz.Font(fontfile=_sp["fontfile"]) if _sp.get("fontfile") else fitz.Font(_sp["fontname"])
+            _fo = _fcache[_fk]
+            _wd = float(_fo.text_length(_tx, fontsize=_fs))
+            _asc = float(getattr(_fo, "ascender", 0.9) or 0.9)
+            _dsc = float(getattr(_fo, "descender", -0.25) or -0.25)
+            _drawn.setdefault(_deferred_li[_di], []).append(
+                (fitz.Rect(_pt.x, _pt.y - _asc * _fs, _pt.x + _wd, _pt.y - _dsc * _fs), _tx))
+        except Exception:  # noqa: BLE001 - chi la du lieu to vang / kiem bat bien
+            pass
     # fix45 p3c: DO PHU DICH THEO TRANG - moi dong OCR co chu: da dich / giong
     # goc (ten rieng, so) / chi so / vung bao ve (hinh, cong thuc) / GIU TIENG
     # GOC. Trang co dong giu tieng goc (ke ca dong tin cay thap, khong vua
     # khung, thieu glyph) hoac chu trong hinh chua dich = CHUA 100%.
     _kept_lines, _prot_lines, _junk_lines = [], [], []
     _cnt = {"translated": 0, "same": 0, "number": 0}
+    # FIXEYE F2: chu OCR tin cay thap (cung danh sach to vang o tab Hieu chinh) -> danh dau
+    # dong tuong ung ngay tren file: co so/don vi -> to vang; chu thuong -> gach song.
+    _low_set = set(opts.get("_low_words") or ())
+    _lone_txt = report.get("_lone_txt") or {}
+    _lone_li = set()
+    if _lone_txt:
+        try:  # tieu de / doan xuong 2 dong ("Phân tử" / "lượng"): ca nhom duoc dich 1 lan
+            for _g in [list(g) for g in ocr_title_groups(blocks)] + [list(g) for g in _prose]:
+                _j = " ".join(" ".join((blocks[i].get("text") or "").split()) for i in _g)
+                if " ".join(_j.split()) in _lone_txt:
+                    _lone_li.update(_g)
+        except Exception:  # noqa: BLE001
+            _lone_li = set()
+
+    _grp_of = {}
+    try:
+        for _g in [list(g) for g in ocr_title_groups(blocks)] + [list(g) for g in _prose]:
+            for _i in _g:
+                _grp_of.setdefault(_i, _g)
+    except Exception:  # noqa: BLE001
+        _grp_of = {}
+
+    def _fl_line(_b, why, style="hl", words=None):
+        try:
+            report.setdefault("_flag_lines", []).append((pno, str(_b.get("text") or ""), why))
+        except Exception:  # noqa: BLE001 - chi la du lieu do / chan doan
+            pass
+        try:
+            _li0 = next((k for k, bb in enumerate(blocks) if bb is _b), None)
+            _rs = _flag_drawn_rects(blocks, _li0, _grp_of.get(_li0), _drawn, words) if _li0 is not None else []
+            if _rs:
+                # FIX-F9b (C2, F8 Xaegleria 14 % / Iibrin vang tren nen trong / G2 p3 'sepsis' sai dong):
+                # to vang len CHU DICH DA VE cua dong (doan: dong dich cung vi tri tuong doi + dong chua
+                # nguyen tu goc), khong theo khung dong goc (sau dan lai doan chu da doi cho).
+                for _r in _rs:
+                    _flag_add(report, pno, tuple(_r), why, style)
+                return
+        except Exception as _e:  # noqa: BLE001
+            log_event("WARNING", "E-LAY-01", f"Trang {pno + 1}: to vang theo chu da ve loi: {type(_e).__name__}: {_e}")
+        try:
+            _x0, _y0, _x1, _y1 = _b["bbox"][:4]
+            _flag_add(report, pno, (_x0 * sx, _y0 * sy, _x1 * sx, _y1 * sy), why, style)
+        except Exception as _e_sw:  # noqa: BLE001
+            log_event("WARNING", "E-LAY-01", f"FIX-F9d: TO VANG dong scan loi (khong im lang): {type(_e_sw).__name__}: {_e_sw}")
+            _flag_failed(report, pno, "TO VANG dong scan", _e_sw)  # FIX-F9d: khong to vang duoc -> bao user ro trang nao
+            pass
+
+    # FIX-F9b (e, F8 G2 p9 'Hen', 'DTĨB'->'DTIB'): ban dich GIONG goc (bo dau, khong phan biet hoa) tren
+    # duong SCAN -> chua dich: giong het nhung co tu that, hoac chi khac DAU (bo dau = da doi chu) -> to vang.
+    _same_hit = set()
+    try:
+        _seen_g = set()
+        for _li, _b in enumerate(blocks):
+            if _outcome.get(_li) not in ("same", "translated") or _li not in _trans_of:
+                continue
+            _g = _grp_of.get(_li)
+            if _g and len(_g) > 1:
+                if id(_g) in _seen_g:
+                    continue
+                _seen_g.add(id(_g))
+                if not all(_i in _trans_of for _i in _g):
+                    continue
+                _st = " ".join((blocks[_i].get("text") or "").strip() for _i in _g)
+                _tt = " ".join(str(_trans_of[_i] or "") for _i in _g)
+                _mem = list(_g)
+            else:
+                _st, _tt, _mem = (_b.get("text") or "").strip(), str(_trans_of[_li] or ""), [_li]
+            if _scan_same_untranslated(_st, _tt, src, dst):
+                _same_hit.update(_mem)
+        if _same_hit:
+            report["scan_same_flagged"] = report.get("scan_same_flagged", 0) + len(_same_hit)
+    except Exception as _e:  # noqa: BLE001
+        log_event("WARNING", "E-LAY-01", f"Trang {pno + 1}: kiem ban dich giong goc loi: {type(_e).__name__}: {_e}")
+
     for _li, _b in enumerate(blocks):
         _t = (_b.get("text") or "").strip()
         if not _t:
@@ -7037,6 +9073,68 @@ def _overlay_ocr_blocks(
             # o so lieu + don vi ("500-1500 /uL", do that interior_300: tin cay
             # 46 -> giu anh goc): khong co gi de dich -> tinh la so lieu
             _o = "number"
+        if _o == "translated" and (" ".join(_t.split()) in _lone_txt or _li in _lone_li):
+            _fl_line(_b, "lone")  # FIXEYE-3: tieu de / nhan ngan dich thieu ngu canh
+        if _li in _same_hit:
+            _fl_line(_b, "kept")  # FIX-F9b (e): ban dich = goc (bo dau) -> chua dich, to vang dam
+        _tone_hit = _o in _cnt and any(_w.get("tone_ctx") or _w.get("tone_medical") or _w.get("tone_suggest")
+                                       or _w.get("flag_noguess")  # FIX-F9 NOGUESS: lop nghi ngo khong sua -> luon vang dam
+                                       for _w in (_b.get("words") or ()))
+        if _tone_hit:
+            # FIXEYE-4 RC3/cause 4: tu OCR co the sai DAU THANH (tu co that: "bồ thể", "Da dày" ~ "Dạ dày")
+            # -> TO VANG DAM ca dong, KHONG phu thuoc do tin cay (OCR chi danh dau, khong sua chu).
+            _fl_line(_b, "ocr_tone", words=[_w.get("text") for _w in (_b.get("words") or ())
+                                            if _w.get("tone_ctx") or _w.get("tone_medical") or _w.get("tone_suggest")
+                                            or _w.get("flag_noguess")])
+        if _o in _cnt and not _tone_hit and _cell_name_doubt(_t):
+            # FIXEYE-5 (nhom 10, G5 p2/p4 that: "Bα"->"Bơ" -> "Avocado cells", "MC₁"->"MC:", T_H->"Tn"): chu Hy
+            # Lap / chi so duoi canh ten te bao OCR hay doc nham -> TO VANG DAM dong (OCR chi danh dau).
+            _fl_line(_b, "ocr_low")
+            report["cell_name_doubt"] = report.get("cell_name_doubt", 0) + 1
+        if _o in _cnt and str(src or "").lower().startswith("vi") and _vi_script_anomaly(_t):
+            # FIX-F9b (F8 G2 p5 Bang VI.2 that: 'α' doc thanh 'œ' -> 'Two chains -2, 6s - œ' khong vang): ky tu
+            # Latin KHONG co trong tieng Viet tren trang tieng Viet = OCR doc nham (chu Hy Lap) -> TO VANG DAM.
+            # FIX-F9d: 1 luat chung _vi_script_anomaly (gom ca beta/gamma doc thanh 'B'/'y' dung 1 minh, G2 p5).
+            _fl_line(_b, "ocr_low")
+            report["greek_confusable"] = report.get("greek_confusable", 0) + 1
+        _cell_low = _o in _cnt and bool(_b.get("_cell_lowconf")) and not _tone_hit
+        if _cell_low:
+            # FIXEYE-5 (nhom 2): dong tin cay thap trong o da dich -> TO VANG DAM dong do
+            _fl_line(_b, "ocr_low")
+        if _o in _cnt and _low_set and not _tone_hit and not _cell_low:
+            def _wlow(_w):
+                # danh sach to vang so theo CHU; tu cung chu o cho khac doc chac (>= 90) khong phai
+                # tu bi vang -> bo qua (tru tu co so: lieu/so luon danh dau cho an toan)
+                _tt = str(_w.get("text") or "")
+                if _tt not in _low_set:
+                    return False
+                try:
+                    _c = float(_w.get("conf"))
+                except (TypeError, ValueError):
+                    return True
+                if _c != _c or bool(re.search(r"\d", _tt)):
+                    return _c != _c or _c < 90  # Q90: so/lieu luon danh dau khi chua chac
+                if _c >= 90:
+                    return False
+                return _ocr_word_doubt(_w, _tt, _c)
+
+            _bw = list(_b.get("words") or ())
+            _lw = [str(_w.get("text") or "") for _w in _bw if _wlow(_w)]
+            if not _lw:
+                # FIXEYE-3: tu vang doc ra la tu co that nhung DOI DAU THANH thanh thuat ngu y khoa
+                # cung hang ("Chồng A" <-> "chống A" -> dich "Husband A") -> van danh dau.
+                _lw = [str(_w.get("text") or "") for _k, _w in enumerate(_bw)
+                       if str(_w.get("text") or "") in _low_set and _term_confusable(_bw, _k)]
+            if _lw:
+                if any(re.search(r"\d", _w) for _w in _lw):
+                    _fl_line(_b, "ocr_num", words=_lw)
+                elif any(_w.get("tone_ctx") or _w.get("tone_medical") for _w in _bw):
+                    # FIXEYE-4: OCR co the doc sai dau thanh tu co that ("bồ thể", "hộ ABO") -> TO VANG
+                    # dam (khong chi gach song - FULLREAD: 26 loi MAJOR chi co gach song).
+                    _fl_line(_b, "ocr_tone", words=_lw)
+                else:
+                    # FIXEYE-5 (nhom 10): moi nghi ngo OCR -> TO VANG DAM (truoc: gach song, user bo sot)
+                    _fl_line(_b, "ocr_low", words=_lw)
         if _o in _cnt:
             _cnt[_o] += 1
         elif _o == "protected":
@@ -7049,8 +9147,34 @@ def _overlay_ocr_blocks(
                 _cnt["number"] += 1
             elif _b.get("layout_protected") != "formula":
                 _prot_lines.append(_t)
+                _fl_line(_b, "figure")
+        elif _lone_noise_glyph(_t, _b.get("conf")):
+            # FIX-F9b: 1 ky tu le tin cay rat thap (< 45) dung RIENG (vd 'Ý' doc tu net cong do thi G5 p3) = net
+            # ve doc nham: giu nguyen anh goc, VAN to vang (nghi ngo), liet ke la 'figure_junk' (khong bao nham
+            # 'dong CHUA DICH').
+            _junk_lines.append(_t)
+            _fl_line(_b, "kept")
         else:
             _kept_lines.append(_t)
+            _fl_line(_b, "kept")
+    try:  # FIX-F9b (C1): du lieu cho chot bat bien cuoi trang (_inv_check_page)
+        _inv = []
+        for _li, _b in enumerate(blocks):
+            if _li not in _trans_of or _outcome.get(_li) != "translated":
+                continue
+            _g = _grp_of.get(_li)
+            _bx = _b["bbox"]
+            _reg = fitz.Rect(_bx[0] * sx, _bx[1] * sy, _bx[2] * sx, _bx[3] * sy)
+            if _b.get("cell_room_x1"):
+                _reg.x1 = max(_reg.x1, float(_b["cell_room_x1"]) * sx)
+            _inv.append({"id": _block_ref(pno, _li, "scan"), "trans": str(_trans_of[_li] or ""),
+                         "drawn": [r for r, _t in _drawn.get(_li, ())],
+                         "drawn_text": " ".join(_t for _r, _t in _drawn.get(_li, ())),
+                         "region": tuple(_reg), "cell": bool(_b.get("_tbl_cell") or _b.get("cell_split")),
+                         "group": (_g[0] if _g and len(_g) > 1 else None)})
+        report.setdefault("_inv", {})[pno] = _inv
+    except Exception as _e:  # noqa: BLE001
+        log_event("WARNING", "E-LAY-01", f"Trang {pno + 1}: ghi du lieu kiem bat bien loi: {type(_e).__name__}: {_e}")
     # FIXP: vung hinh/cong thuc duoc bao ve (toa do pt) -> chot cuoi trang kiem pixel
     # khong bi viet de (pdf_translate._dnh_page_gate -> output_audit E-PROTECTED).
     try:
@@ -7077,6 +9201,13 @@ def _overlay_ocr_blocks(
         # vung da co tu ocr_engine (ocr_region_failed, vi/en/fr)
         _pc[pno + 1]["ocr_failed_regions"] = _nfr
         _pc[pno + 1]["complete"] = False
+        try:  # FIXEYE F2: vung OCR hong giu anh goc -> danh dau tren file
+            for _r in _ocr_failed_rects_pt(opts, sx, sy, page.rect.width, page.rect.height, margin=0.0):
+                _flag_add(report, pno, tuple(_r), "kept")
+        except Exception as _e_sw:  # noqa: BLE001
+            log_event("WARNING", "E-LAY-01", f"FIX-F9d: TO VANG vung OCR hong loi (khong im lang): {type(_e_sw).__name__}: {_e_sw}")
+            _flag_failed(report, pno, "TO VANG vung OCR hong", _e_sw)  # FIX-F9d: khong to vang duoc -> bao user ro trang nao
+            pass
         _fl = report.setdefault("ocr_failed_regions", [])
         for _r in opts.get("_ocr_failed_regions") or ():
             _e = {"page": pno + 1, "column": _r.get("column") if isinstance(_r, dict) else None,
@@ -7196,6 +9327,24 @@ def _centered_line(blocks, b, page_w):
         return False
     except Exception:  # noqa: BLE001
         return False
+
+
+def _lone_noise_glyph(text, conf):
+    """Dong OCR KHONG CO CHU THAT (tin cay < 45 va khong manh nao co >= 2 chu cai lien nhau, khong phai so).
+    FIX-F9d (goc re, ROOTCAUSE.md muc 5): 'Ý' tren G5 p3 la NET CONG DO THI. Nguyen nhan that: vung hinh chi
+    duoc bao ve khi co mo hinh bo cuc (DocLayout) - harness/replay chay KHONG co mo hinh (F8: thu muc nguon
+    khong co layout_models/, replay: ocr_layout_model=False) nen net ve thanh 'dong chu', khong dich duoc
+    (tin cay thap) -> roi vao nhanh 'giu goc / CHUA DICH'. Ban phat hanh CO mo hinh (spec gom
+    _internal/layout_models). Day la luat CHUNG cho duong du phong khong co mo hinh (moi dong khong co chu that,
+    khong rieng 1 ky tu): giu anh goc + TO VANG + liet ke 'figure_junk' (khong bao nham 'dong CHUA DICH')."""
+    try:
+        c = float(conf)
+    except (TypeError, ValueError):
+        return False
+    t = (text or "").strip()
+    if c >= 45 or not t or is_number_only(t):
+        return False
+    return not re.search(r"[^\W\d_]{2,}", t)
 
 
 def _ocr_figure_junk(text, conf):
@@ -7340,6 +9489,503 @@ def _dnh_restore_all(report, snap, pno):
     (report.get("page_coverage") or {}).pop(pno + 1, None)
     (report.get("inpainted_by_page") or {}).pop(pno, None)
     (report.get("_dnh_plan") or {}).pop(pno, None)
+    (report.get("_flag_marks") or {}).pop(pno, None)  # FIXEYE F2: dich lai trang -> danh dau lam lai
+
+
+# FIXEYE F2 (EYEBALL 2026-12-01: 0 vet vang trong file xuat du app dem 987 tu tin cay thap / 13
+# dong giu goc): cho nao app GIU GOC / CAN XEM LAI phai THAY duoc ngay trong file PDF nguoi dung
+# mo. Dung chu thich chuan cua PDF (highlight / gach song) - KHONG ve de len chu (chu van doc
+# duoc), nguoi dung xoa duoc trong trinh doc PDF, kem ghi chu ly do. Ghi theo trang; dich lai
+# trang (chot do-no-harm) -> danh sach cua trang do lam lai tu dau.
+_FLAG_NOTES = {
+    "kept": "SachDich: giữ nguyên bản gốc (chưa dịch) - cần xem lại",
+    "review": "SachDich: bản dịch cần kiểm tra (ký hiệu / số khác bản gốc)",
+    "num": "SachDich: số/liều trong bản dịch cần kiểm tra lại",
+    "ocr_num": "SachDich: OCR không chắc chắn ở số/đơn vị - đối chiếu bản gốc",
+    "ocr_low": "SachDich: OCR không chắc chắn ở vài chữ của dòng này - đối chiếu bản gốc",
+    "figure": "SachDich: chữ trong hình giữ nguyên (không dịch để không phá hình)",
+    "page": "SachDich: trang này giữ nguyên bản gốc (bản dịch sẽ làm hỏng bố cục)",
+    "lone": "SachDich: cụm chữ ngắn đứng riêng (tiêu đề / nhãn) - dịch thiếu ngữ cảnh, cần kiểm tra lại",
+    "term": "SachDich: thuật ngữ chuyên ngành có thể bị dịch sai nghĩa - đối chiếu bản gốc",
+    "budget": "SachDich: trang này đọc OCR quá lâu - đã dừng các lượt đọc lại thêm; đối chiếu cả trang với bản gốc",
+    "inv": "SachDich: bản dịch có thể thiếu chữ / lệch khung - đối chiếu bản gốc",
+    "ocr_tone": "SachDich: OCR có thể đọc sai dấu ở chữ này (đã sửa theo thuật ngữ / ngữ cảnh) - đối chiếu bản gốc",
+}
+
+
+def _flag_failed(report, pno, what, err):
+    """FIX-F9d (item 4, user: moi loi tren duong xuat phai log + vang): buoc TO VANG chinh no loi -> khong the
+    vang -> ghi canh bao RO cho user (trang nao, can xem lai) + dem; khong bao gio im lang."""
+    try:
+        report.setdefault("flag_failures", []).append({"page": pno + 1, "what": what, "error": f"{type(err).__name__}: {err}"})
+        report.setdefault("warnings", []).append(
+            f"Trang {pno + 1}: không tô vàng được 1 chỗ cần xem lại ({what}) - hãy kiểm tra trang này bằng mắt")
+    except Exception as e2:  # noqa: BLE001
+        log_event("ERROR", "E-LAY-01", f"FIX-F9d: ghi canh bao to vang loi: {type(e2).__name__}: {e2}")
+
+
+def _flag_add(report, pno, rect, why, style="hl"):
+    """Ghi 1 cho can danh dau (toa do pt cua trang dich, he toa do get_text)."""
+    try:
+        r = fitz.Rect(rect[:4])
+    except Exception:  # noqa: BLE001
+        return
+    if r.is_empty or r.is_infinite or r.width < 0.5 or r.height < 0.5:
+        return
+    marks = report.setdefault("_flag_marks", {}).setdefault(pno, [])
+    key = (round(r.x0, 1), round(r.y0, 1), round(r.x1, 1), round(r.y1, 1), why)
+    if any(m[3] == key for m in marks):
+        return
+    marks.append((r, why, style, key))
+
+
+def _flag_where_to_marks(report, pno):
+    """FIXEYE F2: doan 'can kiem tra' / so lech (ghi theo 'Trang N: <ma khoi>') -> khung khoi."""
+    fw = report.get("_flag_where")
+    if not fw:
+        return
+    bb = (report.get("_flag_bb") or {}).get(pno) or {}
+    pre = f"Trang {pno + 1}: "
+    rest = []
+    for where, why in fw:
+        if not where.startswith(pre):
+            rest.append((where, why))
+            continue
+        ref = where[len(pre):]
+        if ref.startswith("ô bảng "):
+            ref = ref[len("ô bảng "):]
+        if ref in bb:
+            _flag_add(report, pno, bb[ref], why)
+    report["_flag_where"] = rest
+
+
+def _flag_reset(report, pno):
+    report.setdefault("_flag_marks", {})[pno] = []
+
+
+def _apply_flag_marks(page, report, pno):
+    """Ve cac danh dau cua trang pno len trang dich (sau chot do-no-harm). Loi -> bo qua
+    (khong bao gio lam hong trang), dem so danh dau that vao report['flag_marks']."""
+    marks = (report.get("_flag_marks") or {}).get(pno) or []
+    n = 0
+    _pw = None
+    for r, why, style, _k in marks:
+        try:
+            if style != "page":
+                if _pw is None:
+                    try:
+                        _pw = page.get_text("words")
+                    except Exception:  # noqa: BLE001
+                        _pw = []
+                _q = _flag_line_rects(_pw, r)
+                if _q:
+                    r = _q if len(_q) > 1 else _q[0]
+            if style == "page":
+                a = page.add_text_annot(fitz.Point(page.rect.x0 + 6, page.rect.y0 + 6), _FLAG_NOTES.get(why, why))
+                a.set_colors(stroke=(1, 0.8, 0))
+            elif style == "sq":
+                a = page.add_squiggly_annot(r)
+                a.set_colors(stroke=(0.95, 0.6, 0.0))
+            elif _flag_dark_bg(page, r):
+                # FIXEYE-4: chu trang tren thanh mau (nhan hinh, tieu de bang): to vang dang Multiply lam
+                # mat chu (test_fixeye_white_title: do tuong phan 0.013) -> KHUNG vang dam, khong to nen.
+                a = page.add_rect_annot(r if not isinstance(r, list) else _rect_union(r))
+                a.set_colors(stroke=(1, 0.85, 0.0))
+                a.set_border(width=1.5)
+            else:
+                a = page.add_highlight_annot(r)
+                a.set_colors(stroke=(1, 0.92, 0.0))
+            a.set_info(title="SachDich Pro", content=_FLAG_NOTES.get(why, why))
+            a.update()
+            n += 1
+        except Exception:  # noqa: BLE001 - danh dau chi la phu tro
+            continue
+    if n:
+        report["flag_marks"] = int(report.get("flag_marks", 0) or 0) + n
+        fp = report.setdefault("flag_pages", [])
+        if pno + 1 not in fp:
+            fp.append(pno + 1)
+    return n
+
+
+def _rect_union(rs):
+    u = fitz.Rect(rs[0])
+    for x in rs[1:]:
+        u |= fitz.Rect(x)
+    return u
+
+
+def _flag_dark_bg(page, r):
+    """Nen duoi khung danh dau toi (do sang trung vi < 0.55) -> True."""
+    try:
+        R = _rect_union(r) if isinstance(r, list) else fitz.Rect(r)
+        pm = page.get_pixmap(dpi=48, clip=R, alpha=False, annots=False)
+        if pm.width * pm.height == 0:
+            return False
+        import statistics
+
+        sm = pm.samples
+        n = pm.n
+        lum = [(0.299 * sm[i] + 0.587 * sm[i + 1] + 0.114 * sm[i + 2]) / 255.0 for i in range(0, len(sm) - n + 1, n)]
+        return statistics.median(lum) < 0.55
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _flag_line_rects(page_words, rect):
+    """FIXEYE-3 (H, G2 v2 tr.3 o Ceftriaxone: gach song ve theo khung dong GOC rot dung giua dong dich
+    ben duoi "12 hours. Children 100" -> trong nhu in de): khung danh dau = TUNG DONG CHU THAT cua
+    trang dich nam trong khung (tu chong >= 70 % chieu cao cua no). Khong co chu (vung giu goc =
+    anh) -> [] (dung khung cu)."""
+    try:
+        R = fitz.Rect(rect)
+        lines = {}
+        for w in page_words:
+            wr = fitz.Rect(w[:4])
+            h = max(0.1, wr.height)
+            ov_y = min(wr.y1, R.y1) - max(wr.y0, R.y0)
+            ov_x = min(wr.x1, R.x1) - max(wr.x0, R.x0)
+            if ov_y < 0.7 * h or ov_x < 0.5 * max(0.1, wr.width):
+                continue
+            key = (w[5], w[6]) if len(w) > 6 else (0, round(wr.y0))
+            lines[key] = (lines[key] | wr) if key in lines else wr
+        if lines and len(page_words[0]) > 6:
+            # FIXEYE-5 (G1 v3 tieu de 'Ly giải tế bào T': ban dich DAI hon khung goc -> to vang chi
+            # 'Ly giải tế', 'bào T' khong vang): to TRON dong chu that da cham khung (cung khoi + dong).
+            for w in page_words:
+                key = (w[5], w[6])
+                if key in lines:
+                    lines[key] |= fitz.Rect(w[:4])
+        return [lines[k] for k in sorted(lines, key=lambda k: (lines[k].y0, lines[k].x0))]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _fold_ci(t):
+    """FIX-F9b (e): chuoi so sanh 'giong goc' - bo dau (ca Đ/đ), khong phan biet hoa, bo khoang trang/dau cau."""
+    import unicodedata
+
+    t = unicodedata.normalize("NFD", str(t or "").replace("Đ", "D").replace("đ", "d"))
+    t = "".join(c for c in t if not unicodedata.combining(c))
+    return re.sub(r"[\W_]+", "", t.casefold())
+
+
+def _scan_same_untranslated(text, trans, src, dst=None):
+    """FIX-F9b (e, F8 G2 p9 that: 'Hen' -> 'Hen', 'ĐTĨB' -> 'DTIB' khong vang): ban dich tren duong SCAN la
+    ban goc chua dich? (1) chi khac DAU / hoa-thuong (bo dau = chu da bi doi) -> True; (2) giong het (bo
+    khoang trang) + khoi ngan (<= 4 tu) hoac khong co tu >= 4 chu + co TU THAT cua ngon ngu goc -> True
+    (cung luat duong text _same_block_has_word). So / ky hieu / ten viet tat giu nguyen -> False."""
+    a, b = str(text or "").strip(), str(trans or "").strip()
+    if not a or not b or not re.search(r"[^\W\d_]", a):
+        return False
+    fa, fb = _fold_ci(a), _fold_ci(b)
+    if not fa or fa != fb:
+        return False
+    if re.sub(r"\s+", "", a) != re.sub(r"\s+", "", b):
+        # khac dau / hoa-thuong ma bo dau giong nhau: ban dich chi la ban goc bi bo dau
+        if _fold_ci(a) == _fold_ci(b) and a.casefold() != b.casefold():
+            return True  # chi khac DAU (ĐTĨB -> DTIB): chu goc bi bo dau, khong phai ban dich
+    if len(a.split()) <= 4 or not _WORDISH_RE.search(b):
+        return _scan_src_word_left(a, src, dst)
+    return False
+
+
+def _scan_src_word_left(text, src, dst):
+    """Khoi giong het goc tren trang scan co TU CUA NGON NGU GOC chua dich? vi<->en: tu co trong tu dien goc
+    va (khong phai tu cua ngon ngu dich, hoac ngan <= 3 chu nhu 'Hen', 'Ho'); ten thuoc / ten Latin (khong co
+    trong tu dien goc, hoac la tu chung 2 ngon ngu nhu 'virus') -> khong vang. Ngon ngu khac: luat duong text."""
+    sl, dl = str(src or "").lower()[:2], str(dst or "").lower()[:2]
+    try:
+        from .en_lexicon import EN_LOWER
+        from .vi_lexicon import VI_WORDS
+    except Exception:  # noqa: BLE001
+        return _same_block_has_word(text, src)
+    if {sl, dl} != {"vi", "en"}:
+        return _same_block_has_word(text, src)
+    sd, dd = (VI_WORDS, EN_LOWER) if sl == "vi" else (EN_LOWER, VI_WORDS)
+    for tok in re.findall(r"[^\W\d_]+", str(text or "")):
+        if len(tok) < 2 or (tok.isupper() and len(tok) <= 4):
+            continue
+        low = tok.lower()
+        if sl == "vi" and any(ord(c) > 127 for c in low):
+            return True  # chu co dau tieng Viet con nguyen tren ban dich tieng Anh
+        if low in sd and (low not in dd or len(low) <= 3):
+            return True
+    return False
+
+
+def _flag_drawn_rects(blocks, li, group, drawn, words=None):
+    """FIX-F9b (C2): khung CHU DICH DA VE cho dong OCR li. Dong le: chu da ve cua chinh no. Dong trong
+    doan/tieu de nhieu dong (ban dich duoc dan lai ca doan): (1) dong dich chua NGUYEN tu goc >= 4 chu cua
+    dong (ten rieng / tu doc sai giu nguyen: 'Xaegleria'); (2) dong dich o CUNG vi tri tuong doi theo so ky
+    tu trong doan (+-1 dong). Khong co chu da ve -> [] (dung khung goc)."""
+    if li is None:
+        return []
+    if not group or len(group) <= 1:
+        return [r for r, _t in drawn.get(li, ())]
+    src_txt = [(blocks[i].get("text") or "").strip() for i in group]
+    tot = float(sum(len(t) + 1 for t in src_txt)) or 1.0
+    pos = 0.0
+    a = b = 0.0
+    for i, t in zip(group, src_txt):
+        if i == li:
+            a, b = pos / tot, (pos + len(t) + 1) / tot
+        pos += len(t) + 1
+    dl = [(r, t) for i in group for r, t in drawn.get(i, ())]
+    if not dl:
+        return []
+    dtot = float(sum(len(t) + 1 for _r, t in dl)) or 1.0
+    out, dpos = [], 0.0
+    # FIX-F10 (4, REPLAY-F10 G2 p2 do that: 1 dong nghi ngo 'Diazepam: lieu...' to vang 4/5 dong dich vi tu 'diazepam'
+    # (tu DOC DUNG) lap lai o dong khac; 'Globulin'/'test'/'SAT' tuong tu -> vang 84-100 % trang): chi tim theo
+    # TU DANG NGO (words) cua dong - ten rieng / tu doc sai giu nguyen ('Xaegleria') van tim ra dong dich cua no;
+    # tu doc dung khac cua dong khong keo vang sang dong dich khac. Khong co tu dang ngo -> chi theo vi tri.
+    _src_w = [blocks[li].get("text") or ""] if words is None else list(words)
+    toks = {w.casefold() for x in _src_w for w in re.findall(r"[^\W\d_]{4,}", str(x or ""))}
+    for r, t in dl:
+        da, db = dpos / dtot, (dpos + len(t) + 1) / dtot
+        dpos += len(t) + 1
+        # FIX-F10 (4): dong dich chi cham MEP vung vi tri (+-0.02) khong tinh - phai phu >= 15 % dong dich
+        hit_pos = (min(db, b + 0.02) - max(da, a - 0.02)) >= 0.15 * max(1e-6, db - da)
+        hit_tok = bool(toks) and any(w.casefold() in toks for w in re.findall(r"[^\W\d_]{4,}", t))
+        if hit_pos or hit_tok:
+            out.append(r)
+    return out
+
+
+_INV_PUNCT = ":;%"
+_INV_BLOCK_WHY = frozenset({"kept", "inv", "budget", "page"})
+
+
+def _inv_tokens(t):
+    import unicodedata
+
+    t = unicodedata.normalize("NFC", str(t or ""))
+    out = []
+    for w in t.split():
+        w = w.strip("\"'“”‘’()[]{}.,;:!?…·-–—*•")
+        if w:
+            out.append(w.casefold())
+    return out
+
+
+_INV6_WORD = re.compile(r"[^\W\d_]{3,}", re.UNICODE)
+
+
+def _inv_untouched_src(src_page, page, report, pno):
+    """FIX-F9c (C9): span chu GOC (>= 3 tu >= 3 chu cai) con nguyen ven tren trang dich (cung font, co,
+    chu, khung lam tron 0.5 pt) va khong co vet vang nao phu >= 30 % -> TO VANG DAM + log INV-06.
+    Trang giu nguyen ca trang co ly do (tai lieu tham khao / chot do-no-harm) bo qua (da bao rieng).
+    Chi them danh dau, khong doi chu. Tra so span da danh dau."""
+    pg = pno + 1
+    if any((x[0] if isinstance(x, (list, tuple)) else x) == pg for x in report.get("preserved_pages") or ()):
+        return 0
+    if any(isinstance(d, dict) and d.get("page") == pg for d in report.get("dnh_pages") or ()):
+        return 0
+
+    def _spans(p):
+        out = []
+        for b in p.get_text("dict")["blocks"]:
+            for ln in b.get("lines", []):
+                for sp in ln["spans"]:
+                    if sp["text"].strip():
+                        out.append((sp["font"], round(sp["size"], 1), sp["text"],
+                                    tuple(round(v * 2) / 2 for v in sp["bbox"])))
+        return out
+
+    have = set(_spans(page))
+    marks = (report.get("_flag_marks") or {}).get(pno) or []
+    mrects = [fitz.Rect(m[0]) if not isinstance(m[0], list) else _rect_union(m[0]) for m in marks]
+    n = 0
+    for sp in _spans(src_page):
+        if sp not in have or len(_INV6_WORD.findall(sp[2])) < 3:
+            continue
+        r = fitz.Rect(sp[3])
+        if any((r & m).get_area() >= 0.3 * max(0.01, r.get_area()) for m in mrects):
+            continue
+        n += 1
+        _flag_add(report, pno, tuple(r), "inv")
+        mrects.append(r)
+        log_event("WARNING", "INV-06", f"Trang {pg}: dong chu goc con nguyen, chua dich, chua vang: {sp[2][:60]}",
+                  {"page": pg})
+        report.setdefault("inv_violations", []).append(
+            {"page": pg, "code": "INV-06", "ref": "", "msg": "chu goc con nguyen: " + sp[2][:60]})
+    if n:
+        report["inv_pages"] = sorted(set(report.get("inv_pages") or []) | {pg})
+        report["warnings"].append(f"Trang {pg}: {n} dòng chữ gốc còn nguyên chưa dịch - đã tô vàng để bạn xem lại")
+    return n
+
+
+def _inv_visible_words(page, words):
+    """FIX-F9c/F9d: loai cac chu chi thuoc LOP CHU AN (get_texttrace type 3 hoac opacity 0) - lop tim kiem cua
+    dong giu goc tren trang scan, khong ve ra man hinh. So theo KY TU (2 lop chong khit nhau nen so khung span
+    khong phan biet duoc): chu duoc giu neu >= 80 % ky tu cua no co ky tu NHIN THAY cung ma nam trong khung chu.
+    Loi -> tra nguyen danh sach (hanh vi cu)."""
+    try:
+        import collections as _co
+        vis, inv = [], []
+        for t in page.get_texttrace():
+            hidden = int(t.get("type", 0)) == 3 or float(t.get("opacity", 1.0)) <= 0.0
+            for ch in t.get("chars") or ():
+                try:
+                    u = chr(ch[0])
+                    bx = ch[3]
+                    c = ((bx[0] + bx[2]) / 2.0, (bx[1] + bx[3]) / 2.0)
+                except Exception:  # noqa: BLE001
+                    continue
+                (inv if hidden else vis).append((u, c))
+        if not inv:
+            return words
+        out = []
+        for w in words:
+            wr = fitz.Rect(w[:4])
+            letters = [c for c in str(w[4]) if not c.isspace()]
+            if not letters:
+                out.append(w)
+                continue
+            have = _co.Counter(u for u, c in vis if wr.contains(fitz.Point(*c)))
+            hit = 0
+            for c in letters:
+                if have[c] > 0:
+                    have[c] -= 1
+                    hit += 1
+            if hit >= 0.8 * len(letters):
+                out.append(w)
+        return out
+    except Exception:  # noqa: BLE001
+        return words
+
+
+def _inv_check_page(page, report, pno):
+    """FIX-F9b (ROOTCAUSE2 C1) CHOT BAT BIEN CUOI TRANG (sau moi buoc ve, truoc to vang + luu). Voi tung khoi
+    da dich (duong text: _inv_plan tu _dnh_plan; duong scan: report['_inv']): INV-01 moi tu cua ban dich co
+    tren trang trong vung khoi (so dung tung chu, dem ':' ';' '%'); INV-02 chu da ve nam trong khung (o bang:
+    khong xuong duoi o); INV-03 chu cua 2 khoi khac nhau khong de nhau; INV-04 khoi giu goc phai co vang;
+    INV-05 khoi co vang -> vang tren MOI dong chu da ve. Vi pham -> TO VANG DAM len chu da ve (khong co chu
+    -> khung goc) + log 'INV-xx'. Chi THEM danh dau, khong bao gio di chuyen / xoa chu."""
+    n_bad = 0
+    try:
+        pw = page.get_text("words")
+    except Exception:  # noqa: BLE001
+        return 0
+    marks = (report.get("_flag_marks") or {}).get(pno) or []
+    mrects = [fitz.Rect(m[0]) if not isinstance(m[0], list) else _rect_union(m[0]) for m in marks]
+    entries = list((report.get("_inv") or {}).get(pno) or ())
+    for p in (report.get("_inv_plan") or {}).get(pno) or ():
+        try:
+            if not p.get("trans") or p.get("kind") not in ("block", "cell"):
+                continue
+            reg = fitz.Rect(p.get("rect") or p.get("bbox") or _dnh_bb(p["block"]))
+            entries.append({"id": p.get("ref") or "", "trans": str(p["trans"]), "drawn": [reg],
+                            "region": tuple(reg), "cell": p.get("kind") == "cell", "group": None, "text_path": True})
+        except Exception:  # noqa: BLE001
+            continue
+
+    def _bad(code, e, rects, msg):
+        nonlocal n_bad
+        n_bad += 1
+        log_event("WARNING", code, f"Trang {pno + 1}: {e.get('id')}: {msg}", {"page": pno + 1})
+        report.setdefault("inv_violations", []).append({"page": pno + 1, "code": code, "ref": e.get("id"), "msg": msg})
+        for r in rects:
+            _flag_add(report, pno, tuple(r), "inv")
+
+    # gom theo nhom (doan scan dan lai: ban dich cua ca doan nam trong cac dong cua doan)
+    groups = {}
+    for e in entries:
+        k = ("g", e["group"]) if e.get("group") is not None else ("e", id(e))
+        groups.setdefault(k, []).append(e)
+    for k, es in groups.items():
+        try:
+            reg = fitz.Rect(es[0]["region"])
+            drawn = []
+            for e in es:
+                reg |= fitz.Rect(e["region"])
+                drawn.extend(fitz.Rect(r) for r in e.get("drawn") or ())
+            for r in drawn:
+                reg |= r
+            reg = fitz.Rect(reg.x0 - 3, reg.y0 - 3, reg.x1 + 3, reg.y1 + 3)
+            trans = " ".join(e["trans"] for e in es) if not es[0].get("text_path") else es[0]["trans"]
+            if es[0].get("group") is not None:
+                trans = " ".join(e.get("drawn_text") or "" for e in es) or trans
+            inside = [w for w in pw if fitz.Rect(w[:4]).intersects(reg)
+                      and (fitz.Rect(w[:4]) & reg).get_area() >= 0.5 * max(0.01, fitz.Rect(w[:4]).get_area())]
+            have = Counter(_inv_tokens(" ".join(w[4] for w in inside)))
+            want = Counter(_inv_tokens(trans))
+            flag_at = drawn or [reg]
+            miss = [w for w, c in want.items() if have.get(w, 0) < c]
+            # tu bi ngat xuong dong trong o hep (khong co dau cach) -> ghep lai truoc khi ket luan thieu
+            if miss:
+                joined = "".join(_inv_tokens(" ".join(w[4] for w in inside)))
+                miss = [w for w in miss if w not in joined]
+            if miss:
+                _bad("INV-01", es[0], flag_at, "thieu chu cua ban dich tren trang: " + ", ".join(miss[:6]))
+            else:
+                ht = " ".join(w[4] for w in inside)
+                for ch in _INV_PUNCT:
+                    if trans.count(ch) > ht.count(ch):
+                        _bad("INV-01", es[0], flag_at, f"thieu dau '{ch}' cua ban dich tren trang")
+                        break
+            for e in es:
+                rg = fitz.Rect(e["region"])
+                for r in e.get("drawn") or ():
+                    r = fitz.Rect(r)
+                    if e.get("cell") and r.y1 > rg.y1 + max(2.0, 0.6 * r.height):
+                        _bad("INV-02", e, [r], "chu da ve xuong duoi khung o bang")
+                    elif r.x1 > page.rect.x1 + 0.5 or r.x0 < page.rect.x0 - 0.5 or r.y1 > page.rect.y1 + 0.5:
+                        _bad("INV-02", e, [r], "chu da ve ra ngoai trang")
+            # INV-05: khoi co vang -> vang tren MOI dong chu da ve cua khoi
+            # FIX-F9b (PC G5 p3 that: 1 chu OCR nghi ngo -> CA DOAN 13 dong vang = khong con tim duoc cho sai):
+            # chi mo rong vang ca khoi khi vang la loai CA KHOI (giu goc / trung ban goc / bat bien / het gio OCR),
+            # khong mo rong vang muc CHU (OCR nghi ngo 1 chu).
+            _blk = [fitz.Rect(m[0]) if not isinstance(m[0], list) else _rect_union(m[0])
+                    for m in marks if m[1] in _INV_BLOCK_WHY]
+            if drawn and any(any(m.intersects(r) for m in _blk) for r in drawn):
+                for r in drawn:
+                    if not any((m & r).get_area() >= 0.3 * max(0.01, r.get_area()) for m in mrects):
+                        _flag_add(report, pno, tuple(r), "inv")  # noqa: E501
+                        report["inv_flag_extended"] = report.get("inv_flag_extended", 0) + 1
+        except Exception as ex:  # noqa: BLE001
+            log_event("WARNING", "E-LAY-01", f"Trang {pno + 1}: chot bat bien loi: {type(ex).__name__}: {ex}")
+    # INV-03: chu de chu (2 dong khac nhau cua get_text chong >= 40 %)
+    try:
+        ws = [w for w in pw if re.search(r"\w", w[4])]
+        # FIX-F9c (PC G5 p4 that: INV-03 "3 chu de len nhau" = 3 chu cua LOP CHU AN (render mode 3, lop tim kiem
+        # cua dong giu goc "Phát triển / do MC2" + manh OCR "Nó") - khong ai nhin thay, khong phai chu de chu):
+        # chi xet chu NHIN THAY (bo chu chi nam trong span an: type 3 / opacity 0).
+        ws = _inv_visible_words(page, ws)
+        hit = set()
+        for i in range(len(ws)):
+            a = fitz.Rect(ws[i][:4])
+            for j in range(i + 1, len(ws)):
+                if (ws[i][5], ws[i][6]) == (ws[j][5], ws[j][6]):
+                    continue
+                b = fitz.Rect(ws[j][:4])
+                if not a.intersects(b):
+                    continue
+                if (a & b).get_area() >= 0.4 * max(0.01, min(a.get_area(), b.get_area())):
+                    hit.update((i, j))
+        if hit:
+            _bad("INV-03", {"id": f"trang {pno + 1}"}, [fitz.Rect(ws[i][:4]) for i in sorted(hit)],
+                 f"{len(hit)} chu de len nhau")
+    except Exception as ex:  # noqa: BLE001
+        log_event("WARNING", "E-LAY-01", f"Trang {pno + 1}: kiem chu de nhau loi: {type(ex).__name__}: {ex}")
+    if n_bad:
+        report["inv_pages"] = sorted(set(report.get("inv_pages") or []) | {pno + 1})
+    return n_bad
+
+
+def _flag_mark_words(page_words, line_rect):
+    """Khung chu that (get_text words) nam trong line_rect -> khung bao sat chu (highlight
+    dung cho chu, khong to ca khung trong)."""
+    lr = fitz.Rect(line_rect)
+    hit = [fitz.Rect(w[:4]) for w in page_words if fitz.Rect(w[:4]).intersects(lr)
+           and (fitz.Rect(w[:4]) & lr).get_area() >= 0.5 * fitz.Rect(w[:4]).get_area()]
+    if not hit:
+        return lr
+    out = hit[0]
+    for h in hit[1:]:
+        out |= h
+    return out
 
 
 def _dnh_bb(b):
@@ -7599,6 +10245,7 @@ def _dnh_page_gate(doc, out, pno, report, links_ok, snap, retry=None, retry_snap
         report["dnh_retry_calls"] = int(report.get("dnh_retry_calls", 0) or 0) + int(rt.get("miss", 0) or 0)
         rt["miss"] = 0
     (report.get("_dnh_prot") or {}).pop(pno, None)
+    report.setdefault("_inv_plan", {})[pno] = list((report.get("_dnh_plan") or {}).get(pno) or ())  # FIX-F9b C1
     (report.get("_dnh_plan") or {}).pop(pno, None)
     if not bad:
         if keep:
@@ -7619,6 +10266,8 @@ def _dnh_page_gate(doc, out, pno, report, links_ok, snap, retry=None, retry_snap
         log_event("WARNING", "E-UNK-99", f"Khong thay duoc trang {pno + 1} bang ban goc: {e}", {"page": pno + 1})
         return False
     out.delete_page(pno + 1)  # trang dich hong (da bi day xuong pno+1)
+    _flag_reset(report, pno)  # FIXEYE F2: ca trang giu goc -> 1 ghi chu ro tren trang
+    _flag_add(report, pno, out[pno].rect, "page", style="page")
     codes = sorted({e["code"] for e in bad})
     page_tr = max(0, int(report.get("translated_blocks", 0) or 0) - int(snap["n"].get("translated_blocks", 0) or 0))
     for k, v in snap["n"].items():
@@ -8159,6 +10808,7 @@ def _translate_pdf_layout_inner(
             opts,
             has_scan_image=page_scan_coverage(src_page) >= SCAN_IMAGE_MIN_COVERAGE,
         )
+        _flag_reset(report, pno)  # FIXEYE F2
         if not _needs_ocr:
             translate_text_page(page, src_page, translator, opts, report, pno)
         else:
@@ -8216,8 +10866,13 @@ def _translate_pdf_layout_inner(
                     if res.get("failed_regions"):
                         # FIXP-FIN (FIXR R6): vung OCR hong -> overlay giu anh goc dung vung do
                         _o = dict(_o, _ocr_failed_regions=list(res["failed_regions"]))
+                    _o = dict(_o, _low_words=list(res.get("low_conf_words") or ()))  # FIXEYE F2
                     _dnh_scan = (img, _copy.deepcopy(blocks), _o, list(res["warnings"]), _dnh_snapshot(report))
                     overlay_ocr_page(page, img, blocks, translator, _o, report, pno)
+                if res.get("budget_hit"):
+                    # FIX-F9b (f): OCR trang het ngan sach (lop doc lai bi dung) -> danh dau ca trang + liet ke
+                    _flag_add(report, pno, tuple(page.rect), "budget", style="page")
+                    report.setdefault("ocr_budget_pages", []).append(pno + 1)
                 report["warnings"].extend(f"Trang {pno + 1} (scan): {w}" for w in res["warnings"])
             except Exception as e:
                 # V-raw: warning chi mang ma E-OCR-02 (khop anh xa
@@ -8269,6 +10924,29 @@ def _translate_pdf_layout_inner(
         finally:
             _DNH_TL.rt = None
             _dnh_scan = None
+        # FIX-F9b (ROOTCAUSE2 C1): chot bat bien cuoi trang - chi them to vang + log INV-xx
+        try:
+            _inv_check_page(out[pno], report, pno)
+        except Exception as _e:  # noqa: BLE001
+            log_event("WARNING", "E-LAY-01", f"Trang {pno + 1}: chot bat bien khong chay: {type(_e).__name__}: {_e}")
+        if not _needs_ocr:
+            # FIX-F9c (ROOTCAUSE2 C9/B5): khoi doi chu sau khi dich -> tra ban dich truot -> chu goc con nguyen
+            # tren trang ma KHONG vang/log (F8 G1 p8). Chot cuoi doc lap voi khoa tra cuu: moi dong chu goc
+            # con NGUYEN VEN (cung font/co/chu/vi tri) co >= 3 tu that ma chua vang -> to vang dam + log INV-06.
+            try:
+                _inv_untouched_src(src_page, out[pno], report, pno)
+            except Exception as _e:  # noqa: BLE001
+                log_event("WARNING", "E-LAY-01", f"Trang {pno + 1}: kiem chu goc con nguyen loi: {type(_e).__name__}: {_e}")
+        (report.get("_inv") or {}).pop(pno, None)
+        (report.get("_inv_plan") or {}).pop(pno, None)
+        # FIXEYE F2: cho giu goc / can xem lai -> chu thich vang that trong file (sau chot do-no-harm,
+        # khong bao gio lam hong trang: loi -> bo qua danh dau).
+        try:
+            _apply_flag_marks(out[pno], report, pno)
+        except Exception:  # noqa: BLE001
+            pass
+        (report.get("_flag_marks") or {}).pop(pno, None)
+        (report.get("_flag_bb") or {}).pop(pno, None)
         # MEM (G11): moi SPILL_EVERY trang ghi tam file dich ra dia + mo lai (RAM phang).
         if (pno + 1) % SPILL_EVERY == 0 and pno + 1 < len(doc) and isinstance(out, _SpillDoc):
             out.spill(dst_path, report)
@@ -8332,6 +11010,8 @@ def _translate_pdf_layout_inner(
     _carry_outline(doc, out, translator, opts, report)
     if _m3_scope is not None:
         _m3.close()
+    for _k in ("_flag_marks", "_flag_bb", "_flag_where", "_lone_txt"):  # FIXEYE F2: du lieu tam (khong JSON)
+        report.pop(_k, None)
     # A-27 (nhom 2): sach day (>= 200 trang) hoac file lon (>= 50 MB)
     # luu nhe (garbage=1, khong nen) de buoc save cuoi khong ket RAM;
     # sach thuong luu day du (garbage=3, deflate).

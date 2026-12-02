@@ -394,6 +394,12 @@ def choose_engine(google_code, setting, available):
 # vang cho nguoi doc soat. Do tren mau: 5/5 loi cua 1 mo hinh deu bi
 # bat (lech nhau hoac tin cay < 90), va lay ban tin cay hon sua dung 3/5.
 CROSSCHECK_FLAG_CONF = 40.0
+# FIX-F9 (ROOTCAUSE-2 (a)): nguong giu ban doc chinh trong vote_words. Ban doc
+# chinh tin cay >= nguong nay va khong co view nao rieng le tin cay bang/hon
+# thi KHONG bi vote doi chu (van to vang vi bat dong). Chon 70: tat ca 9 ca
+# dung->sai do duoc o G2 co conf chinh >= 75.6; cac ca sai->dung o conf thap
+# van duoc vote sua (xem REPORT.md - bang nguong).
+VOTE_KEEP_PRIMARY_CONF = 70.0
 # fix45/heavy: 0/None = OSD tren anh du phan giai (truoc: 1200 px).
 OSD_MAX_WIDTH = 0
 BEST_TESSDATA_DIRNAME = "tessdata_best"
@@ -575,6 +581,24 @@ def vote_words(primary, views, flag_conf=CROSSCHECK_FLAG_CONF, weights=None):
         texts = {c[0] for c in cands}
         if len(texts) > 1:
             n_diff += 1
+            # FIX-F9 (ROOTCAUSE-2 (a), luat user 23:29 "co sao dung do"): 2 view
+            # trung binh CONG DON diem co the thang 1 ban doc chinh XUAT SAC
+            # (Herpes 90.9 -> "/Jerpes", Naegleria 75.6 -> "Xaegleria", nhiem->
+            # nhiem, de->de, tac->tac: 9 dung->sai / 79 thay doi o G2). Neu ban
+            # doc chinh tin cay cao (>= VOTE_KEEP_PRIMARY_CONF) va KHONG co
+            # view nao RIENG LE tin cay bang/hon no -> GIU ban doc chinh
+            # (van to vang vi cac view bat dong). Chi de vote doi chu khi co
+            # it nhat 1 view tin cay ngang tro len - tranh "2 yeu thang 1 manh".
+            _pc = float(w["conf"])
+            _others_max = max(
+                (float(c[1]) for c in cands if c[0] != w["text"]), default=-1.0
+            )
+            if _pc >= VOTE_KEEP_PRIMARY_CONF and _others_max < _pc:
+                nw["text"] = w["text"]
+                nw["conf"] = min([flag_conf] + [c[1] for c in cands if c[1] >= 0])
+                nw["crosscheck"] = tuple(c[0] for c in cands)
+                out.append(nw)
+                continue
             wts = list(weights or [1.0] * len(views)) + [1.0]
             score = {}
             # Diem = trong so view x do tin cay cua chinh cach doc do. Do that:
@@ -641,6 +665,27 @@ def _win_short_path(path):
 #   - duong dan tesseract.exe la tuyet doi (CreateProcessW nhan Unicode;
 #     DLL nap tu thu muc exe qua loader Unicode cua Windows).
 TESS_TIMEOUT = 300
+# FIX-F9b (f, F8 G2 p5 treo tren may user 2026-12-01 23:46): TONG thoi gian 1 trang OCR (Tesseract).
+# Het ngan sach -> moi lan goi tesseract con lai bao OcrPageBudget NGAY (cac luot doc lai / kiem cheo la
+# lop phu, deu bat loi va bo qua) -> trang KHONG BAO GIO treo; trang bi danh dau + log E-OCR-STALL.
+OCR_PAGE_BUDGET_S = 1200.0
+_OCR_DEADLINE = threading.local()
+_now = time.monotonic
+
+
+class OcrPageBudget(RuntimeError):
+    """FIX-F9b: het ngan sach thoi gian OCR cua trang (khong treo - bo qua lop doc lai con lai)."""
+
+
+def _budget_timeout(timeout):
+    t = getattr(_OCR_DEADLINE, "t", None)
+    if t is None:
+        return timeout
+    rem = t - _now()
+    if rem <= 0:
+        _OCR_DEADLINE.hit = int(getattr(_OCR_DEADLINE, "hit", 0) or 0) + 1
+        raise OcrPageBudget("het ngan sach thoi gian OCR trang")
+    return max(1.0, min(float(timeout), rem))
 
 
 def _tess_exe(tesseract_cmd=None):
@@ -716,6 +761,7 @@ def tess_run(args, img=None, tessdata_dir=None, tesseract_cmd=None, timeout=TESS
     Loi -> pytesseract.TesseractError (hoac RuntimeError neu thieu goi)."""
     import subprocess
 
+    timeout = _budget_timeout(timeout)  # FIX-F9b (f): khong bao gio treo qua ngan sach trang
     argv, cwd, env = tess_invocation(args, tessdata_dir, tesseract_cmd, with_io=img is not None)
     kw = {}
     if os.name == "nt":
@@ -1866,7 +1912,7 @@ def punct_descent(ink, bbox, baseline, href):
 
 
 def fix_initial_case(img, words, flag_conf=CROSSCHECK_FLAG_CONF):
-    """Sua hoa/thuong CHU DAU cua tu theo NET MUC (khong doan theo tu dien).
+    """To vang (FIX-F9 NOGUESS: KHONG sua) hoa/thuong CHU DAU cua tu theo NET MUC.
 
     Chi xet tu: chu dau thuoc CASE_AMBIG_LETTERS, phan con lai toan chu
     thuong (khong dung tu viet tat/IN HOA), >= 3 chu cai. Doc "Jour." ma
@@ -1892,10 +1938,12 @@ def fix_initial_case(img, words, flag_conf=CROSSCHECK_FLAG_CONF):
             elif ev == "upper" and t[0].islower():
                 want = t[0].upper() + t[1:]
             if want:
+                # FIX-F9 NOGUESS (user 01/12 23:29 "co sao thi dung do"): KHONG doi hoa/thuong chu OCR -
+                # giu nguyen chu Tesseract doc, chi TO VANG + ghi goi y (flag_noguess).
                 w["crosscheck"] = tuple(w.get("crosscheck") or (t,)) + (want,)
-                w["text"] = want
                 w["conf"] = min(float(w.get("conf", flag_conf)), flag_conf)
                 w["case_fix"] = True
+                w["flag_noguess"] = want
                 n += 1
             continue
         if len(t) < 3 or not t[0].isascii() or not t[0].isalpha():
@@ -1914,10 +1962,11 @@ def fix_initial_case(img, words, flag_conf=CROSSCHECK_FLAG_CONF):
         elif ev == "upper" and t[0].islower():
             want = t[0].upper() + t[1:]
         if want:
+            # FIX-F9 NOGUESS: chi to vang + goi y, khong thay chu OCR.
             w["crosscheck"] = tuple(w.get("crosscheck") or (t,)) + (want,)
-            w["text"] = want
             w["conf"] = min(float(w.get("conf", flag_conf)), flag_conf)
             w["case_fix"] = True
+            w["flag_noguess"] = want
             n += 1
     return n
 
@@ -2566,6 +2615,41 @@ def is_text_line_position(bbox, above, words):
     return bool(cs) and sum(cs) / len(cs) >= NOISE_KEEP_MIN_CONF
 
 
+_VI_WORDS_CACHE = None
+
+
+def _strip_protected_word(t):
+    """FIX-F9 (ROOTCAUSE-2b item 2 / C5): tu KHONG BAO GIO duoc strip_noise_words bo
+    im lang: tu co trong tu dien tieng Viet (vd "Hen", "do") hoac >= 3 ky tu
+    (vd "MC1", "Pie"). Tu duoc giu thi TO VANG (ha tin cay xuong <= 40, co
+    flag) thay vi bi xoa - nguoi doc xem lai, khong mat chu."""
+    global _VI_WORDS_CACHE
+    core = _noise_core(t)
+    if not core:
+        return False
+    if len(core) >= 3:
+        return True
+    try:
+        if _VI_WORDS_CACHE is None:
+            from .vi_lexicon import VI_WORDS
+
+            _VI_WORDS_CACHE = VI_WORDS
+        if _VI_WORDS_CACHE is not None and core.lower() in _VI_WORDS_CACHE:
+            return True
+    except Exception:  # noqa: BLE001 - thieu tu dien -> chi bao ve theo do dai
+        pass
+    return False
+
+
+def _strip_yellow_tuple(t):
+    """Tu duoc giu lai thay vi bi bo: ha tin cay xuong muc to vang + co flag."""
+    try:
+        c = float(t[1])
+    except (TypeError, ValueError):
+        c = 1.0
+    return (t[0], min(CROSSCHECK_FLAG_CONF, max(c, 1.0)), t[2], True, t[4])
+
+
 def strip_noise_words(words, line_h):
     """words: [(text, conf, x0, flag, x1)] da xep trai->phai.
     Tra (kept, so_tu_bo). kept rong = ca dong la rac.
@@ -2582,7 +2666,14 @@ def strip_noise_words(words, line_h):
         return words, 0
     strong = [is_strong_token(t[0], t[1], t[3]) for t in words]
     if not any(strong):
-        return [], len(words)
+        # FIX-F9 (ROOTCAUSE-2b item 2 / C5): dong khong co tu chac chan NHUNG co tu that
+        # (tu dien / >= 3 ky tu) -> GIU cac tu that do (to vang), chi bo rac; khong co tu
+        # that nao -> bo ca dong nhu cu.
+        prot = [i for i, t in enumerate(words) if _strip_protected_word(t[0])]
+        if not prot:
+            return [], len(words)
+        kept = [_strip_yellow_tuple(words[i]) for i in prot]
+        return kept, len(words) - len(kept)
     gap_min = max(2.0 * max(line_h, 1), 40)
     i0 = 0
     first = strong.index(True)
@@ -2595,8 +2686,24 @@ def strip_noise_words(words, line_h):
     # Manh 1 ky tu ky hieu dinh ngay cuoi dong ("BROWN —"): bo
     while i1 - 1 > i0 and not strong[i1 - 1] and not _noise_core(words[i1 - 1][0]):
         i1 -= 1
-    kept = words[i0:i1]
-    return kept, len(words) - len(kept)
+    # FIX-F9 (C5): tu that bi cat o 2 dau dong (vd "Hen" o "Hen atopi:") KHONG duoc
+    # bo - giu lai, to vang; chi bo rac that su.
+    kept = list(words[i0:i1])
+    dropped = 0
+    head = []
+    for idx in range(0, i0):
+        if _strip_protected_word(words[idx][0]):
+            head.append(_strip_yellow_tuple(words[idx]))
+        else:
+            dropped += 1
+    tail = []
+    for idx in range(i1, len(words)):
+        if _strip_protected_word(words[idx][0]):
+            tail.append(_strip_yellow_tuple(words[idx]))
+        else:
+            dropped += 1
+    kept = head + kept + tail
+    return kept, dropped
 
 
 
@@ -2931,6 +3038,20 @@ def ocr_tesseract(img, tess_lang, psm=3, tesseract_cmd=None, rtl=False, crossche
                 flag_punct_alternatives(words, _hw)
             except Exception as e:  # noqa: BLE001
                 log_event("WARNING", "E-OCR-02", f"Kiem tra dau cau phan van loi: {e}")
+    # FIX-F9 NOGUESS: co cua tu (flag_noguess = lop kiem tra nghi ngo nhung KHONG sua; ink_gap = chu
+    # lay lai tu dong/cho bi sot) phai di theo tu vao block - neu mat, buoc danh dau tren file
+    # (pdf_translate._ocr_word_doubt) bo qua tu co that trong tu dien -> loi khong duoc to vang.
+    # FIX-F9 (ROOTCAUSE-2b item 1 / C3): tu bi vote/kiem cheo DOI CHU (de->de, lan->lan,
+    # Hen...) cung vay - luu ca tuple cac ban doc ("crosscheck") de muc to vang biet co
+    # that su bat dong khong; tuple mat khi doc lai doi chu (khoa text/x doi) thi co
+    # t[3] (co bat dong) lam du phong o duoi.
+    _wflags = {}
+    for wd in words:
+        _f = {k: wd[k] for k in ("flag_noguess", "ink_gap") if wd.get(k)}
+        if wd.get("crosscheck"):
+            _f["crosscheck"] = wd["crosscheck"]
+        if _f:
+            _wflags[(wd["text"], wd["bbox"][0], wd["bbox"][2])] = _f
     # Gom tu thanh dong (block_num, par_num, line_num)
     lines = {}
     for wd in words:
@@ -2970,6 +3091,30 @@ def ocr_tesseract(img, tess_lang, psm=3, tesseract_cmd=None, rtl=False, crossche
             cur.append(w)
         if cur:
             segs.append(cur)
+        # FIX-F9b (b, F8 G5 p3 Hinh XVIII.1 that: truc x 'KN   Tiêm   Tiêm' / 'lần 1   lần 2' - cac nhan cach
+        # nhau ~2-3 dong bi gop 1 dong -> dich 'KN Injection', 'unicorn 2', nhan de/lech): doan NGAN chi gom
+        # cac cum <= 3 tu cach nhau >= LABEL_SPLIT_GAP x chieu cao = nhieu NHAN rieng -> tach. Van xuoi (cum
+        # dai / khe nho) khong bao gio thoa.
+        _segs2 = []
+        for sg in segs:
+            if 2 <= len(sg) <= LABEL_SPLIT_MAX_WORDS:
+                _s2, _c2 = [], [sg[0]]
+                for prev, w in zip(sg, sg[1:]):
+                    gap = (prev[2] - w[4]) if rtl else (w[2] - prev[4])
+                    if gap >= LABEL_SPLIT_GAP * lh:
+                        _s2.append(_c2)
+                        _c2 = []
+                    _c2.append(w)
+                _s2.append(_c2)
+                # moi nhan phai la chu that (>= 2 ky tu) hoac co so - 1 ky tu le ('Ý' doc tu net cong) = nhieu
+                # tren hinh -> khong tach (giu nhu cu)
+                if len(_s2) >= 2 and all(len(g) <= 3 for g in _s2) and all(
+                        len("".join(w[0] for w in g)) >= 2 or any(ch.isdigit() for w in g for ch in w[0])
+                        for g in _s2):
+                    _segs2.extend(_s2)
+                    continue
+            _segs2.append(sg)
+        segs = _segs2
         if len(segs) <= 1:
             split_items[key] = item
             continue
@@ -3016,7 +3161,16 @@ def ocr_tesseract(img, tess_lang, psm=3, tesseract_cmd=None, rtl=False, crossche
                 "bbox": tuple(bbox),
                 "conf": round(sum(confs) / len(confs), 1) if confs else 0.0,
                 "engine": "tesseract",
-                "words": [{"text": t[0], "conf": t[1]} for t in words],
+                # FIX-F9 (ROOTCAUSE-2b item 1): co bat dong (t[3]) cung di theo tu vao
+                # block ("crosscheck": True) - neu tuple day du khong khop khoa
+                # (doc lai doi chu) thi co nay van bao _ocr_word_doubt to vang.
+                # (Gop bang {**...} de khoa trung nhau khong loi nhu dict(k, **a, **b).)
+                "words": [
+                    {**{"text": t[0], "conf": t[1]},
+                     **({"crosscheck": True} if t[3] else {}),
+                     **_wflags.get((t[0], t[2], t[4]), {})}
+                    for t in words
+                ],
                 "crosscheck_diff": sum(1 for t in words if t[3]),
                 "ink_gap": int(item.get("ink_gap", 0)),
             }
@@ -3027,7 +3181,12 @@ def ocr_tesseract(img, tess_lang, psm=3, tesseract_cmd=None, rtl=False, crossche
 
 
 LINE_SPLIT_GAP = 4.0
+LABEL_SPLIT_GAP = 1.6  # FIX-F9b (b): khe giua cac NHAN ngan tren 1 dong (truc hinh)
+LABEL_SPLIT_MAX_WORDS = 8
 SPLIT_REREAD_CONF = 70.0
+# FIX-F9 (ROOTCAUSE-2 (b)): doc lai chi duoc thay tu cu khi tu cu tin cay THAP
+# (< 60) va khong chua chu so; tu co so hoac tin cay >= 60 giu nguyen ban doc dau.
+_REREAD_KEEP_CONF = 60.0
 
 
 def _reread_segment(img, gray, words, bbox, tess_lang, best_dir):
@@ -3054,9 +3213,59 @@ def _reread_segment(img, gray, words, bbox, tess_lang, best_dir):
     if sum(new_c) / len(new_c) <= (sum(old_c) / len(old_c) if old_c else 0):
         return words
     out = []
+    old_t = {t[0] for t in words}
+    # FIX-F9 (ROOTCAUSE-2 (b), luat user 23:29 "co sao dung do / khong duoc thi boi
+    # vang"): doc lai KHONG BAO GIO am tham doi chu SO hay tu tin cay cao - "80"
+    # thanh "860", "Antihemophilic (VIII)" thanh "Antinhemopdhilic (VII)" o G2.
+    # Tu cu co chu so hoac tin cay >= _REREAD_KEEP_CONF thi GIU NGUYEN ban doc dau
+    # (chi ha tin cay -> to vang de xem lai); chi nhan ban doc lai khi tu cu thieu
+    # / tin cay thap. Tu cu bi ban doc lai lam mat (khong co tu moi chong len) thi
+    # GIU LAI (to vang) - khong mat chu.
+    _keep_conf = _REREAD_KEEP_CONF
     for w in new:
         a, _b, c, _d = w["bbox"]
-        out.append((w["text"], float(w["conf"]), a + ox, False, c + ox))
+        cf = float(w["conf"])
+        nx0, nx1 = a + ox, c + ox
+        best_old = None
+        best_ov = 0.0
+        for t in words:
+            lo, hi = max(nx0, t[2]), min(nx1, t[4])
+            ov = hi - lo
+            if ov > best_ov:
+                best_ov, best_old = ov, t
+        _overlaps = best_old is not None and best_ov >= 0.5 * min(nx1 - nx0, best_old[4] - best_old[2])
+        if _overlaps:
+            otext, oconf = best_old[0], float(best_old[1])
+            if w["text"] != otext and (any(ch.isdigit() for ch in otext) or oconf >= _keep_conf):
+                out.append((otext, min(oconf, CROSSCHECK_FLAG_CONF), best_old[2], True, best_old[4]))
+                continue
+            if w["text"] == otext and any(ch.isdigit() for ch in w["text"]) and oconf >= 0:
+                # FIX-F9 (ROOTCAUSE-2b item 4): SO khong bao gio duoc doc lai NANG do
+                # tin cay len >= 90 - Q90 phai danh gia theo ban doc DAU (vd "85.000"
+                # doc dau 67.6, doc lai 95 -> giu 67.6 -> van to vang). Khong co so:
+                # giu cf (2 luot doc dong y nhau).
+                cf = min(cf, oconf)
+        # FIX-F9 (ROOTCAUSE-2b item 4): so MOI do doc lai dua vao (khac ban doc dau,
+        # hoac khong co ban doc dau chong len) KHONG co co so de tin >= 90 - luon to
+        # vang (cf <= 40) de Q90 bat. Truong hop doc lai GIONG ban doc dau (o tren)
+        # da xu ly bang min(cf, oconf) nen khong vao day.
+        if any(ch.isdigit() for ch in w["text"]) and not (_overlaps and w["text"] == best_old[0]):
+            cf = min(cf, CROSSCHECK_FLAG_CONF)
+        if w["text"] not in old_t:
+            # FIX-F9 NOGUESS: 2 luot doc Tesseract KHAC nhau -> lay luot tin cay hon nhung TO VANG
+            # (bat dong = nghi ngo, giong vote_words).
+            cf = min(cf, CROSSCHECK_FLAG_CONF)
+        out.append((w["text"], cf, a + ox, w["text"] not in old_t, c + ox))
+    # Tu cu khong co tu moi nao chong len -> giu lai (to vang), khong mat chu.
+    for t in words:
+        covered = any(
+            max(o[2], t[2]) < min(o[4], t[4])
+            and (min(o[4], t[4]) - max(o[2], t[2])) >= 0.5 * (t[4] - t[2])
+            for o in out
+        )
+        if not covered:
+            out.append((t[0], min(float(t[1]), CROSSCHECK_FLAG_CONF), t[2], True, t[4]))
+    out.sort(key=lambda t: t[2])
     return out
 
 
@@ -3997,7 +4206,14 @@ def recover_table_cells(img, blocks, tess_lang, best_dir=None, flag_conf=CROSSCH
                     "bbox": (bx0, by0, bx1, by1),
                     "conf": conf,
                     "engine": "tesseract",
-                    "words": [{"text": t[0], "conf": t[1]} for t in kept_w],
+                    # FIX-F9 (ROOTCAUSE-2b item 1): co bat dong (2 view doc khac nhau,
+                    # hoac tin cay thap trong o bang) di theo tu vao block de
+                    # _ocr_word_doubt to vang o muc tu.
+                    "words": [
+                        {**{"text": t[0], "conf": t[1]},
+                         **({"crosscheck": True} if t[3] else {})}
+                        for t in kept_w
+                    ],
                     "crosscheck_diff": sum(1 for t in kept_w if t[3]),
                     "ink_gap": 0,
                     "table_reread": 1,
@@ -4038,6 +4254,12 @@ _INT_TOK = re.compile(r"^\d{1,4}$")
 _SPLIT_NUM_RE = re.compile(r"\S*\d[ \t]+[.,]\d\S*")
 
 
+# FIXEYE F5 (PC gate G2 trang 8, sach scan nguoi dung: "gp 41" doc thanh "gp 4Ì" -> ban dich "gp 4ì",
+# khong vang): so dinh ngay sau la chu cai GIONG CHU SO (I/i/O co dau) = so bi doc nham -> to vang
+# (KHONG tu sua). "CD4", "IgG1", "gp120", "LEC15", "2l" (lit) khong khop.
+_DIGIT_CONFUSABLE_RE = re.compile(r"^[(\[]?\d+[IÌÍỈĨỊìíỉĩịOÒÓỎÕỌòóỏõọ][.,;:)\]]?$")
+
+
 def flag_number_layout(blocks, text=None):
     """Luat re (FIXR R1/R2) -> list chu/CUM chu can to vang (khop nguyen chuoi trong
     review_nav, nen cum '. Benh' chi to dung cho do, khong to moi dau cham).
@@ -4060,6 +4282,9 @@ def flag_number_layout(blocks, text=None):
         # o '0,7-1,2') - chu in khong bao gio co ' ,2' -> to CA CUM (khong phu thuoc dpi).
         for m in _SPLIT_NUM_RE.finditer(btxt):
             _add(m.group())
+        for t in ws:
+            if _DIGIT_CONFUSABLE_RE.match(t):
+                _add(t)
         run = []
         for i, t in enumerate(ws + [""]):
             if i < len(ws) and exponent_lost(t):
@@ -4459,10 +4684,9 @@ def fix_ctc_repeats(arr, text, word_result, flag_conf=None):
             continue
         ratio = float(last - first + 1) / max(1.0, ref_w)
         if full(a) and ratio <= CTC_DUP_DROP_RATIO:
-            # 1 hinh chu doc 2 lan: giu ban tin cay hon, to vang no
-            keep, gone = (i, i + 1) if float(items[i][1]) >= float(items[i + 1][1]) else (i + 1, i)
-            drop.add(gone)
-            flag.add(keep)
+            # 1 hinh chu doc 2 lan. FIX-F9 NOGUESS (user 01/12 23:29): KHONG bo ky tu ma OCR doc ra -
+            # giu ca 2, TO VANG ca 2 (nguoi doc so voi anh goc).
+            flag.update((i, i + 1))
             i += 2
             continue
         if ratio <= (CTC_DUP_FLAG_RATIO if full(a) else CTC_DUP_FLAG_RATIO_HALF):
@@ -5363,19 +5587,22 @@ def _ja_dot_sub(text):
 
 
 def normalize_ja_middle_dot(blocks):
-    """Tieng Nhat: doi "·"/"•" (mo hinh doc nham) thanh "・" (nakaguro) trong
+    """Tieng Nhat (FIX-F9 NOGUESS: chi to vang, khong doi): "·"/"•" (mo hinh doc nham) thay vi "・" (nakaguro) trong
     text block + word, tru khi kep giua 2 chu/so Latin. Do that tren scan
     XFUND: "明・大・昭" -> "明·大·昭", "・運・パ" -> "·運・パ", "・()" -> "·(".
     (Tieng Trung dung dung "·" U+00B7 cho ten nguoi -> KHONG goi.)
     Tra ve so cho da doi."""
+    # FIX-F9 NOGUESS (user 01/12 23:29): KHONG doi ky tu OCR - chi TO VANG word co "·"/"•" nghi
+    # doc nham + goi y "・" (flag_noguess); text block giu nguyen.
     n = 0
     for b in blocks:
-        t, k = _ja_dot_sub(b.get("text", ""))
-        if k:
-            b["text"] = t
-            n += k
         for w in b.get("words", []):
-            w["text"] = _ja_dot_sub(w.get("text", ""))[0]
+            t, k = _ja_dot_sub(w.get("text", ""))
+            if k:
+                n += k
+                w["flag_noguess"] = t
+                if float(w.get("conf", 0) or 0) > CROSSCHECK_FLAG_CONF:
+                    w["conf"] = CROSSCHECK_FLAG_CONF
     return n
 
 
@@ -5584,11 +5811,14 @@ def fix_medical_tone_variants(blocks, flag_conf=CROSSCHECK_FLAG_CONF):
                     continue
                 rep = good if t[j : j + len(cur)].islower() else (
                     good.upper() if t[j : j + len(cur)].isupper() else good[:1].upper() + good[1:])
-                w["text"] = t[:j] + rep + t[j + len(cur):]
+                # FIXEYE-4 (ROOTCAUSE RC3, "Da dày hơn" -> "Dạ dày" = da day): KHONG BAO GIO thay chu
+                # OCR - chi TO VANG dac (tone_medical) + ghi goi y; nguoi doc so voi anh goc.
+                w["tone_suggest"] = t[:j] + rep + t[j + len(cur):]
                 w["tone_medical"] = True
                 if w.get("conf", 0) > flag_conf:
                     w["conf"] = flag_conf
                 out.append((t, w["text"]))
+            continue  # FIXEYE-4 RC3: khong sua chu -> text cua block giu nguyen
             # Text cua block (dung khi ghep chu) phai doi theo word.
             if (o1, o2) != (w1.get("text"), w2.get("text")) and b.get("text"):
                 import re as _re
@@ -5598,6 +5828,202 @@ def fix_medical_tone_variants(blocks, flag_conf=CROSSCHECK_FLAG_CONF):
                     lambda m, a=w1["text"], c=w2["text"]: a + m.group(1) + c,
                     b["text"], count=1)
     return out
+
+
+# FIXEYE-4 (FULLREAD 01/12, G2 that: 54/65 loi OCR sai dau van la TU CO THAT -> tu dien am tiet
+# khong bat, Google dich sai nghia: "bồ thể" -> "body", "hộ ABO" -> "households", "hiểu giá" ->
+# "high price"). Cap 2 tu lien nhau tren cung dong: neu chinh no KHONG la cum dung da biet, nhung bo
+# DAU THANH + DAU MU (ă â ê ô ơ ư) thi trung cum dung da biet (app/vi_bigrams.py + thuat ngu cua app)
+# -> TO VANG (tone_ctx). Sua ve cum do CHI KHI: dung 1 cach sua, tu do OCR khong chac (conf < 90),
+# va ca tu cu lan tu moi KHONG thuoc nhom lieu / duong dung / phu dinh / doi nghia (khong, chống,
+# tăng, giảm, liều, tiêm, uống...) - tu da sua van TO VANG (khong bao gio sua im lang).
+_VI_HAT = str.maketrans("ăâêô", "aaeo")  # KHONG gop ơ/ư/đ: "ứng thứ" != "ung thư"
+_TONE_NOFIX = frozenset("""không có chống chồng tăng giảm cao thấp nhiều ít trước sau liều liêu liệu tiêm uống bắp
+tĩnh dưới trên đường chỉ định nên cấm được đúng sai dương âm""".split())
+_CTX_IDX = None
+
+
+_OLD_TONE_RE = None
+
+
+def _vi_canon(t):
+    """Chuan hoa vi tri dau kieu cu/moi: "hoá" = "hóa", "tuỷ" = "tủy", "thuý" = "thúy"."""
+    d = unicodedata.normalize("NFD", t or "")
+    m = re.match(r"^(.*?)([oOuU])([aAeEyY])([\u0300\u0301\u0303\u0309\u0323])(.*)$", d)
+    if m and not m.group(5) and not m.group(1)[-1:].lower() == "q":
+        d = m.group(1) + m.group(2) + m.group(4) + m.group(3)
+    return unicodedata.normalize("NFC", d)
+
+
+def _vi_skel(t):
+    return _vi_toneless(t).translate(_VI_HAT)
+
+
+def _vi_ctx_index():
+    """(skel1, skel2) -> set((w1, w2) dung); va tap moi cap dung."""
+    global _CTX_IDX
+    if _CTX_IDX is None:
+        pairs = set()
+        try:
+            from .vi_bigrams import VI_BIGRAMS
+
+            pairs |= set(VI_BIGRAMS)
+        except Exception:  # noqa: BLE001
+            pass
+        vals = []
+        try:
+            from .medical import MEDICAL_GLOSSARY
+
+            vals += list(MEDICAL_GLOSSARY.values())
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from .vi_protect import VI_EN_HEADINGS, VI_EN_MEDICAL
+
+            vals += list(VI_EN_MEDICAL) + list(VI_EN_HEADINGS)
+        except Exception:  # noqa: BLE001
+            pass
+        for v in vals:
+            syl = [unicodedata.normalize("NFC", x).lower() for x in str(v).split()]
+            for a, b in zip(syl, syl[1:]):
+                if a.isalpha() and b.isalpha():
+                    pairs.add((a, b))
+        idx = {}
+        for a, b in pairs:
+            idx.setdefault((_vi_skel(a), _vi_skel(b)), set()).add((a, b))
+        _CTX_IDX = (idx, frozenset(pairs))
+    return _CTX_IDX
+
+
+_LOOSE_IDX = None
+
+
+def _vi_loose(t):
+    return _vi_skel(t).replace("e", "o")
+
+
+def _vi_loose_index():
+    global _LOOSE_IDX
+    if _LOOSE_IDX is None:
+        _idx, known = _vi_ctx_index()
+        li = {}
+        for a, b in known:
+            li.setdefault((_vi_loose(a), _vi_loose(b)), set()).add((a, b))
+        _LOOSE_IDX = li
+    return _LOOSE_IDX
+
+
+def _set_word_text(w, cur, good):
+    t = w.get("text", "")
+    j = t.lower().find(cur)
+    if j < 0:
+        return False
+    seg = t[j : j + len(cur)]
+    rep = good if seg.islower() else (good.upper() if seg.isupper() and len(seg) > 1 else good[:1].upper() + good[1:])
+    w["text"] = t[:j] + rep + t[j + len(cur):]
+    return True
+
+
+def flag_vi_context_tones(blocks, flag_conf=CROSSCHECK_FLAG_CONF):
+    """Xem tren. Tra ve (so tu to vang, danh sach (cu, moi) da sua).
+    Moi tu: gom DE XUAT sua tu ca 2 cap (trai, phai); chi sua khi dung 1 de xuat va khong cap nao
+    phan doi ("Bệnh ly trực khuẩn": (bệnh, ly) -> "lý" nhung (ly, trực) -> "lỵ" -> chi to vang).
+    Tu dang nam dung trong 1 cum da biet voi tu ben kia -> chi to vang, khong sua."""
+    idx, known = _vi_ctx_index()
+    if not idx:
+        return 0, []
+    nflag = 0
+    fixed = []
+    for b in blocks:
+        ws = b.get("words", [])
+        cores = [_vi_canon(_vi_core(w.get("text", ""))) for w in ws]
+        props = {}
+        veto = set()
+        flag_ix = set()
+        for i in range(len(ws) - 1):
+            w1, w2 = ws[i], ws[i + 1]
+            if w1.get("key") != w2.get("key"):
+                continue
+            t1, t2 = w1.get("text", ""), w2.get("text", "")
+            # khong ghep qua dau cau ("phổi. Ngoài", "chất, thuốc")
+            if re.search(r"[.,;:!?)\]]$", t1) or re.match(r"^[(\[]", t2):
+                continue
+            c1, c2 = cores[i], cores[i + 1]
+            if not c1 or not c2 or (c1, c2) in known:
+                continue
+            got = idx.get((_vi_skel(c1), _vi_skel(c2)))
+            if not got:
+                continue
+            for g1, g2 in got:
+                if g1 != c1:
+                    flag_ix.add(i)
+                if g2 != c2:
+                    flag_ix.add(i + 1)
+            if len(got) != 1:
+                veto.update((i, i + 1))
+                continue
+            g1, g2 = next(iter(got))
+            c0 = cores[i - 1] if i > 0 and ws[i - 1].get("key") == w1.get("key") else ""
+            c3 = cores[i + 2] if i + 2 < len(ws) and ws[i + 2].get("key") == w2.get("key") else ""
+            for j, cur, good, nb in ((i, c1, g1, (c0, c1)), (i + 1, c2, g2, (c2, c3))):
+                if cur == good:
+                    continue
+                if cur in _TONE_NOFIX or good in _TONE_NOFIX or (nb[0] and nb[1] and nb in known):
+                    veto.add(j)
+                    continue
+                props.setdefault(j, set()).add(good)
+        # Tu LIEU dung truoc con so ("liêu 0,05-0,3 mg/kg") ma khong doc ra "liều" -> to vang (khong sua)
+        for j in range(len(ws) - 1):
+            if cores[j] and cores[j] != "liều" and _vi_skel(cores[j]) == "lieu" and re.match(r"^\d", ws[j + 1].get("text", "")):
+                flag_ix.add(j)
+        # Mat lien quan nguyen am o/e ("hộ ABO" <- "hệ ABO"): khoa long hon, CHI to vang.
+        for i in range(len(ws) - 1):
+            c1, c2 = cores[i], cores[i + 1]
+            if (i in flag_ix or i + 1 in flag_ix or not c1 or not c2 or (c1, c2) in known
+                    or ws[i].get("key") != ws[i + 1].get("key") or re.search(r"[.,;:!?)\]]$", ws[i].get("text", ""))):
+                continue
+            got = _vi_loose_index().get((_vi_loose(c1), _vi_loose(c2)))
+            if got:
+                for g1, g2 in got:
+                    if g1 != c1:
+                        flag_ix.add(i)
+                    if g2 != c2:
+                        flag_ix.add(i + 1)
+        for j in flag_ix:
+            w = ws[j]
+            w.setdefault("ocr_conf0", w.get("conf", 0))
+            if not w.get("tone_ctx"):
+                w["tone_ctx"] = True
+                nflag += 1
+            if w.get("conf", 0) > flag_conf:
+                w["conf"] = flag_conf
+        orig = [w.get("text", "") for w in ws]
+        for j, goods in props.items():
+            if j in veto or len(goods) != 1:
+                continue
+            w = ws[j]
+            try:
+                c = float(w.get("ocr_conf0", w.get("conf", 0)))
+            except (TypeError, ValueError):
+                c = 0.0
+            if c >= 90:
+                continue
+            # FIXEYE-4 (ROOTCAUSE RC3): CHI goi y + to vang, khong bao gio thay chu OCR
+            w["tone_suggest"] = next(iter(goods))
+            continue
+            if _set_word_text(w, cores[j], next(iter(goods))):
+                w["tone_ctx_fixed"] = orig[j]
+                fixed.append((orig[j], w["text"]))
+                if b.get("text"):
+                    left = orig[j - 1] if j > 0 else ""
+                    if left:
+                        b["text"] = re.sub(
+                            r"(?<!\w)" + re.escape(left) + r"(\s+)" + re.escape(orig[j]) + r"(?!\w)",
+                            lambda m, a=left, c=w["text"]: a + m.group(1) + c, b["text"], count=1)
+                    else:
+                        b["text"] = re.sub(r"(?<!\w)" + re.escape(orig[j]) + r"(?!\w)",
+                                           lambda m, c=w["text"]: c, b["text"], count=1)
+    return nflag, fixed
 
 
 # Trung/Nhat: dau cau toan khoang va nua khoang ("（" / "(", "，" / ",")
@@ -5818,33 +6244,47 @@ def flag_unbalanced_brackets(blocks, flag_conf=CROSSCHECK_FLAG_CONF):
     return len(flagged)
 
 
-def _fix_blocks_digits(blocks):
-    """Ap fix_digit_lookalikes cho text block + tung word. Tra ve
-    (so_cho_sua, danh_sach_word_da_sua)."""
+def _fix_blocks_digits(blocks, flag_conf=CROSSCHECK_FLAG_CONF):
+    """FIX-F9 NOGUESS (user 01/12 23:29 "co sao thi dung do" + "khong duoc thi boi vang"): KHONG doi
+    chu so/chu cai OCR nua ("S00 mg" giu "S00 mg"). fix_digit_lookalikes chi con dung de PHAT HIEN:
+    word nghi doc nham -> TO VANG (conf <= flag_conf) + goi y (flag_noguess); text block giu nguyen.
+    Tra ve (so_cho_nghi_ngo, danh_sach_word_to_vang)."""
     total, fixed_words = 0, []
-    for b in blocks:
-        new, k = fix_digit_lookalikes(b.get("text", ""))
-        if k:
-            b["text"] = new
-            total += k
-        for w in b.get("words", []):
-            nw, kw = fix_digit_lookalikes(w.get("text", ""))
-            if not kw:
-                # Word "S00" tach roi khoi don vi: xet kem word ke tiep.
-                continue
-            w["text"] = nw
-            fixed_words.append(nw)
-    # Word le (S00 tach khoi "mg" o word sau): dong bo theo text block.
+
+    def _flag(w, sug):
+        if w.get("flag_noguess"):
+            return 0
+        w["flag_noguess"] = sug
+        try:
+            if float(w.get("conf", 0) or 0) > flag_conf:
+                w["conf"] = flag_conf
+        except (TypeError, ValueError):
+            w["conf"] = flag_conf
+        if w.get("text", "") not in fixed_words:
+            fixed_words.append(w.get("text", ""))
+        return 1
+
     for b in blocks:
         ws = b.get("words", [])
+        for w in ws:
+            nw, kw = fix_digit_lookalikes(w.get("text", ""))
+            if kw:
+                total += _flag(w, nw)
+        # Word le (S00 tach khoi "mg" o word sau): xet kem word ke tiep.
         for i in range(len(ws) - 1):
             pair = f"{ws[i].get('text', '')} {ws[i + 1].get('text', '')}"
             nw, kw = fix_digit_lookalikes(pair)
             if kw:
                 first = nw.split(" ", 1)[0]
-                if first != ws[i]["text"]:
-                    ws[i]["text"] = first
-                    fixed_words.append(first)
+                if first != ws[i].get("text"):
+                    total += _flag(ws[i], first)
+        if not ws:
+            _nt, k = fix_digit_lookalikes(b.get("text", ""))
+            if k:
+                # block khong co word -> khong to vang tung tu duoc: dua ca dong vao danh sach vang
+                total += k
+                b["conf"] = min(float(b.get("conf", flag_conf) or 0), flag_conf)
+                fixed_words.append(b.get("text", ""))
     return total, fixed_words
 
 
@@ -6132,7 +6572,23 @@ def ocr_page(img, src_lang, settings, tesseract_cmd=None, progress=None):
     _LAYER_FAILS.n = 0
     _LAYER_FAILS.first = None
     src_lang = canon_lang(src_lang)
-    res = _ocr_page_impl(img, src_lang, settings, tesseract_cmd, progress)
+    try:
+        _bud = float((settings or {}).get("ocr_page_budget_s", OCR_PAGE_BUDGET_S))
+    except (TypeError, ValueError):
+        _bud = OCR_PAGE_BUDGET_S
+    _t0 = _now()
+    _OCR_DEADLINE.t = _t0 + max(1.0, _bud)
+    _OCR_DEADLINE.hit = 0
+    try:
+        res = _ocr_page_impl(img, src_lang, settings, tesseract_cmd, progress)
+    finally:
+        _hit = int(getattr(_OCR_DEADLINE, "hit", 0) or 0)
+        _OCR_DEADLINE.t = None
+    res["budget_hit"] = _hit
+    if _hit:
+        log_event("WARNING", "E-OCR-STALL", f"OCR trang qua {int(_bud)} s - bo qua {_hit} lan doc lai con lai",
+                  {"seconds": round(_now() - _t0, 1), "skipped_calls": _hit})
+        res.setdefault("warnings", []).append(wmsg("ocr_page_budget", s=int(_bud), n=_hit))
     n = int(getattr(_LAYER_FAILS, "n", 0) or 0)
     res["degraded_layers"] = n
     res["layer_error"] = getattr(_LAYER_FAILS, "first", None)
@@ -6501,6 +6957,11 @@ def _ocr_page_impl(img, src_lang, settings, tesseract_cmd=None, progress=None):
         if med_fixed:
             tone_flagged = tone_flagged + [b for _a, b in med_fixed]
             warnings.append(wmsg("ocr_vi_medical_tone", n=len(med_fixed)))
+        _nctx, _ctx_fixed = flag_vi_context_tones(kept)
+        if _nctx:
+            tone_flagged = tone_flagged + [w.get("text", "") for b in kept for w in b.get("words", []) if w.get("tone_ctx")]
+        if _nctx and not med_fixed:
+            warnings.append(wmsg("ocr_vi_medical_tone", n=_nctx))
     if src_lang not in ("zh-CN", "zh-TW", "ja", "ko"):
         n_susp = flag_suspicious_chars(kept)
         if n_susp:
@@ -6693,8 +7154,8 @@ def _split_punct(tok):
 
 
 def fix_medical_codes(blocks, flag_conf=CROSSCHECK_FLAG_CONF):
-    """Sua + TO VANG ma ICD / ky hieu xet nghiem bi doc nham (xem tren).
-    Tra (so_cho_sua, danh_sach_word_to_vang)."""
+    """TO VANG (FIX-F9 NOGUESS: khong sua) ma ICD / ky hieu xet nghiem nghi doc nham (xem tren).
+    Tra (so_cho_nghi_ngo, danh_sach_word_to_vang)."""
     n, flagged = 0, []
     for b in blocks:
         words = b.get("words") or []
@@ -6742,30 +7203,24 @@ def fix_medical_codes(blocks, flag_conf=CROSSCHECK_FLAG_CONF):
                 changed[i] = (t, conf_cap)
         if not changed and not merge:
             continue
-        out_toks = []
-        for i, t in enumerate(toks):
-            if i in merge:
+        # FIX-F9 NOGUESS (user 01/12 23:29): KHONG thay ma ICD / ky hieu xet nghiem nua ("150.9" giu
+        # "150.9", "CICr" giu "CICr", khong gop "HbA lc") - chi TO VANG (conf <= flag_conf) + goi y
+        # (flag_noguess). Text block giu nguyen chu OCR.
+        for i in sorted(set(changed) | merge | {k - 1 for k in merge}):
+            if i < 0 or i >= len(toks):
                 continue
-            nt, cap = changed.get(i, (t, None))
+            t = toks[i]
+            nt, _cap = changed.get(i, (t, None))
             if nt != t:
                 n += 1
-            out_toks.append(nt)
-            if aligned:
-                w = words[i]
-                w["text"] = nt
-                if cap is not None and float(w.get("conf", 0) or 0) > cap:
-                    w["conf"] = cap
-                if cap is not None:
-                    flagged.append(nt)
-            elif cap is not None:
-                flagged.append(nt)
-                for w in words:
-                    if w.get("text") == t and float(w.get("conf", 0) or 0) > cap:
-                        w["text"] = nt
-                        w["conf"] = cap
-        if aligned and merge:
-            b["words"] = [w for i, w in enumerate(words) if i not in merge]
-        b["text"] = " ".join(out_toks)
+            targets = [words[i]] if aligned else [w for w in words if w.get("text") == t]
+            for w in targets:
+                if nt != t:
+                    w["flag_noguess"] = nt
+                if float(w.get("conf", 0) or 0) > flag_conf:
+                    w["conf"] = flag_conf
+            if t not in flagged:
+                flagged.append(t)
     return n, flagged
 
 

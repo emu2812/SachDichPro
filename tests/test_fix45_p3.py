@@ -60,13 +60,13 @@ def _run(t):
 
 
 b, n, fl = _run("* ICD-10 150.9 heart failure, J18.9 pneumonia")
-check("M1 ICD-10 150.9 -> I50.9 + to vang", "I50.9" in b["text"] and fl and min(w["conf"] for w in b["words"]) <= 40, b)
+check("M1 FIX-F9 NOGUESS: ICD-10 150.9 GIU NGUYEN + to vang (khong sua thanh I50.9)", "150.9" in b["text"] and "I50.9" not in b["text"] and fl == ["150.9"] and b["words"][2].get("flag_noguess") == "I50.9", b)
 b, n, fl = _run("Severe hypertension with organ damage (ICD-10 116.1) needs urgent referral")
-check("M2 (ICD-10 116.1) -> (ICD-10 I16.1) giu ngoac", "(ICD-10 I16.1)" in b["text"] and fl, b["text"])
+check("M2 FIX-F9 NOGUESS: (ICD-10 116.1) GIU NGUYEN + to vang", "(ICD-10 116.1)" in b["text"] and "I16.1" not in b["text"] and fl and any(w.get("flag_noguess", "").startswith("I16.1") for w in b["words"]), b["text"])
 b, n, fl = _run("Si CICr < 30 mL/min")
-check("M3 CICr -> ClCr", b["text"] == "Si ClCr < 30 mL/min", b["text"])
+check("M3 FIX-F9 NOGUESS: CICr GIU NGUYEN + to vang", b["text"] == "Si CICr < 30 mL/min" and fl == ["CICr"] and b["words"][1].get("flag_noguess") == "ClCr", b["text"])
 b, n, fl = _run("Reference ranges: HbA lc < 7.0%")
-check("M4 HbA lc -> HbA1c (gop token)", "HbA1c < 7.0%" in b["text"] and len(b["words"]) == 5, b)
+check("M4 FIX-F9 NOGUESS: HbA lc GIU NGUYEN (khong gop) + to vang", "HbA lc < 7.0%" in b["text"] and len(b["words"]) == 6 and "HbA" in fl and "lc" in fl, b)
 b, n, fl = _run("HbA < 7.0%")
 check("M5 HbA mat '1c' -> KHONG doan, chi to vang", b["text"] == "HbA < 7.0%" and fl == ["HbA"], (b, fl))
 b, n, fl = _run("weight 150.9 kg and 110 mmHg")

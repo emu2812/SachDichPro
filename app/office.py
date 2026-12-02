@@ -33,7 +33,21 @@ def _has_letters(text):
     return bool(LETTER_RE.search(text or ""))
 
 
-def _needs_translation(text):
+def _office_is_vi(opts, translator, text):
+    """FIXEYE-3: goc tieng Viet? (src_lang=auto nhu app chay -> ngon ngu CA FILE qua
+    translator._vi_source / src_lang_hint, khong chi dau trong tung o: "Thoa", "Atopi.")."""
+    try:
+        f = getattr(translator, "_vi_source", None)
+        if callable(f):
+            return bool(f((opts or {}).get("src_lang"), text))
+        from .vi_protect import is_vi_source
+
+        return bool(is_vi_source((opts or {}).get("src_lang"), text))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _needs_translation(text, src=None, vi=None):
     """Doan/o chi that su co chu can dich?
     Chi co so + don vi (12.5 kg), ma container (MSKU1234567), ma HS,
     ten thuoc... thi KHONG gui dich - giu nguyen 100%. Kiem tra bang
@@ -46,14 +60,50 @@ def _needs_translation(text):
 
     prot, _ = protect_medical_text(text)
     prot, _ = protect_logistics_text(prot)
-    prot = re.sub(r"__SD\s*\d+\s*__", "", prot, flags=re.IGNORECASE)
+    try:  # FIXEYE F4: goc tieng Viet - o CHI co chu viet tat / diem ("YHCT-YHDP", "1,5đ") -> giu
+        from .vi_protect import is_vi_source, protect_vi_source
+
+        if (vi if vi is not None else (src is not None and is_vi_source(src, text))):
+            prot, _ = protect_vi_source(prot, {}, "__SX")
+    except Exception:  # noqa: BLE001
+        pass
+    prot = re.sub(r"__S[DX]\s*\d+\s*__", "", prot, flags=re.IGNORECASE)
     return bool(LETTER_RE.search(prot))
+
+
+def _set_flag(opts, why):
+    """FIXEYE F2: danh dau doan/o vua xu ly can xem lai (giu goc / thieu ngu canh / can kiem tra)."""
+    sink = (opts or {}).get("_g_sink")
+    if isinstance(sink, dict):
+        sink["_last_flag"] = why
+
+
+def _last_flag(opts):
+    sink = (opts or {}).get("_g_sink")
+    return sink.get("_last_flag") if isinstance(sink, dict) else None
 
 
 def _translate_para_text(para_text, translator, opts):
     """Dich 1 doan van. Tra ve ban dich hoac None neu khong can dich."""
-    if not _needs_translation(para_text):
+    _set_flag(opts, None)
+    _vi = _office_is_vi(opts, translator, para_text)
+    if not _needs_translation(para_text, opts.get("src_lang"), vi=_vi):
         return None
+    _lone = False
+    try:  # FIXEYE F4 (o Word/Excel that cua nguoi dung, Viet -> Anh)
+        from .vi_protect import cell_word, heading_gloss, lone_word, name_cell
+
+        if _vi and not str(opts.get("dst_lang") or "").startswith("vi"):
+            if name_cell(para_text):
+                return None  # ten nguoi ("Thoa", "Điều, Huyền") -> giu nguyen, khong dich
+            _cw = cell_word(para_text, opts.get("dst_lang"))
+            if _cw is not None:
+                if opts.get("_record") is not None:
+                    return None
+                return _cw  # tieu de bang lich: Giờ -> Time, Thứ -> Day (khong goi Google)
+            _lone = lone_word(para_text) and heading_gloss(para_text, opts.get("dst_lang")) is None
+    except Exception:  # noqa: BLE001 - quy tac them khong bao gio lam hong doan
+        _lone = False
     rec = opts.get("_record")
     if rec is not None:
         # FIXT-3 (user 08:48): luot GHI (khong dich, khong mang) - gom moi doan se
@@ -63,6 +113,7 @@ def _translate_para_text(para_text, translator, opts):
     sink = opts.get("_g_sink")  # realfix G: dict do translate_office tao
     rv0 = _tr_counter(translator, "review_count")
     nr0 = _tr_counter(translator, "num_reject_count")
+    tf0 = _tr_counter(translator, "term_flag_count")
     try:
         try:
             out = translator.translate_text(
@@ -85,6 +136,7 @@ def _translate_para_text(para_text, translator, opts):
                 ) from e
             raise
     except Exception as _e:
+        _set_flag(opts, "kept")  # FIXEYE F2: doan giu goc -> to vang trong file
         if isinstance(sink, dict) and getattr(_e, "offline_missing", False):
             sink["offline_missing"] = True  # FIXI-P2 (H-2): (3) thieu bo dich offline
         # FIXC (G2 muc 6, B2): MOI loi dich (cong chat luong chan ban offline,
@@ -108,6 +160,7 @@ def _translate_para_text(para_text, translator, opts):
     # phu < 100%, canh bao "dich duoc mot phan", N3 ghi viec nang cap qua 'failed').
     _lf = int(getattr(translator, "last_failed_paragraphs", 0) or 0)
     if isinstance(sink, dict) and _lf > 0:
+        _set_flag(opts, "kept")  # FIXEYE F2: mot phan giu goc
         _fc = int(getattr(translator, "last_failed_chars", 0) or 0)
         _fc = min(len(para_text), max(_fc, 1))
         sink["failed"] = sink.get("failed", 0) + 1
@@ -120,12 +173,35 @@ def _translate_para_text(para_text, translator, opts):
     elif isinstance(sink, dict) and (out or "").strip():
         sink["src_chars"] = sink.get("src_chars", 0) + len(para_text)
         sink["ok_chars"] = sink.get("ok_chars", 0) + len(para_text)
+    _office_refetch(translator, opts, para_text)  # FIXEYE-3: lo bi CAPTCHA -> lay truoc lai phan con lai
     if isinstance(sink, dict):
+        if _lone and sink.get("_last_flag") is None:
+            sink["_last_flag"] = "lone"  # FIXEYE F4: o 1-2 tu thieu ngu canh -> vang de xem lai
+        if _tr_counter(translator, "term_flag_count") > tf0 and sink.get("_last_flag") is None:
+            sink["_last_flag"] = "lone"  # FIXEYE-4: thuat ngu chat Google dich sai -> vang de xem lai
+        try:  # FIXEYE-5 (nhom 1): so viet bang chu lech (chu so du) -> dich + to vang
+            from .pdf_translate import _num_words_differ
+
+            if _num_words_differ(para_text, out or "", opts.get("src_lang"), opts.get("dst_lang")):
+                sink["_last_flag"] = "review"
+                sink["num_word"] = sink.get("num_word", 0) + 1
+        except Exception:  # noqa: BLE001
+            pass
+        try:  # FIXEYE-5 (nhom 10, G3 o02 hang 146 "Hóa hóa"): tu lap lien tiep trong ban GOC = co the go nham
+            from .quality import source_dup_words
+
+            if source_dup_words(para_text) and sink.get("_last_flag") is None:
+                sink["_last_flag"] = "review"
+                sink["src_dup"] = sink.get("src_dup", 0) + 1
+        except Exception:  # noqa: BLE001
+            pass
         if _tr_counter(translator, "num_reject_count") > nr0:
+            sink["_last_flag"] = "review"
             sink["num_fallback"] = sink.get("num_fallback", 0) + 1
         if _tr_counter(translator, "review_count") > rv0:
             from .quality import symbol_diff
 
+            sink["_last_flag"] = "review"
             sink.setdefault("review_items", []).append(
                 {"page": None, "block": "", "src": para_text, "dst": out or "",
                  "symbols": " ".join(symbol_diff(para_text, out or "")) or "?"}
@@ -247,6 +323,25 @@ def _write_failed(opts, text):
     if isinstance(sink, dict):
         sink["failed"] = sink.get("failed", 0) + 1
         sink["ok_chars"] = max(0, sink.get("ok_chars", 0) - len(text or ""))
+
+
+def _flag_docx_runs(runs, opts, report):
+    """FIXEYE F2: to vang (w:highlight - kieu 'Text Highlight' cua Word, nguoi dung bo duoc bang
+    1 nut) cac run CO CHU cua doan can xem lai. Khong doi chu / font / mau / cau truc."""
+    from docx.enum.text import WD_COLOR_INDEX
+
+    n = 0
+    for r in runs or ():
+        try:
+            if not (r.text or "").strip():
+                continue
+            r.font.highlight_color = WD_COLOR_INDEX.YELLOW
+            n += 1
+        except Exception:  # noqa: BLE001 - danh dau chi la phu tro
+            continue
+    if n:
+        report["flag_marks"] = int(report.get("flag_marks", 0) or 0) + 1
+    return n
 
 
 def _link_runs(para):
@@ -572,6 +667,116 @@ def _link_aware_write(segs, full_tr, translator, opts, report, sink_snap=None):
 _COMMENT_MARKS = frozenset(("rPr", "commentReference", "annotationRef"))
 
 
+# FIXEYE-4 (ROOTCAUSE RC5, o02 "Là bệnh không có [γ]-globulin" -> Google chi thay "không có -globulin"
+# -> "It's a non-existent disease [γ] -globulin"): ky tu Symbol (w:sym) la moc cung -> cau bi cat doi.
+# Nay: doan CHI gom run chu thuong + run CHI co w:sym (font Symbol, ma biet) -> gui CA CAU voi ky tu
+# Unicode that (γ, ±...), ban dich phai chua DUNG cac ky tu do theo dung thu tu -> cat ban dich tai do,
+# ghi tung manh vao run chu giua cac w:sym (w:sym GIU NGUYEN tai cho). Khong khop -> giu NGUYEN doan
+# goc + to vang (khong bao gio ghi ban dich lech).
+_SYMBOL_FONT_MAP = {
+    0x61: "α", 0x62: "β", 0x63: "χ", 0x64: "δ", 0x65: "ε", 0x66: "φ", 0x67: "γ", 0x68: "η", 0x69: "ι",
+    0x6B: "κ", 0x6C: "λ", 0x6D: "μ", 0x6E: "ν", 0x70: "π", 0x71: "θ", 0x72: "ρ", 0x73: "σ", 0x74: "τ",
+    0x75: "υ", 0x77: "ω", 0x78: "ξ", 0x79: "ψ", 0x7A: "ζ", 0x44: "Δ", 0x47: "Γ", 0x57: "Ω", 0x53: "Σ",
+    0x46: "Φ", 0xB1: "±", 0xB3: "≥", 0xA3: "≤", 0xB4: "×", 0xB8: "÷", 0xAE: "→", 0xAC: "←", 0xB0: "°",
+    0xB9: "≠", 0xBB: "≈", 0xA5: "∞", 0xD6: "√",
+}
+
+
+def _sym_char(el):
+    W_ = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    if (el.get(W_ + "font") or "").lower() != "symbol":
+        return None
+    try:
+        code = int(el.get(W_ + "char") or "", 16)
+    except ValueError:
+        return None
+    if code >= 0xF000:
+        code -= 0xF000
+    return _SYMBOL_FONT_MAP.get(code)
+
+
+def _docx_sym_para(para, translator, opts, report):
+    """None = khong ap dung (duong cu). True/False = da xu ly (dich / giu goc + vang)."""
+    from docx.text.run import Run
+
+    W_ = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"  # noqa: F841
+    segs, cur, syms = [], [], []
+    for ch in para._p:
+        n = _ln(ch)
+        if not n or n in _W_P_IGNORE:
+            continue
+        if n != "r":
+            return None  # lien ket / truong / cong thuc... -> duong cu
+        kids = [c for c in ch if isinstance(c.tag, str)]
+        names = [_ln(c) for c in kids]
+        if "sym" in names:
+            if set(names) - {"rPr", "sym"}:
+                return None
+            for c in kids:
+                if _ln(c) == "sym":
+                    u = _sym_char(c)
+                    if u is None:
+                        return None
+                    segs.append(cur)
+                    cur = []
+                    syms.append(u)
+            continue
+        if set(names) - _W_RUN_TEXTLIKE:
+            return None
+        if names and names != ["rPr"]:
+            cur.append(Run(ch, para))
+    segs.append(cur)
+    if not syms:
+        return None
+    pieces = ["".join(r.text for r in sg) for sg in segs]
+    text = "".join(p + (syms[i] if i < len(syms) else "") for i, p in enumerate(pieces))
+    if not "".join(pieces).strip():
+        return None
+    all_runs = [r for sg in segs for r in sg]
+    try:
+        trans = _translate_para_text(text, translator, opts)
+    except Exception as e:  # noqa: BLE001
+        report["warnings"].append(f"Không dịch được đoạn '{text[:40]}...': {e}")
+        _flag_docx_runs(all_runs, opts, report)
+        return False
+    if trans is None:
+        report["skipped"] = report.get("skipped", 0) + 1
+        return False
+    trans = _keep_edge_breaks(text, trans)
+    # cat ban dich tai cac ky tu Symbol (dung thu tu, dung so lan)
+    out, rest = [], trans
+    ok = sum(trans.count(u) for u in set(syms)) == len(syms)
+    for u in syms:
+        if not ok:
+            break
+        j = rest.find(u)
+        if j < 0:
+            ok = False
+            break
+        out.append(rest[:j])
+        rest = rest[j + len(u):]
+    out.append(rest)
+    if ok:
+        for sg, piece in zip(segs, out):
+            if not sg and piece.strip():
+                ok = False  # chu dich roi vao cho khong co run (truoc ky tu dau doan) -> khong ghi lech
+                break
+    if not ok:
+        _set_flag(opts, "kept")
+        sink = opts.get("_g_sink")
+        if isinstance(sink, dict):
+            sink["failed"] = sink.get("failed", 0) + 1
+        report["warnings"].append(f"Giữ nguyên đoạn có ký hiệu Symbol '{text[:40]}...' (bản dịch không giữ đúng ký hiệu)")
+        _flag_docx_runs(all_runs, opts, report)
+        return False
+    for sg, piece in zip(segs, out):
+        if sg:
+            _write_para_runs(para, piece, runs=sg)
+    if _last_flag(opts):
+        _flag_docx_runs(all_runs, opts, report)
+    return True
+
+
 def _docx_link_groups(para, visited):
     """A4: run cua doan DOCX -> NHOM (cau) giua cac moc CUNG; moi nhom = [(link_key, [Run])] theo thu tu,
     link_key None = chu thuong, so = chu BEN TRONG 1 lien ket (w:hyperlink / w:fldSimple co chu / ket qua truong
@@ -742,6 +947,13 @@ def translate_docx(src_path, dst_path, translator, opts, progress=None):
         # A4 (MINORFIX-C): cau bi lien ket / truong HYPERLINK-REF / dau binh luan chia doi -> dich CA CAU 1 lan,
         # chia ban dich tai vi tri chu link (_link_aware_write); moc CUNG (so trang, dau chu thich, anh trong dong,
         # cong thuc...) van chia doan con nhu FIXS-5: chu khong vuot qua moc.
+        _symr = _docx_sym_para(para, translator, opts, report)
+        if _symr is not None:
+            if _symr:
+                report["translated"] += 1
+            if progress:
+                progress(report["translated"] + report["skipped"], 0)
+            return
         _visited = []
         groups = _docx_link_groups(para, _visited)
         multi = len(groups) > 1
@@ -779,6 +991,7 @@ def translate_docx(src_path, dst_path, translator, opts, progress=None):
             except Exception as e:
                 # 1 doan loi khong duoc giet ca file (XLSX da lam vay).
                 report["warnings"].append(f"Không dịch được đoạn '{text[:40]}...': {e}")
+                _flag_docx_runs(runs, opts, report)  # FIXEYE F2: giu goc -> to vang trong file
                 continue
             if trans is None:
                 any_skip = True
@@ -786,6 +999,8 @@ def translate_docx(src_path, dst_path, translator, opts, progress=None):
             try:
                 _write_para_runs(para, _fix(text, trans), runs=runs)
                 any_tr = True
+                if _last_flag(opts):
+                    _flag_docx_runs(runs, opts, report)  # FIXEYE F2/F4: can xem lai -> to vang
             except Exception as e:
                 _write_failed(opts, text)
                 report["warnings"].append(f"Không ghi được đoạn '{text[:40]}...': {e}")
@@ -1244,10 +1459,13 @@ def _xml_unit_translate(unit, rtag, ttag, translator, opts, report, progress=Non
     except Exception as e:  # noqa: BLE001
         # cau rieng cho tieu de bieu do / truc (mau warn_i18n co san, FIXJ-P m-3)
         report["warnings"].append(warn.format(e=e) if warn else f"Không dịch được đoạn '{text[:40]}...': {e}")
+        _xlsx_flag_unit(unit, opts)  # FIXEYE F2: o giu goc -> to vang trong file
         return False
     if trans is None:
         report["skipped"] += 1
         return False
+    if _last_flag(opts):
+        _xlsx_flag_unit(unit, opts)  # FIXEYE F2/F4: o can xem lai -> to vang
     # FIXS-5: ban dich vao a:t/t cua run NHIEU CHU NHAT (dinh dang chiem da so, giong DOCX/PPTX) - truoc day
     # vao run DAU: o / khung chu bat dau bang 1 tu dam ('Warning:', 'Notes:') -> ca cau dich thanh chu dam.
     tgt = max(ts, key=lambda t: len((t.text or "").strip()))
@@ -1309,6 +1527,136 @@ def _chart_title_warn(unit):
     return None
 
 
+def _xlsx_flag_unit(unit, opts):
+    """FIXEYE F2: ghi nho o XLSX can to vang: chuoi dung chung <si> (theo so thu tu) hoac o
+    inlineStr <is> (theo phan sheet + dia chi o). Chi o bang tinh (khong ghi chu / hinh)."""
+    sink = (opts or {}).get("_g_sink")
+    if not isinstance(sink, dict):
+        return
+    part = str(sink.get("_cur_part") or "")
+    try:
+        fl = sink.setdefault("xlsx_flags", set())
+        if unit.tag == _NS_S + "si" and part.lower().endswith("sharedstrings.xml"):
+            par = unit.getparent()
+            fl.add(("s", [c for c in par if c.tag == _NS_S + "si"].index(unit)))
+        elif unit.tag == _NS_S + "is" and part.lower().startswith("xl/worksheets/"):
+            c = unit.getparent()
+            if c is not None and c.get("r"):
+                fl.add(("i", part, c.get("r")))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# Thu tu phan tu con cua <worksheet> (ECMA-376 CT_Worksheet): conditionalFormatting dung truoc cac the nay
+_WS_AFTER_CF = ("dataValidations", "hyperlinks", "printOptions", "pageMargins", "pageSetup", "headerFooter",
+                "rowBreaks", "colBreaks", "customProperties", "cellWatches", "ignoredErrors", "smartTags",
+                "drawing", "legacyDrawing", "legacyDrawingHF", "drawingHF", "picture", "oleObjects", "controls",
+                "webPublishItems", "tableParts", "extLst")
+_ST_AFTER_DXFS = ("tableStyles", "colors", "extLst")
+
+
+def _xlsx_apply_flags(src_path, path, flags, report):
+    """FIXEYE F2: to vang cac o can xem lai BANG 1 QUY TAC DINH DANG CO DIEU KIEN (nen vang, dieu
+    kien TRUE) - KHONG sua kieu o goc (font, vien, mau nen, dinh dang so giu nguyen 100%); nguoi
+    dung bo vang = Home > Conditional Formatting > Clear Rules. (Ghi chu o bi loai: can them phan
+    VML + quan he moi, de hong file hon.) Chot do-no-harm: file sau khi to phai mo duoc va khong
+    mat doi tuong nao so voi goc; khong dat -> giu file chua to + bao."""
+    import shutil
+    import zipfile
+
+    from lxml import etree
+
+    if not flags:
+        return 0
+    S = _NS_S
+    sst_idx = {i for k, *v in flags if k == "s" for i in v}
+    inl = {}
+    for f in flags:
+        if f[0] == "i":
+            inl.setdefault(f[1], set()).add(f[2])
+    parser = etree.XMLParser(resolve_entities=False, huge_tree=True)
+    tmp = os.path.splitext(path)[0] + ".flag" + os.path.splitext(path)[1]  # openpyxl doc theo duoi file
+    n_cells = 0
+    try:
+        with zipfile.ZipFile(path) as zin:
+            names = zin.namelist()
+            sheets = [n for n in names if re.match(r"^xl/worksheets/[^/]+\.xml$", n, re.I)]
+            refs = {}
+            for n in sheets:
+                root = etree.fromstring(zin.read(n), parser=parser)
+                rr = set(inl.get(n, ()))
+                for c in root.iter(S + "c"):
+                    if c.get("t") == "s":
+                        v = c.find(S + "v")
+                        try:
+                            if v is not None and int((v.text or "").strip()) in sst_idx and c.get("r"):
+                                rr.add(c.get("r"))
+                        except ValueError:
+                            pass
+                if rr:
+                    refs[n] = rr
+            if not refs:
+                return 0
+            st_name = next((n for n in names if n.lower() == "xl/styles.xml"), None)
+            if st_name is None:
+                return 0
+            st = etree.fromstring(zin.read(st_name), parser=parser)
+            dxfs = st.find(S + "dxfs")
+            if dxfs is None:
+                dxfs = etree.Element(S + "dxfs")
+                after = next((ch for ch in st if isinstance(ch.tag, str) and ch.tag.rsplit("}", 1)[-1] in _ST_AFTER_DXFS),
+                             None)
+                if after is not None:
+                    after.addprevious(dxfs)
+                else:
+                    st.append(dxfs)
+            dxf = etree.SubElement(dxfs, S + "dxf")
+            pf = etree.SubElement(etree.SubElement(dxf, S + "fill"), S + "patternFill", patternType="solid")
+            etree.SubElement(pf, S + "fgColor", rgb="FFFFFF00")
+            etree.SubElement(pf, S + "bgColor", rgb="FFFFFF00")
+            dxf_id = len([d for d in dxfs if d.tag == S + "dxf"]) - 1
+            dxfs.set("count", str(dxf_id + 1))
+            new_parts = {st_name: etree.tostring(st, xml_declaration=True, encoding="UTF-8", standalone=True)}
+            for n, rr in refs.items():
+                root = etree.fromstring(zin.read(n), parser=parser)
+                pr = [int(r.get("priority")) for r in root.iter(S + "cfRule") if (r.get("priority") or "").isdigit()]
+                cf = etree.Element(S + "conditionalFormatting", sqref=" ".join(sorted(rr)))
+                rule = etree.SubElement(cf, S + "cfRule", type="expression", dxfId=str(dxf_id),
+                                        priority=str(max(pr, default=0) + 1))
+                etree.SubElement(rule, S + "formula").text = "TRUE"
+                after = next((ch for ch in root if isinstance(ch.tag, str)
+                              and ch.tag.rsplit("}", 1)[-1] in _WS_AFTER_CF), None)
+                if after is not None:
+                    after.addprevious(cf)
+                else:
+                    root.append(cf)
+                new_parts[n] = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+                n_cells += len(rr)
+            with zipfile.ZipFile(tmp, "w") as zout:
+                for info in zin.infolist():
+                    data = new_parts.get(info.filename)
+                    zout.writestr(info, data if data is not None else zin.read(info.filename),
+                                  compress_type=info.compress_type)
+        # chot: mo duoc + khong mat doi tuong nao so voi goc
+        from openpyxl import load_workbook
+
+        load_workbook(tmp).close()
+        if _office_lost(src_path, tmp):
+            raise ValueError("lost objects")
+        shutil.move(tmp, path)
+    except Exception as e:  # noqa: BLE001 - khong to duoc -> giu file chua to (van dung), bao
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        report.setdefault("warnings", []).append(
+            f"Không tô vàng được các ô cần xem lại trong file Excel ({type(e).__name__}) - xem danh sách trong báo cáo")
+        return 0
+    report["flag_marks"] = int(report.get("flag_marks", 0) or 0) + n_cells
+    report["flag_cells"] = sorted(f"{n.rsplit('/', 1)[-1]}!{r}" for n, rr in refs.items() for r in rr)
+    return n_cells
+
+
 def _inplace_xml_pass(src_path, dst_path, parts_re, translator, opts, report, progress=None):
     """Chep goi Office src -> dst NGUYEN BYTE; chi phan khop parts_re duoc dich chu tai cho."""
     import zipfile
@@ -1318,6 +1666,9 @@ def _inplace_xml_pass(src_path, dst_path, parts_re, translator, opts, report, pr
     with zipfile.ZipFile(src_path) as zin, zipfile.ZipFile(dst_path, "w") as zout:
         for info in zin.infolist():
             data = zin.read(info.filename)
+            _sk = (opts or {}).get("_g_sink")
+            if isinstance(_sk, dict):
+                _sk["_cur_part"] = info.filename  # FIXEYE F2: o nao can to vang (theo phan cua goi)
             if parts_re.match(info.filename):
                 try:
                     root = etree.fromstring(data, parser=etree.XMLParser(resolve_entities=False, huge_tree=True))
@@ -2048,21 +2399,13 @@ _TRANSLATORS = {
 }
 
 
-def _office_prefetch(src_path, ext, translator, opts):
-    """FIXT-3 (user 08:48 "Lỗi đâu sửa hết đó luôn"): truoc day moi o/doan Office
-    = 1 request Google (4 file that cua user: 101/82/32/23 don vi -> ~238 request,
-    nhieu CAPTCHA). Gio: 1 luot GHI chay DUNG ham dich cua file vao file tam (khong
-    dich, khong mang - _translate_para_text chi ghi text), roi lay truoc Google
-    THEO LO (prefetch_google: <=5000 byte, <=50 doan/lo, gian cach 5 s, lo thuat
-    ngu). Luot dich that sau do KHONG doi: tung doan van qua translate_text day du
-    (kiem tra so/gia tri bao ve tung doan, TM, giu goc + bao dung doan loi), chi lay
-    ban da co thay vi gui request. Moi loi o day -> bo qua (dich tung doan nhu cu)."""
-    pre = getattr(translator, "prefetch_google", None)
-    if pre is None:
-        return 0
+def _office_record(src_path, ext, translator, opts):
+    """Luot GHI (khong dich, khong mang): chay DUNG ham dich cua file vao file tam, _translate_para_text
+    chi ghi text se gui dich. Tra list text (nguyen o/doan)."""
     fn = translate_xlsx_inplace if ext == ".xlsx" else _TRANSLATORS.get(ext)
     if fn is None:
-        return 0
+        return []
+    import shutil
     import tempfile
 
     rec = []
@@ -2078,18 +2421,44 @@ def _office_prefetch(src_path, ext, translator, opts):
     except Exception:  # noqa: BLE001 - chi la toi uu
         rec = rec or []
     finally:
-        import shutil
-
         shutil.rmtree(tmpd, ignore_errors=True)
+    return rec
+
+
+def _split_rec(rec):
     paras, seen = [], set()
     for t in rec:
         for p in re.split(r"\n\s*\n", t):
             if p.strip() and p not in seen:
                 seen.add(p)
                 paras.append(p)
+    return paras
+
+
+def _office_prefetch(src_path, ext, translator, opts, state=None):
+    """FIXT-3 (user 08:48 "Lỗi đâu sửa hết đó luôn"): truoc day moi o/doan Office
+    = 1 request Google (4 file that cua user: 101/82/32/23 don vi -> ~238 request,
+    nhieu CAPTCHA). Gio: 1 luot GHI chay DUNG ham dich cua file vao file tam (khong
+    dich, khong mang - _translate_para_text chi ghi text), roi lay truoc Google
+    THEO LO (prefetch_google: <=5000 byte, <=50 doan/lo, gian cach 5 s, lo thuat
+    ngu). Luot dich that sau do KHONG doi: tung doan van qua translate_text day du
+    (kiem tra so/gia tri bao ve tung doan, TM, giu goc + bao dung doan loi), chi lay
+    ban da co thay vi gui request. Moi loi o day -> bo qua (dich tung doan nhu cu).
+
+    FIXEYE-3: (1) ngon ngu goc CUA CA FILE (src=auto) duoc dat TRUOC luot dich that va ca khi
+    khong lay truoc duoc (che do offline...) - quy tac tieng Viet (ten nguoi, viet tat, tu dien)
+    ap cho MOI o, ke ca o khong dau ("Thoa", "Atopi."); luot ghi chay lai voi ngon ngu da biet de
+    KHONG gui ten nguoi / o tu dien len Google. (2) state: danh sach doan + lo co bi dung giua
+    chung (CAPTCHA) -> _translate_para_text lay truoc lai phan con lai khi Google tra loi lai."""
+    pre = getattr(translator, "prefetch_google", None)
+    _auto = opts.get("src_lang") == "auto" and hasattr(translator, "src_lang_hint")
+    if pre is None and not _auto:
+        return 0
+    rec = _office_record(src_path, ext, translator, opts)
+    paras = _split_rec(rec)
     if not paras:
         return 0
-    if opts.get("src_lang") == "auto" and hasattr(translator, "src_lang_hint"):
+    if _auto:
         # FIXT-4 (do tren 4 file that cua user, Google gia): o Excel / doan ngan
         # langdetect doan bua -> moi o 1 nhom ngon ngu = 1 request rieng (o04: 12
         # request / 18 doan). Nhu PDF dat goi y ngon ngu CUA TRANG: dat ngon ngu cua
@@ -2102,11 +2471,61 @@ def _office_prefetch(src_path, ext, translator, opts):
             _lang = None
         if _lang:
             translator.src_lang_hint = _lang
-    try:
-        return int(pre(paras, opts["src_lang"], opts["dst_lang"], opts.get("glossary", {}),
-                       opts.get("specialty", "general")) or 0)
-    except Exception:  # noqa: BLE001
+            if str(_lang).lower().startswith("vi"):
+                # FIXEYE-3: ghi lai voi ngon ngu file da biet (bo o ten nguoi / tu dien khoi lo Google)
+                rec2 = _office_record(src_path, ext, translator, opts)
+                paras = _split_rec(rec2) if rec2 else paras
+    if pre is None or not paras:
         return 0
+    try:
+        got = int(pre(paras, opts["src_lang"], opts["dst_lang"], opts.get("glossary", {}),
+                      opts.get("specialty", "general")) or 0)
+    except Exception:  # noqa: BLE001
+        got = 0
+    if isinstance(state, dict):
+        state["paras"] = paras
+        state["done"] = set()
+        state["tries"] = 0
+        state["stopped"] = bool(getattr(translator, "last_prefetch_stopped", False))
+    return got
+
+
+OFFICE_REFETCH_MAX = 4  # FIXEYE-3: so lan toi da lay truoc lai phan con lai sau khi lo bi dung
+
+
+def _office_refetch(translator, opts, para_text):
+    """FIXEYE-3 (G3 v2 that: lo 50 doan dau bi CAPTCHA -> sau khi tich, 94 request TUNG O; truoc do
+    14): doan vua dich xong qua Google (Google dung duoc lai) ma lo lay truoc da dung giua chung ->
+    lay truoc LAI cac doan con lai theo lo. Moi loi -> bo qua (duong tung doan nhu cu)."""
+    sink = (opts or {}).get("_g_sink")
+    pf = sink.get("_pf") if isinstance(sink, dict) else None
+    if not isinstance(pf, dict) or not pf.get("paras"):
+        return
+    try:
+        for p in re.split(r"\n\s*\n", para_text or ""):
+            pf["done"].add(p)
+        if not pf.get("stopped") or pf.get("tries", 0) >= OFFICE_REFETCH_MAX:
+            return
+        if getattr(translator, "last_provider", None) != "google" or getattr(translator, "last_was_offline", False):
+            return
+        rest = [p for p in pf["paras"] if p not in pf["done"]]
+        if not rest:
+            pf["stopped"] = False
+            return
+        pre = getattr(translator, "prefetch_google", None)
+        if pre is None:
+            return
+        if getattr(translator, "verification_deferred", False):
+            return
+        for _bk in ("cooldown", "browser_block"):
+            _b = getattr(translator, _bk, None)
+            if _b is not None and _b.is_blocked("google"):
+                return  # Google van dang chan -> chua thu (khong ton luot)
+        pf["tries"] = pf.get("tries", 0) + 1
+        pre(rest, opts["src_lang"], opts["dst_lang"], opts.get("glossary", {}), opts.get("specialty", "general"))
+        pf["stopped"] = bool(getattr(translator, "last_prefetch_stopped", False))
+    except Exception:  # noqa: BLE001 - chi la toi uu
+        pass
 
 
 def translate_office(src_path, dst_path, translator, opts, progress=None):
@@ -2134,7 +2553,10 @@ def translate_office(src_path, dst_path, translator, opts, progress=None):
     sink = {}
     _hint0 = getattr(translator, "src_lang_hint", None)
     try:
-        _office_prefetch(src_path, ext, translator, opts)
+        _pf_state = {}
+        _office_prefetch(src_path, ext, translator, opts, _pf_state)
+        if _pf_state:
+            sink["_pf"] = _pf_state
         # FIXM: che do doc lai MOI doan -> user doi che do giua file thi doan con
         # lai dich theo che do moi (dang o (3) -> chi offline, 0 mang).
         if ext == ".xlsx":
@@ -2161,6 +2583,9 @@ def translate_office(src_path, dst_path, translator, opts, progress=None):
                 _lost = []
         if _lost:
             _keep_original_office(src_path, _tmp, _lost, report)
+        elif ext == ".xlsx" and sink.get("xlsx_flags") and not report.get("dnh_kept_file"):
+            # FIXEYE F2: SAU chot do-no-harm (quy tac to vang la phan them, khong phai chu dich)
+            _xlsx_apply_flags(src_path, _tmp, sink["xlsx_flags"], report)
             try:
                 from .error_codes import log_event
 

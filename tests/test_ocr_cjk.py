@@ -462,7 +462,7 @@ if not oe.rapidocr_available():
         "(pip install -r requirements.txt && python scripts/fetch_rapidocr_models.py)"
     )
 else:
-    from app import config
+    from app import config  # noqa: I001
     from scripts.ci_ocr_check import SAMPLES, cer_cjk, render_page, silent_errors_cjk
 
     tess = shutil.which("tesseract")

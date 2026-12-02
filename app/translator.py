@@ -19,13 +19,14 @@ Quy trinh dich 1 doan (de dat do chuan cao nhat):
   -> luu cache.
 """
 
-import contextlib
+import contextlib  # noqa: I001
 import hashlib
 import html as html_lib
 import json
 import math
 import os
 import re
+import unicodedata
 import sqlite3
 import sys
 import threading as _threading_mod
@@ -94,7 +95,10 @@ DATE_RE = re.compile(r"(?<![\d/.,:])\d{1,2}/\d{1,2}(?:/\d{2,4})?(?![\d/]|[.,]\d)
 # placeholder PUA cu) nam trong cache va cu tra ve hoai du code da sua.
 # v4 (R1): chon tien to placeholder theo doan + khoi phuc single-pass
 # (C-2) va kiem tra an toan truoc khi luu TM (C-3) - cache cu khong con dung.
-CACHE_VERSION = 5
+CACHE_VERSION = 6
+# v6 (FIXEYE F4, 01/12): goc tieng Viet giu chu viet tat IN HOA / diem "1,5đ" / ten trong ngoac
+# bang placeholder + khong chen giai nghia tieng Viet vao ban dich tieng Anh -> ban online cu
+# (vd "KN" -> "skills", "TB (lao) mast") KHONG duoc dung lai.
 # v5 (fix45 prov): dich vu ONLINE nhan ban goc thuan (khong con chen tu dien
 # tieng Viet giua cau) + ap thuat ngu SAU khi dich -> ban online cu (dich tu
 # cau tron Anh-Viet) khong dung lai. Ban OFFLINE (khoa "argos") khong doi
@@ -1434,6 +1438,10 @@ def _count_occurrences(text, value):
 # nham E-PLACE-01, ca doan giu goc (luot dich cong viec dung doan da noi gach -> qua).
 # Dem them tren ban goc DA NOI gach ngat dong (chu + gach + KHOANG TRANG + chu, hoac gach
 # mem U+00AD); mat that / thua that (khac CA hai cach dem) van bi loai.
+# FIX-F9: "Insulin- dependent" (gach + cach trong dong, sach F8 G1 Bang 5.7) -> "Insulin-dependent";
+# KHONG noi gach treo truoc lien tu ("pre- and post-", "α- or β-").
+_HYPHEN_SPACE_COMPOUND = re.compile(
+    r"(?<=[A-Za-z]{2})[-\u2010] (?=(?!(?:and|or|nor|to|versus|vs|than|but)\b)[a-z]{2})")
 _LINEBREAK_HYPHEN = re.compile(r"(?<=[^\W\d_])(?:[-\u2010\u2011]\s+|\u00ad\s*)(?=[^\W\d_])")
 
 
@@ -1701,6 +1709,83 @@ def _gloss_present(out, vi):
         return True
     pat = r"(?<!\w)" + r"\s+".join(re.escape(w) for w in nv.split(" ")) + r"(?!\w)"
     return re.search(pat, _gloss_norm(out)) is not None
+
+
+_GLOSS_NO_INSERT = frozenset("không chẳng chưa giảm tăng kém chống kháng phi bán tiền hậu siêu".split())
+
+
+def _gloss_present_for(out, vi, dst):
+    """FIXEYE-4: nhu _gloss_present; ban dich TIENG ANH chap nhan bien the hinh thai (thuat ngu
+    "eosinophils" <-> ban dich "Eosinophilic meningitis" - G2 v2 that: so khop chinh xac bao THIEU,
+    dich lai voi placeholder -> "Meningitis increases eosinophils")."""
+    if _gloss_present(out, vi):
+        return True
+    if str(dst or "").lower().startswith("vi"):
+        # "hệ miễn dịch" ~ "hệ thống miễn dịch": cac am tiet cua thuat ngu xuat hien DUNG THU TU,
+        # chen toi da 1 tu (Google viet day du hon, nghia khong doi).
+        syl = re.findall(r"[^\W_]+", _gloss_norm(vi))
+        toks = re.findall(r"[^\W_]+", _gloss_norm(out))
+        if len(syl) < 3:  # 2 am tiet ("suy tim"): phai dung nguyen cum ("suy giảm tim" != "suy tim")
+            return False
+        for st in range(len(toks)):
+            if toks[st] != syl[0]:
+                continue
+            j, gap, ok = st + 1, 0, True
+            for w in syl[1:]:
+                while j < len(toks) and toks[j] != w and gap < 1:
+                    if toks[j] in _GLOSS_NO_INSERT:  # tu doi nghia (không, giảm, tăng...) -> khong nhan
+                        break
+                    j += 1
+                    gap += 1
+                if j < len(toks) and toks[j] == w:
+                    j += 1
+                else:
+                    ok = False
+                    break
+            if ok:
+                return True
+        # FIXEYE-5 (nhom 6, G1 v3 that): cum dai >= 4 am tiet, Google DAO TRAT TU dung nghia
+        # ("distal limb weakness" -> "yếu chi đối xứng nghiêm trọng ở phần xa" ~ "yếu phần xa các chi"):
+        # moi am tiet noi dung co mat trong CUNG 1 cau, cua so <= so am tiet + 6, khong co tu doi nghia.
+        core = [w for w in syl if w not in ("các", "những", "của", "cac", "nhung", "cua")]
+        if len(core) >= 4:
+            for sent in re.split(r"[.;!?\n]+", _gloss_norm(out)):
+                st_toks = re.findall(r"[^\W_]+", sent)
+                win = len(syl) + 6
+                for i in range(len(st_toks)):
+                    if st_toks[i] not in core:
+                        continue
+                    seg = st_toks[i:i + win]
+                    if all(w in seg for w in core) and not any(t in _GLOSS_NO_INSERT for t in seg[:max(seg.index(w) for w in core) + 1]):
+                        return True
+        return False
+    if not str(dst or "").lower().startswith("en"):
+        return False
+    words = [w for w in re.findall(r"[^\W\d_]+", _gloss_norm(vi)) if len(w) >= 3]
+    if not words:
+        return False
+    toks = re.findall(r"[^\W\d_]+", _gloss_norm(out))
+    for w in words:
+        # bien the hinh thai HEP: eosinophils ~ eosinophilic, atopy ~ atopic; KHONG nhan "Atopium"
+        base = re.sub(r"(?:es|s|y)$", "", w) if len(w) > 4 else w
+        if not any(t == w or (t.startswith(base) and t[len(base):] in ("", "s", "es", "ic", "ia", "y", "ies", "al"))
+                   for t in toks):
+            return False
+    return True
+
+
+def _gloss_enforceable(orig, gstrict):
+    """FIXEYE-4 (G1 v2 that: 509 placeholder / 40 trong 41 request): CHI thuat ngu sau duoc DICH LAI
+    voi placeholder khi ban dich thieu: cum >= 2 tu, hoac tu don trong danh sach CHAT (Google that su
+    dich sai: anergy, toxoid, titre...). Tu don thong dung (syndrome, disease, infection, therapy,
+    acute...) -> GIU ban dich cua Google: che bang placeholder lam vo trat tu tieng Viet ("IPEX hiem
+    gap hoi chung", "Corticosteroid lieu phap") va sai nghia ("xuat vien noi dung")."""
+    k = " ".join(str(orig or "").lower().split())
+    # FIXEYE-5 (nhom 6): "distal limb weakness" khong con bi gui lai vi _gloss_present_for nhan ra ban
+    # dich Google da CO cum (thu tu tieng Viet khac) - quy tac cum >= 2 tu giu nguyen (logistics, y khoa).
+    if k in gstrict:
+        return True
+    return len(re.findall(r"[^\W\d_]+", k)) >= 2
 
 
 def _gloss_mask(text, hits, slots, slot_open):
@@ -3343,6 +3428,20 @@ class Translator:
             _exc.code = "E-OFF-01"
             raise _exc
         _qa_only = bool(errors) and not rate_limited and all("[E-TR-04]" in e for e in errors)
+        if google_rejected and not rate_limited:
+            # FIXEYE-5 (FIXEYE4 §5, G5 log 18:41): Google DA tra loi, ban dich bi kiem tra (so/gia tri bao
+            # ve) loai; offline tat (chi online) -> KHONG phai "Tất cả nhà cung cấp miễn phí đều lỗi" (cau
+            # do lam nguoi dung tuong mat mang / Google hong). Bao DUNG: doan giu goc + to vang, ly do kiem tra.
+            log_event("WARNING", "E-TR-05", "Google đã trả lời nhưng bản dịch không qua kiểm tra (số / thuật ngữ) "
+                      "- giữ nguyên bản gốc đoạn này và tô vàng", {"providers": ",".join(active)})
+            _exc = AllProvidersBlocked(
+                "Google đã trả lời nhưng bản dịch không qua kiểm tra (số / thuật ngữ): "
+                + " | ".join(self._user_errors(errors)),
+                blocked=list(active),
+            )
+            _exc.code = "E-TR-05"
+            _exc.online_rejected = True
+            raise _exc
         log_event(
             "ERROR",
             "E-TR-04" if _qa_only else "E-NET-03",
@@ -3530,6 +3629,26 @@ class Translator:
             pass
         return results
 
+    def _vi_source(self, src, para):
+        """FIXEYE-3 (G3 v2 that, src_lang=auto nhu app chay): goc la tieng Viet? Truoc day chi xet
+        DAU trong tung o -> o khong dau ("Thoa", "Atopi.", "Y2 YHCT-YHDP") bi coi la khong phai
+        tieng Viet -> khong bao ve / khong ap tu dien ("Thoa" -> "Dao", "Atopi" -> "Atopium").
+        Gio 'auto' -> dung CUNG cach chon ngon ngu goc cua request (_resolve_src: doan dai doan
+        duoc thi dung; doan ngan -> ngon ngu cua CA FILE / trang, src_lang_hint)."""
+        try:
+            from .vi_protect import is_vi_source
+
+            if is_vi_source(src, para):
+                return True
+            if str(src or "").lower() not in ("", "auto"):
+                return False
+            hint = getattr(self, "src_lang_hint", None)
+            if not hint or not str(hint).lower().startswith("vi"):
+                return False
+            return str(self._resolve_src(para or "", "auto") or "").lower().startswith("vi")
+        except Exception:  # noqa: BLE001 - quy tac them khong bao gio lam hong doan
+            return False
+
     def _resolve_src(self, text, src, dst=None):
         """FIXT-4: ngon ngu goc THAT dung cho request Google cua 1 khoi text (da bao
         ve). DUY NHAT 1 cach cho ca translate_raw lan lo lay truoc (prefetch_google,
@@ -3575,6 +3694,9 @@ class Translator:
         KHONG BAO GIO lam ket qua te hon duong tung dong.
         Tra ve so doan da lay duoc."""
         s = self.settings
+        # FIXEYE-3 (G3 v2: lo dau bi CAPTCHA -> 94 request tung o): lop tren biet lo da DUNG giua
+        # chung (bi chan / CAPTCHA / mat mang) de lay truoc lai phan con lai khi Google tra loi lai.
+        self.last_prefetch_stopped = False
         if not s.get("google_batch", True) or not paras:
             return 0
         # FIXF-P (G3e-B1; FIXM: dang o che do 3 -> 0 mang): che do (3) "Chỉ dịch
@@ -3586,8 +3708,10 @@ class Translator:
         if not chain or chain[0] != "google":
             return 0
         if self.verification_deferred or self.cooldown.is_blocked("google"):
+            self.last_prefetch_stopped = True
             return 0
         if self.browser_block.is_blocked("google") and self._use_browser():
+            self.last_prefetch_stopped = True
             return 0
         _mg = s.get("medical_glossary", False)
         _provider = self._primary_provider()
@@ -3601,7 +3725,11 @@ class Translator:
             try:
                 if self.tm.get(para, src, dst, specialty, glossary, _mg, _provider):
                     continue
-                text = self._protect_para(para, glossary, specialty)[0]
+                if self._ctx_lookup(para, dst) is not None:
+                    continue  # FIXEYE-4 RC2: da co ban luot 1 (du ngu canh) -> khong gui lai
+                if self._heading_gloss(para, src, dst) is not None or self._label_gloss(para, src, dst) is not None:
+                    continue  # FIXEYE-3/4: tieu de / nhan theo tu dien - khong gui Google
+                text = self._protect_para(para, glossary, specialty, src)[0]
             except Exception:  # noqa: BLE001 - lay truoc khong bao gio lam hong trang
                 continue
             if not text.strip():
@@ -3616,6 +3744,8 @@ class Translator:
         if not groups:
             return 0
         got, stopped = self._prefetch_groups(groups, dst)
+        if stopped:
+            self.last_prefetch_stopped = True
         if stopped or not s.get("google_batch_glossary", True):
             return got
         # FIXT-3 (real Google 2026-11-30 + fake repro): khi trang tach thanh nhieu doan,
@@ -3648,7 +3778,9 @@ class Translator:
             try:
                 if self.tm.get(para, src, dst, specialty, glossary, _mg, _provider):
                     continue
-                text, slots, slot_open, _pg, _terms = self._protect_para(para, glossary, specialty)
+                if self._ctx_lookup(para, dst) is not None:
+                    continue
+                text, slots, slot_open, _pg, _terms = self._protect_para(para, glossary, specialty, src)
                 g, type_n = self._gloss_dict_for(dst)
             except Exception:  # noqa: BLE001
                 continue
@@ -3668,9 +3800,11 @@ class Translator:
                 out = restore_protected_text(raw, slots)
             except Exception:  # noqa: BLE001
                 continue
-            if not [h for h in hits if not _gloss_present(out, h[3])]:
+            _gst = self._gloss_strict(dst)
+            _miss = [h for h in hits if not _gloss_present_for(out, h[3], dst) and _gloss_enforceable(h[2], _gst)]
+            if not _miss:
                 continue
-            masked, _gs = _gloss_mask(text, hits, slots, slot_open)
+            masked, _gs = _gloss_mask(text, _miss, slots, slot_open)
             mch = _split_google_chunks(masked)
             if len(mch) != 1 or (mch[0], _src, dst) in self._google_prefetch:
                 continue
@@ -3759,7 +3893,7 @@ class Translator:
                 break
         return got, any_stop
 
-    def _protect_para(self, para, glossary, specialty):
+    def _protect_para(self, para, glossary, specialty, src=None):
         """Buoc bao ve (URL/email, thuat ngu chuyen nganh, tu dien) cua
         translate_paragraph, tach rieng (fix45) de prefetch_google gui DUNG
         text ma duong tung dong se gui. Khong doi hanh vi."""
@@ -3773,6 +3907,14 @@ class Translator:
         #    luc khoi phuc (mat chu, nhan doi lieu). Moi buoc bao ve
         #    sau dung chung slot_open nay.
         slot_open = choose_slot_prefix(para)
+        # 0b. FIX-F9 (F8 G1): soft hyphen U+00AD + khoang trang = tu bi ngat dong
+        #     ("polypep\xad tide" -> Google "polypep ... dong") -> noi lien. Sach ma hoa
+        #     gach noi tu ghep thanh "-"+cach ("Insulin- dependent", "Drug- mediated") ->
+        #     noi lai "Insulin-dependent" (khong cat tu ghep; tranh placeholder
+        #     "__SD0__- dependent" lam dao tu). Khong noi gach treo "pre- and post-".
+        text = re.sub(r"\xad\s+", "", text)
+        if not self._vi_source(src, para):
+            text = _HYPHEN_SPACE_COMPOUND.sub("-", text)
         # 1. Bao ve URL / email (khong bao gio dich)
         for pat in (URL_RE, EMAIL_RE, DATE_RE):
 
@@ -3782,6 +3924,20 @@ class Translator:
                 return key
 
             text = pat.sub(_rep, text)
+        # 1b. FIXEYE F4 (EYEBALL 01/12, file Word/Excel that): goc TIENG VIET -> chu viet tat IN
+        #     HOA (KN, TB, ĐHY...), diem "1,5đ", ten nguoi trong ngoac giu NGUYEN (Google doan
+        #     nghia sai im lang: KN -> "skills", ĐHY -> "Cardinal University", 1,5đ -> "1.5 VND").
+        self._gloss_src = src
+        try:
+            from .vi_protect import protect_vi_source
+
+            if self._vi_source(src, para):
+                self._gloss_src = "vi"
+                text, slots = protect_vi_source(
+                    text, slots, slot_open, SLOT_CLOSE,
+                    medical=(specialty == "medical" or bool(self.settings.get("medical_glossary"))))
+        except Exception:  # noqa: BLE001 - bao ve them khong bao gio lam hong doan
+            pass
         # 2. Bao ve chuyen nganh - CHI 1 chuyen nganh duoc ap dung cho
         #    moi doan, dung chung dict slots (danh so placeholder tiep
         #    tuc, khong trung key). Logistics KHONG dung tu dien y khoa:
@@ -3886,6 +4042,53 @@ class Translator:
                 out = fixed
         return out
 
+    def _label_gloss(self, para, src, dst):
+        """FIXEYE-4 (G1 v2 that, Anh -> Viet): khoi CHI gom so La Ma / 1 chu cai (nhan hinh "(I)",
+        "a" -> Google dich "(tôi)", "một") -> giu nguyen; nhan ngan trong medical.EN_VI_LABELS
+        ("Target cell", "Nucleus", "Titre"...) -> ban dich dung nghia, khong goi Google."""
+        if not str(dst or "").lower().startswith("vi"):
+            return None
+        t = (para or "").strip()
+        if not t or len(t) > 40 or "\n" in t:
+            return None
+        if re.fullmatch(r"\(?(?:[IVXivx]{1,4}|[A-Za-z])\)?[.:]?", t):
+            self.stats["label_keep"] = self.stats.get("label_keep", 0) + 1
+            return para
+        try:
+            if self._vi_source(src, para):
+                return None
+            from .medical import EN_VI_LABELS
+        except Exception:  # noqa: BLE001
+            return None
+        core = t.rstrip(":.").strip()
+        val = EN_VI_LABELS.get(" ".join(core.lower().split()))
+        if val is None:
+            return None
+        if core.isupper() and len(core) > 1:
+            val = val.upper()
+        elif core[:1].islower():
+            val = val[:1].lower() + val[1:]
+        self.stats["label_gloss"] = self.stats.get("label_gloss", 0) + 1
+        return para.replace(core, val, 1) if core in para else val
+
+    def _heading_gloss(self, para, src, dst):
+        """FIXEYE-3: doan ngan dung 1 minh la tieu de y khoa ("5. DỰ PHÒNG", "Phân tử lượng") ->
+        ban dich dung theo tu dien (VI_EN_HEADINGS), khong goi Google (Google doan sai: "BACKUP",
+        "Quantum fraction"). Khong khop -> None."""
+        if not str(dst or "").lower().startswith("en"):
+            return None
+        try:
+            from .vi_protect import heading_gloss
+
+            if not self._vi_source(src, para):
+                return None
+            out = heading_gloss(para, dst)
+        except Exception:  # noqa: BLE001
+            return None
+        if out is not None:
+            self.stats["heading_gloss"] = self.stats.get("heading_gloss", 0) + 1
+        return out
+
     def _translate_paragraph_core(self, para, src, dst, glossary=None, specialty="general"):
         # fix45 (port VI BaseTranslator.translate): "no. 305" -> "No. 305"
         # TRUOC khi tra TM va gui dich (dich vu doc "no." thuong la phu dinh:
@@ -3906,6 +4109,16 @@ class Translator:
         # realfix G (P-F3): check_numbers so so theo quy uoc dau thap phan cua
         # dung cap ngon ngu nay (7.0 -> 7,0 tieng Viet la DUNG).
         self._num_langs = (src, dst)
+        _hg = self._heading_gloss(para, src, dst)
+        if _hg is not None:
+            return _hg
+        _lg = self._label_gloss(para, src, dst)
+        if _lg is not None:
+            return _lg
+        if _provider != "argos" and not self.settings.get("offline_only"):
+            _cx = self._ctx_lookup(para, dst)
+            if _cx is not None:
+                return _cx
         cached = self.tm.get(para, src, dst, specialty, glossary, _mg, _provider)
         if cached and _provider != "argos" and self._symbol_bad(para, cached):
             # realfix F: ban cache ONLINE cu (luu truoc khi co cong ky hieu)
@@ -3929,7 +4142,7 @@ class Translator:
                 self.stats["cache_hit"] += 1
                 self._mark_offline()
                 return off_cached
-        text, slots, slot_open, pre_gloss, terms = self._protect_para(para, glossary, specialty)
+        text, slots, slot_open, pre_gloss, terms = self._protect_para(para, glossary, specialty, src)
         self._offline_hint = (text, pre_gloss, terms, slots)
         # 3. Dich
         slotted = text  # text da bao ve, truoc khi gui provider
@@ -4018,7 +4231,10 @@ class Translator:
             # dien; ban tu dien lam mat lai ky hieu -> giu ban da qua cong).
             out, _flagged = self._online_symbol_gate(para, slotted, slots, slot_open, out, src, dst)
             _gated = out
+            _tf0 = getattr(self, "term_flag_count", 0)
             out = self._enforce_glossary(para, slotted, slots, slot_open, out, src, dst)
+            if getattr(self, "term_flag_count", 0) > _tf0:
+                _flagged = True  # FIXEYE-4: thuat ngu chat sai -> khong luu TM (lan sau van to vang)
             if out != _gated and self._symbol_bad(para, out) and not self._symbol_bad(para, _gated):
                 log_event(
                     "WARNING",
@@ -4041,20 +4257,92 @@ class Translator:
             self.stats["translated"] += 1
             return out
         self.tm.put(para, out, src, dst, specialty, glossary, _mg, _put_provider)
+        if _put_provider != "argos":
+            self._ctx_remember(para, out, src, dst)
         self.stats["translated"] += 1
         return out
+
+    # ---- FIXEYE-4 (ROOTCAUSE RC2): ban dich LUOT 1 (ca trang, du ngu canh) duoc dung lai o luot XUAT ----
+    # Luot xuat PDF doc/OCR lai va tach doan theo quy tac khac -> truoc day chi dung lai khi chu
+    # GIONG HET tung byte (TM), con lai gui Google LAN 2 tung khuc ngan mat ngu canh (G2 "5. DỰ PHÒNG"
+    # -> "BACKUP", luot 1 da dich dung "PREVENTION"). Nay: nho ban dich online da qua kiem tra theo
+    # khoa CHUAN HOA (khoang trang, gach noi mem, dau gach, ngat dong) va theo TUNG CAU (khi so cau goc
+    # = so cau dich va so lieu moi cap cau khop) -> khuc o luot xuat trung (ca doan hoac tron cau) lay lai
+    # ban luot 1, KHONG gui Google. Khong trung -> dich nhu cu (khong bao gio te hon truoc).
+    _CTX_SENT = re.compile(r"(?<=[.!?;])\s+(?=[\"“(\[]?[A-ZÀ-Ỹ0-9])")
+
+    @staticmethod
+    def _ctx_norm(t):
+        t = unicodedata.normalize("NFC", str(t or "")).replace("\u00ad", "")
+        t = re.sub(r"[\u2010\u2011\u2012\u2013\u2014\u2212]", "-", t)
+        t = t.replace("’", "'").replace("‘", "'").replace("“", '"').replace("”", '"')
+        t = re.sub(r"(\w)-\s+(?=[a-zà-ỹ])", r"\1", t)  # "polypep- tide" -> "polypeptide"
+        return " ".join(t.split())
+
+    def _ctx_remember(self, para, out, src, dst):
+        try:
+            mem = self.__dict__.setdefault("_ctx_mem", {})
+            if len(mem) > 20000:
+                mem.clear()
+            key = (str(dst or ""), self._ctx_norm(para))
+            if len(key[1]) < 2 or not str(out or "").strip():
+                return
+            mem[key] = out
+            so = self._CTX_SENT.split(key[1])
+            st = self._CTX_SENT.split(" ".join(str(out).split()))
+            if 2 <= len(so) == len(st):
+                pairs = list(zip(so, st))
+                if all(sorted(re.findall(r"\d+", a)) == sorted(re.findall(r"\d+", b)) for a, b in pairs):
+                    sm = self.__dict__.setdefault("_ctx_sent_mem", {})
+                    for a, b in pairs:
+                        if len(a.split()) >= 3:
+                            sm.setdefault((key[0], a), b)
+        except Exception:  # noqa: BLE001 - chi la bo nho phu
+            pass
+
+    def _ctx_lookup(self, para, dst):
+        try:
+            mem = self.__dict__.get("_ctx_mem")
+            if not mem:
+                return None
+            n = self._ctx_norm(para)
+            d = str(dst or "")
+            hit = mem.get((d, n))
+            if hit is None:
+                sm = self.__dict__.get("_ctx_sent_mem") or {}
+                parts = self._CTX_SENT.split(n)
+                outs = [sm.get((d, x)) for x in parts]
+                if parts and all(outs) and len(n.split()) >= 3:
+                    hit = " ".join(outs)
+            if hit is not None and self._symbol_bad(para, hit):
+                return None
+            if hit is not None:
+                self.stats["ctx_reuse"] = self.stats.get("ctx_reuse", 0) + 1
+            return hit
+        except Exception:  # noqa: BLE001
+            return None
 
     def _gloss_dict_for(self, dst):
         """Tu dien ap cho doan vua _protect_para: tu dien chuyen nganh
         tich hop (Anh->Viet) CHI khi dich sang tieng Viet; tu dien rieng
         cua user luon ap (user tu dinh nghia ban dich)."""
         ctx = getattr(self, "_gloss_ctx", None)
-        if not ctx:
+        _vien = None
+        try:  # FIXEYE F4: thuat ngu y khoa Viet -> Anh de nham (ai kiem / ai toan)
+            from .vi_protect import VI_EN_MEDICAL, is_vi_source
+
+            if str(dst or "").lower().startswith("en") and is_vi_source(getattr(self, "_gloss_src", None), ""):
+                _vien = VI_EN_MEDICAL
+        except Exception:  # noqa: BLE001
+            _vien = None
+        if not ctx and not _vien:
             return None, False
-        builtin, user_g, type_n = ctx
+        builtin, user_g, type_n = ctx or ({}, {}, False)
         g = {}
         if str(dst or "").lower().startswith("vi"):
             g.update(builtin)
+        if _vien:
+            g.update(_vien)
         g.update(user_g)
         return (g or None), (type_n and str(dst or "").lower().startswith("vi"))
 
@@ -4074,11 +4362,14 @@ class Translator:
         hits = _gloss_find(slotted, g, type_n)
         if not hits:
             return out
-        missing = [h for h in hits if not _gloss_present(out, h[3])]
+        gstrict = self._gloss_strict(dst)
+        missing = [h for h in hits if not _gloss_present_for(out, h[3], dst) and _gloss_enforceable(h[2], gstrict)]
         if not missing:
             self.stats["glossary_ok"] = self.stats.get("glossary_ok", 0) + 1
             return out
-        masked, gslots = _gloss_mask(slotted, hits, slots, slot_open)
+        # FIXEYE-4: CHI che thuat ngu THIEU (truoc day che MOI thuat ngu trong doan -> 52 placeholder/
+        # request, cau vo trat tu); thuat ngu da dung giu nguyen chu goc cho Google dich trong ngu canh.
+        masked, gslots = _gloss_mask(slotted, missing, slots, slot_open)
         prev_excl = getattr(self, "_exclude_providers", None)
         prev_skip = getattr(self, "_skip_argos", False)
         first_provider = getattr(self, "last_provider", None)
@@ -4111,12 +4402,13 @@ class Translator:
                 _i = len(out2) - len(_o)
                 out2 = out2[:_i] + _o[:1].lower() + _o[1:]
             self._validate_translation(para, masked, raw2, out2, slots, slot_open)
-            still = [h for h in hits if not _gloss_present(out2, h[3])]
+            still = [h for h in missing if not _gloss_present_for(out2, h[3], dst)]
             if still:
                 raise RuntimeError("dịch vụ bỏ placeholder thuật ngữ")
         except Exception as e:  # noqa: BLE001
             self.last_provider = first_provider
             self._note_glossary_miss(missing, str(e)[:80])
+            self._term_flag(missing, gstrict)
             return out
         self.stats["glossary_enforced"] = self.stats.get("glossary_enforced", 0) + 1
         log_event(
@@ -4126,6 +4418,37 @@ class Translator:
             {"provider": getattr(self, "last_provider", None) or "", "terms": len(missing)},
         )
         return out2
+
+    def _gloss_strict(self, dst):
+        """Tap thuat ngu CHAT (dich lai + to vang khi thieu): tu dien y khoa chat (Anh -> Viet),
+        moi thuat ngu Viet -> Anh (VI_EN_MEDICAL) va tu dien rieng cua nguoi dung."""
+        st = set()
+        try:
+            from .medical import MEDICAL_STRICT
+
+            if str(dst or "").lower().startswith("vi"):
+                st |= {k.lower() for k in MEDICAL_STRICT}
+        except Exception:  # noqa: BLE001
+            pass
+        ctx = getattr(self, "_gloss_ctx", None)
+        if ctx:
+            st |= {str(k).lower() for k in (ctx[1] or {})}
+        try:
+            from .vi_protect import VI_EN_MEDICAL
+
+            if str(dst or "").lower().startswith("en"):
+                st |= {k.lower() for k in VI_EN_MEDICAL}
+        except Exception:  # noqa: BLE001
+            pass
+        return st
+
+    def _term_flag(self, missing, gstrict):
+        """FIXEYE-4: thuat ngu CHAT van thieu sau khi dich lai -> dem term_flag_count; lop tren (PDF /
+        Office) TO VANG doan do (Google dich sai thuat ngu, khong sua duoc chac chan)."""
+        bad = [h for h in missing if " ".join(str(h[2]).lower().split()) in gstrict]
+        if bad:
+            self.term_flag_count = getattr(self, "term_flag_count", 0) + 1
+            self.last_term_flag = [h[2] for h in bad]
 
     def _note_glossary_miss(self, missing, why):
         self.stats["glossary_unenforced"] = self.stats.get("glossary_unenforced", 0) + 1
@@ -4273,7 +4596,18 @@ class Translator:
             )
             raise RuntimeError("Bản dịch còn sót ký tự giữ chỗ (E-PLACE-01)")
         # (b) Mat so (ke ca so khong duoc bao ve, vd nam, so dem).
-        msg = check_numbers(para, out, *(getattr(self, "_num_langs", None) or (None, None)))
+        _nl = getattr(self, "_num_langs", None) or (None, None)
+        msg = check_numbers(para, out, *_nl)
+        if msg:
+            # FIXEYE-5 (nhom 1): lech CHI do so viet bang chu ("cùng một loại" -> "the same",
+            # "thứ hai" -> "second") - moi chu so cua goc van con -> KHONG loai ca doan; lop tren
+            # (pdf_translate/office) tu do lai va TO VANG khoi de xem. Chu so mat -> van loai.
+            from .quality import number_words_only
+
+            if number_words_only(para, out, *_nl):
+                self.num_word_flag_count = getattr(self, "num_word_flag_count", 0) + 1
+                log_event("INFO", "E-NUM-02", "Số viết bằng chữ khác bản dịch - dịch và tô vàng", {"provider": provider})
+                msg = ""
         if msg:
             log_event(
                 "WARNING",
@@ -4560,7 +4894,10 @@ class Translator:
                 else:
                     masked.append(res)
             out = "\n\n".join(masked)
-            out = expand_abbr_first_use(out) if specialty == "medical" else expand_logistics_abbr_first_use(out)
+            # FIXEYE F4: giai nghia viet tat la TIENG VIET ("TB (lao)") -> CHI khi dich SANG tieng
+            # Viet (truoc day chen "(lao)" vao ban dich tieng Anh cua file Viet -> Anh).
+            if str(dst or "").lower().startswith("vi"):
+                out = expand_abbr_first_use(out) if specialty == "medical" else expand_logistics_abbr_first_use(out)
             for key, res in kept.items():
                 out = out.replace(key, res, 1)
             return out

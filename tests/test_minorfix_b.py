@@ -175,7 +175,8 @@ class B4LetterDigitCase(unittest.TestCase):
         ys, xs = np.where(ink)
         w = {"text": "c2", "conf": 88.0, "bbox": (xs.min(), ys.min(), xs.max() + 1, ys.max() + 1)}
         OE.fix_initial_case(im, [w])
-        self.assertEqual(w["text"], "C2")
+        # FIX-F9 NOGUESS: chu doc "c2" GIU NGUYEN (khong sua "C2"), chi to vang
+        self.assertEqual(w["text"], "c2")
         self.assertLessEqual(w["conf"], OE.CROSSCHECK_FLAG_CONF)
 
     def test_user_book_crop(self):

@@ -254,8 +254,9 @@ def _changed_px(sp, dp, rect, masks, where=False):
     THEO KHOI can biet khoi nao cham vung doi (FIXP, luat user 21:47/21:54)."""
     import numpy as np
 
-    a = sp.get_pixmap(clip=rect, dpi=72, alpha=False)
-    b = dp.get_pixmap(clip=rect, dpi=72, alpha=False)
+    # FIXEYE F2: chu thich danh dau vang (highlight / ghi chu cua app) KHONG phai noi dung trang
+    a = sp.get_pixmap(clip=rect, dpi=72, alpha=False, annots=False)
+    b = dp.get_pixmap(clip=rect, dpi=72, alpha=False, annots=False)
     h, w = min(a.h, b.h), min(a.w, b.w)
     if h <= 0 or w <= 0:
         return (0, None) if where else 0

@@ -2043,9 +2043,14 @@ def merge_into_result(res, vlm_text, src_lang, min_conf, rule="S"):
             unflag_texts.add(t)
     replaced = []  # luon rong: khong thay chu nao (giu khoa cho tuong thich)
     orig_low = list(res.get("low_conf_words") or [])
-    # FIXR: muc vang cua luat so / muc chua doc (ocr_engine) KHONG bao gio bi go.
-    sticky = set(res.get("low_sticky") or [])
-    keep = [x for x in orig_low if x in sticky or not (x in unflag_texts and x not in flagged_texts)]
+    # FIX-F9 (ROOTCAUSE-2b item 6a / E3): Kỹ nhất KHONG BAO GIO duoc GO vang cua Tesseract
+    # vi VLM "dong y" - dong y co the la can token sai (G2 p4: "(VII)" sai cua dong
+    # Antihemophilic bi ghep voi "(VII)" dung cua dong Proconvertin -> mat vang o so
+    # lieu sai). Truoc: tu VLM dong y + an toan (unflag_texts) bi go khoi low (chi tru
+    # low_sticky cua FIXR). Gio: giu NGUYEN toan bo low goc, chi THEM vang moi.
+    # "unflagged" trong stats chi con la thong tin (VLM dong y voi cac tu nay) - chung
+    # VAN vang tren file.
+    keep = list(orig_low)
     seen, low = set(), []
     for x in keep + flagged_texts:
         if x not in seen:
@@ -2225,9 +2230,13 @@ def page_image_png(img):
 
 def max_tokens_for(res, lang, img_size):
     """Gioi han token sinh: do that toi da 350 token/trang (ty le <= 0,81 token/ky
-    tu CJK, <= 0,30 Latin); cho du 1,5x + 128, toi thieu 600, khong vuot ctx."""
+    tu CJK, <= 0,30 Latin - TRU tieng Viet co dau); cho du 1,5x + 128, toi thieu 600, khong vuot ctx.
+    FIX-F9 (ROOTCAUSE-2b item 6b / E2): tieng Viet can toi ~1,2 token/ky tu (dau thanh
+    tach token) - muc cu 0,35 x 1,5 = 0,525 lam G2 p1/p4 ket thuc finish=length sau
+    ~9 phut, khong doc duoc gi. Tieng Viet: ty le 0,8 (-> 1,2 hieu dung, da do that
+    G2 p4 doc xong); Latin khac giu 0,35; CJK giu 0,85."""
     n = len(res.get("text") or "")
-    ratio = 0.85 if lang in CJK_LANGS else 0.35
+    ratio = 0.85 if lang in CJK_LANGS else (0.8 if lang == "vi" else 0.35)
     want = max(600, int(1.5 * ratio * n) + 128)
     prompt_est = int(img_size[0] * img_size[1] / (1449 * 2048) * 2159) + 64
     return min(want, CTX - prompt_est - 32)
@@ -2835,6 +2844,10 @@ class Manager:
                 return self._apply(res, rec, key, lang, min_conf, p, cached=True)
         with self.lock:
             if self.disabled:
+                # FIX-F9 (ROOTCAUSE-2b item 6c): cac trang sau trong cung job van phai NOI
+                # RO la dang dung Chuẩn vi thieu RAM (truoc: return res im lang).
+                if self.disabled in ("low_ram_standard", "ram"):
+                    return self._warn_lowram(res, free_ram_bytes())
                 return res
             if self.cancel_event.is_set():
                 return self._mark_incomplete(res, p)
@@ -2855,6 +2868,10 @@ class Manager:
                 key, why = choose_reader(fr0, installed)
                 if key is None:
                     self._fallback_standard(why)
+                    # FIX-F9 (ROOTCAUSE-2b item 6c): RAM guard (3.3 GB) ve Chuẩn -> NOI RO
+                    # qua warnings cua trang (truoc: chi _say, khong co callback thi im lang).
+                    if why == "low_ram_standard":
+                        return self._warn_lowram(res, fr0)
                     return res
                 if why == "low_ram":
                     self._say("ocr_vlm_fb_paddle")
@@ -2905,7 +2922,8 @@ class Manager:
                 self._stop_server()
                 self.disabled = "ram"
             self._say("ocr_vlm_lowram_stop", gb=f"{fr / GIB:.1f}", p=p or "?")
-            return res
+            # FIX-F9 (ROOTCAUSE-2b item 6c): dung giua chung vi thieu RAM -> NOI RO qua warnings.
+            return self._warn_lowram(res, fr)
         key = srv.key
         spec = MODELS[key]
         cb = self.notify
@@ -2932,7 +2950,8 @@ class Manager:
                 self._stop_server()
                 self.disabled = "ram"
             self._say("ocr_vlm_lowram_stop", gb=f"{(e.free or 0) / GIB:.1f}", p=p or "?")
-            return res
+            # FIX-F9 (ROOTCAUSE-2b item 6c): het RAM giua luc doc -> NOI RO qua warnings.
+            return self._warn_lowram(res, e.free)
         except PageReadError as e:
             with self.lock:
                 self.busy = False
@@ -3051,6 +3070,23 @@ class Manager:
             self._say("ocr_vlm_no_model")
         else:
             self._say("ocr_vlm_fb_standard")
+
+    def _warn_lowram(self, res, free):
+        """FIX-F9 (ROOTCAUSE-2b item 6c): RAM guard ve Chuẩn -> phai NOI RO cho user qua
+        warnings cua trang (kenh ben vung, toi duoc QA panel / bao cao), khong chi _say
+        (chi toi GUI callback neu co - chay script/headless thi im lang). Tra res moi
+        (khong sua res goc). free: byte con trong | None."""
+        try:
+            from .warn_i18n import wmsg
+
+            gb = f"{free / GIB:.1f}" if free else "?"
+            new = dict(res)
+            ws = list(new.get("warnings") or [])
+            ws.append(wmsg("ocr_vlm_lowram", gb=gb))
+            new["warnings"] = ws
+            return new
+        except Exception:  # noqa: BLE001 - canh bao khong bao gio lam hong trang
+            return res
 
 
 MANAGER = Manager()

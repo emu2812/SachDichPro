@@ -68,6 +68,11 @@ TEMPLATES = {
         "en": "{n} place(s) on the page had ink the first reading missed - re-read separately and highlighted in yellow (or the word next to it) for you to check",
         "fr": "{n} endroit(s) de la page contenaient de l'encre manquée à la première lecture - relus séparément et surlignés en jaune (ou le mot voisin) pour vérification",
     },
+    "ocr_page_budget": {
+        "vi": "Trang này đọc OCR quá {s} giây - đã dừng {n} lượt đọc lại/kiểm tra thêm để không bị treo; chữ đã đọc vẫn dịch, cả trang được ĐÁNH DẤU VÀNG để bạn đối chiếu với ảnh gốc",
+        "en": "OCR of this page took over {s} seconds - {n} extra re-read/check pass(es) were stopped so it would not hang; the text already read is still translated, and the whole page is MARKED IN YELLOW for you to compare with the original image",
+        "fr": "L'OCR de cette page a dépassé {s} secondes - {n} relecture(s)/vérification(s) supplémentaire(s) ont été arrêtées pour éviter un blocage ; le texte déjà lu est traduit et toute la page est MARQUÉE EN JAUNE pour comparaison avec l'image d'origine",
+    },
     "ocr_region_failed": {
         "vi": "Không đọc được {n} vùng (cột {c}) của trang này - mọi bộ đọc đều lỗi ở vùng đó; vùng đó được GIỮ NGUYÊN ảnh gốc, chưa dịch, các vùng còn lại vẫn đọc và dịch bình thường",
         "en": "{n} area(s) of this page (column {c}) could not be read - every OCR engine failed there; that area is KEPT as the original image, not translated, the rest of the page is read and translated as normal",
@@ -94,9 +99,9 @@ TEMPLATES = {
         "fr": "Parenthèses ouvrantes/fermantes non appariées : une parenthèse a pu être manquée - {n} caractère(s) autour surlignés en jaune pour vérification",
     },
     "ocr_digit_fix": {
-        "vi": "Đã tự sửa {n} chỗ chữ số bị đọc nhầm thành chữ cái (ví dụ S00 mg → 500 mg) - nên liếc lại các số đã tô vàng",
-        "en": "Automatically fixed {n} digit(s) misread as letters (e.g. S00 mg → 500 mg) - please glance at the numbers highlighted in yellow",
-        "fr": "{n} chiffre(s) lus comme des lettres corrigés automatiquement (ex. S00 mg → 500 mg) - vérifiez les nombres surlignés en jaune",
+        "vi": "Đã tô vàng {n} chỗ có thể đọc nhầm chữ số/chữ cái (ví dụ S00 mg ↔ 500 mg) - app KHÔNG tự sửa, bạn so với trang gốc",
+        "en": "Highlighted {n} spot(s) where digits/letters may be misread (e.g. S00 mg ↔ 500 mg) - not changed automatically, please check the original",
+        "fr": "{n} endroit(s) surligné(s) : chiffres/lettres peut-être mal lus (ex. S00 mg ↔ 500 mg) - non corrigé automatiquement, vérifiez l'original",
     },
     "ocr_blur_vi": {
         "vi": "Trang quá mờ (độ nét {s}): dấu hỏi và dấu sắc/ngã không phân biệt được bằng mắt máy - đã tô vàng {n} chữ có các dấu này để bạn kiểm tra (nên quét lại trang ở 300 dpi nếu được)",
@@ -119,6 +124,12 @@ TEMPLATES = {
         "vi": "Độ tin cậy trung bình thấp ({c}%) - nên hiệu chỉnh tay",
         "en": "Low average confidence ({c}%) - manual review recommended",
         "fr": "Confiance moyenne faible ({c} %) - relecture manuelle conseillée",
+    },
+    # FIX-F9 NOGUESS: cau cu khi app con TU SUA chu so (du an luu tu ban truoc) - chi de hien dung ngon ngu.
+    "legacy_ocr_digit_fix": {
+        "vi": "Đã tự sửa {n} chỗ chữ số bị đọc nhầm thành chữ cái (ví dụ S00 mg → 500 mg) - nên liếc lại các số đã tô vàng",
+        "en": "Automatically fixed {n} digit(s) misread as letters (e.g. S00 mg → 500 mg) - please glance at the numbers highlighted in yellow",
+        "fr": "{n} chiffre(s) lus comme des lettres corrigés automatiquement (ex. S00 mg → 500 mg) - vérifiez les nombres surlignés en jaune",
     },
     "legacy_ocr_vlm_fixed": {
         "vi": "Bộ đọc lại (Kỹ nhất) đã sửa {n} chữ, vẫn tô vàng để xem lại: {pairs}",
@@ -154,6 +165,13 @@ TEMPLATES = {
         "en": "The second reader (Best mode) failed on {n} pages in a row, so it was turned off from page {p}; the remaining pages use Standard OCR (results are complete, just not double-checked). Press Resume to try Best mode again.",
         "fr": "Le lecteur de relecture (mode Maximal) a échoué sur {n} pages d'affilée : désactivé à partir de la page {p} ; les pages restantes utilisent l'OCR Standard (résultat complet, mais sans seconde vérification). Cliquez sur Reprendre pour réessayer le mode Maximal.",
     },
+    # FIX-F9 (ROOTCAUSE-2b item 6c): RAM guard (3.3 GB) khong cho Kỹ nhất chay -> phai NOI
+    # RO cho user (truoc: chi ghi log noi bo, user khong biet minh dang dung Chuẩn).
+    "ocr_vlm_lowram": {
+        "vi": "Máy đang thiếu RAM trống ({gb} GB) nên trang này chỉ dùng OCR Chuẩn, KHÔNG được đọc lại bằng Kỹ nhất - đóng bớt chương trình rồi bấm Tiếp tục để bật lại Kỹ nhất.",
+        "en": "Low free memory ({gb} GB), so this page uses Standard OCR only and was NOT double-checked in Best mode - close some programs and press Resume to turn Best mode back on.",
+        "fr": "Mémoire libre insuffisante ({gb} Go) : cette page utilise l'OCR Standard uniquement et n'a PAS été vérifiée en mode Maximal - fermez quelques programmes puis cliquez sur Reprendre pour réactiver le mode Maximal.",
+    },
     "ocr_vlm_why_cut": {
         "vi": "bộ đọc dừng giữa chừng, kết quả bị cắt cụt",
         "en": "the reader stopped midway and the result was cut off",
@@ -170,9 +188,9 @@ TEMPLATES = {
         "fr": "Impossible de lire le texte {l} : le pack OCR d'Asie de l'Est (RapidOCR) est absent ou endommagé sur cet ordinateur - page d'origine conservée. Pour corriger : réinstallez SachDich Pro avec le dernier programme d'installation (le pack OCR d'Asie de l'Est est inclus), puis retraduisez cette page.",
     },
     "ocr_vi_medical_tone": {
-        "vi": "Đã sửa {n} chữ sai dấu thanh trong thuật ngữ y khoa (vd. \"suy tìm\" → \"suy tim\") - đã tô vàng để bạn kiểm lại",
-        "en": "Fixed {n} wrong tone mark(s) in Vietnamese medical terms (e.g. \"suy tìm\" → \"suy tim\") - highlighted for you to check",
-        "fr": "{n} accent(s) de ton corrigé(s) dans des termes médicaux vietnamiens (ex. « suy tìm » → « suy tim ») - surligné(s) pour vérification",
+        "vi": "Đã tô vàng {n} chữ có thể đọc sai dấu thanh (vd. \"suy tìm\" / \"suy tim\", \"bồ thể\" / \"bổ thể\") - app KHÔNG tự sửa, bạn xem lại chữ gốc",
+        "en": "Highlighted {n} word(s) that may have a misread Vietnamese tone mark (e.g. \"suy tìm\" / \"suy tim\") - not changed automatically, please check the original",
+        "fr": "{n} mot(s) surligné(s) : accent de ton vietnamien peut-être mal lu (ex. « suy tìm » / « suy tim ») - non corrigé automatiquement, vérifiez l'original",
     },
     "ocr_lang_auto": {
         "vi": "Tự nhận diện ngôn ngữ để đọc chữ: {lang}",
@@ -1027,6 +1045,7 @@ ERROR_TITLES = {
     "E-TR-02": ("Translated paragraph empty", "Paragraphe traduit vide"),
     "E-TR-03": ("Paragraph too long and cannot be split", "Paragraphe trop long, impossible à découper"),
     "E-TR-04": ("Offline translation failed the quality check", "La traduction hors ligne n'a pas passé le contrôle qualité"),
+    "E-TR-05": ("Google's translation failed the number/term check", "La traduction Google n'a pas passé le contrôle des nombres/termes"),
     "E-OFF-01": ("No offline pack for this language pair", "Aucun module hors ligne pour cette paire de langues"),
     "E-FIT-01": ("Translation does not fit the frame", "La traduction ne tient pas dans le cadre"),
     "E-GLYPH-01": ("Characters missing in the target font", "Caractères absents de la police cible"),

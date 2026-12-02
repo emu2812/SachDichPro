@@ -131,6 +131,11 @@ ERROR_CODES = {
         "action": "App không dùng bản dịch sai này (sai số liệu, đơn vị, mã hoặc lẫn chữ lạ). Đoạn được giữ lại và tự dịch lại khi Google dùng được; bấm Tiếp tục dịch để thử ngay.",
         "category": "dich",
     },
+    "E-TR-05": {
+        "title": "Bản dịch Google không qua kiểm tra số / thuật ngữ",
+        "action": "Google đã trả lời nhưng bản dịch làm lệch số, liều, đơn vị hoặc thuật ngữ được bảo vệ. App giữ nguyên bản gốc ĐÚNG câu/đoạn đó và tô vàng để bạn dịch tay; phần còn lại vẫn dịch bình thường. Không phải lỗi mạng.",
+        "category": "dich",
+    },
     "E-OFF-01": {
         "title": "Chưa có bộ dịch offline cho cặp ngôn ngữ này",
         "action": "Chế độ «Chỉ dịch offline» không dùng mạng và không gửi gì lên Google. Cần tải bộ dịch offline cho cặp ngôn ngữ này (nút «Tải bộ dịch offline…» hoặc Cài đặt › Dịch offline); tải xong, ứng dụng tự dịch tiếp các đoạn chưa dịch.",
@@ -357,6 +362,8 @@ def classify_exception(err):
                 return "E-OFF-01", "loi_dich"  # che do chi offline thieu goi - khong phai loi mang
             if getattr(err, "offline_qa_only", False):
                 return "E-TR-04", "loi_dich"  # fix45 p3: khong phai loi mang
+            if getattr(err, "code", "") == "E-TR-05":
+                return "E-TR-05", "loi_dich"  # FIXEYE-5: Google tra loi nhung bi kiem tra loai
             return "E-NET-03", "loi_dich"
         # Ban dich offline bi cong kiem tra tu choi (app/offline_mt) - so
         # ten lop de khong import vong.

@@ -403,6 +403,90 @@ MEDICAL_GLOSSARY = {
     "are given at": "được dùng với liều",
 }
 
+# FIXEYE-4 (FULLREAD 01/12, G1 v2 that - Google dich sai IM LANG thuat ngu mien dich hoc):
+# thuat ngu CHAT = Google dich mac dinh SAI nghia y khoa (anergy -> "di ung", toxoid -> "doc to",
+# titre -> "tieu de", parenteral -> "tiem tinh mach", cowpox -> "dau mua", ectopic -> "ngoai tu
+# cung"...). Chi tap nay (+ cum >= 2 tu) duoc dich lai voi placeholder khi ban dich thieu; con thieu
+# sau khi dich lai -> TO VANG. Tu don thong dung KHONG con bi che (xem translator._gloss_enforceable).
+MEDICAL_STRICT = {
+    "reticular dysgenesis": "loạn sản lưới",
+    "anergy": "vô ứng",
+    "t-cell anergy": "vô ứng tế bào T",
+    "toxoid": "giải độc tố",
+    "toxoids": "giải độc tố",
+    "tetanus toxoid": "giải độc tố uốn ván",
+    "nonself": "không phải bản thân",
+    "non-self": "không phải bản thân",
+    "self and nonself": "bản thân và không phải bản thân",
+    "parenteral": "ngoài đường tiêu hóa",
+    "per oral": "qua đường uống",
+    "cowpox": "đậu bò",
+    "aerodigestive tract": "đường hô hấp - tiêu hóa trên",
+    "aerodigestive tracts": "đường hô hấp - tiêu hóa trên",
+    "ectopic": "lạc chỗ",
+    "granulysin": "granulysin",
+    "inoculation injury": "tổn thương do kim đâm",
+    "titre": "hiệu giá",
+    "titres": "hiệu giá",
+    "titer": "hiệu giá",
+    "titers": "hiệu giá",
+    "secretory component": "thành phần tiết",
+    "fusion protein": "protein dung hợp",
+    "complement activation": "hoạt hóa bổ thể",
+    "complement system": "hệ thống bổ thể",
+    "complement components": "các thành phần bổ thể",
+    "complement fixation": "cố định bổ thể",
+    "complement cascade": "dòng thác bổ thể",
+    "humanized": "được nhân hóa",
+    "distal limb weakness": "yếu phần xa các chi",
+    "reverse transcriptase": "enzyme phiên mã ngược",
+    "regulatory t cells": "tế bào T điều hòa",
+    "host factors": "yếu tố vật chủ",
+    "target cell": "tế bào đích",
+    "target cells": "tế bào đích",
+    "pore-forming": "tạo lỗ",
+    "immunological synapse": "synapse miễn dịch",
+    "chronic persistent hepatitis": "viêm gan mạn tồn tại",
+    "chronic active hepatitis": "viêm gan mạn hoạt động",
+    "killed vaccines": "vắc xin bất hoạt",
+    "killed vaccine": "vắc xin bất hoạt",
+    "pentameric": "dạng pentamer",
+    "trimer": "trimer",
+    "trimerizes": "trime hóa",
+    "trimerize": "trime hóa",
+    "anti-influenza": "kháng cúm",
+    "relapsing–remitting": "tái phát - thuyên giảm",
+    "relapsing-remitting": "tái phát - thuyên giảm",
+    "hemato-immunoablation": "triệt đoạn miễn dịch - tạo máu",
+    "inflammatory bowel disease": "bệnh viêm ruột",
+    "insulin-dependent diabetes mellitus": "đái tháo đường phụ thuộc insulin",
+    "guillain–barré syndrome": "hội chứng Guillain–Barré",
+    "guillain-barré syndrome": "hội chứng Guillain–Barré",
+    "nerve conduction studies": "nghiên cứu dẫn truyền thần kinh",
+    "liver biopsy": "sinh thiết gan",
+    "naive repertoire": "kho tế bào naive",
+}
+MEDICAL_GLOSSARY.update(MEDICAL_STRICT)
+
+# FIXEYE-4: NHAN NGAN dung 1 minh (nhan hinh / tieu de cot, Anh -> Viet): Google dich tu don khong
+# ngu canh sai nghia ("Target cell" -> "Ô đích", "Nucleus" -> "hạt nhân", "Secretory" -> "thư ký",
+# "Pentamer" -> "ngũ giác", "Titre" -> "Tiêu đề", "Healing" -> "Chữa bệnh", "Carrier" -> "Người vận
+# chuyển"). Chi ap khi CA khoi dung bang nhan nay.
+EN_VI_LABELS = {
+    "target cell": "Tế bào đích", "target cells": "Tế bào đích", "nucleus": "Nhân tế bào",
+    "secretory": "Dạng tiết", "pentamer": "Pentamer (ngũ phân)", "dimer": "Dimer (nhị phân)",
+    "monomer": "Monomer (đơn phân)", "trimer": "Trimer (tam phân)", "titre": "Hiệu giá", "titer": "Hiệu giá",
+    "healing": "Khỏi bệnh", "host factors": "Yếu tố vật chủ", "carrier": "Người mang mầm bệnh",
+    "human subclasses": "Phân lớp ở người", "subclasses": "Phân lớp", "serum level": "Nồng độ huyết thanh",
+    "half-life": "Thời gian bán thải", "placental transfer": "Qua nhau thai", "membrane": "Màng",
+    "cytoplasm": "Bào tương", "mitochondrion": "Ty thể", "mitochondria": "Ty thể", "apoptosis": "Apoptosis (chết theo chương trình)",
+    "effector cell": "Tế bào hiệu ứng", "effector cells": "Tế bào hiệu ứng", "infection": "Nhiễm trùng",
+    "bid": "Bid", "bax": "Bax", "bak": "Bak", "fadd": "FADD", "fasl": "FasL", "fasr": "FasR",
+    "perforin": "Perforin", "granzyme": "Granzyme", "caspase": "Caspase", "apoptosome": "Apoptosome",
+    "time": "Thời gian", "weeks": "Tuần", "months": "Tháng", "years": "Năm", "symptoms": "Triệu chứng",
+    "recovery": "Hồi phục", "cirrhosis": "Xơ gan", "carcinoma": "Ung thư biểu mô",
+}
+
 # fix45 p3b: TIEU DE COT bang xet nghiem (o bang chi co dung cum nay). Dich
 # may 1 tu khong ngu canh: "Test" -> "Thử", "Interpretation" -> "Giải thích".
 # Chi ap khi CA O dung bang cum (khong dung trong cau van).
@@ -1014,7 +1098,8 @@ def protect_medical_text(text, slots=None, slot_open=None):
     # Chu viet tat y khoa (OR/ER/BP...): bao ve TRUOC khi dich vi may
     # dich rat de dich "OR" thanh "hoac". Chi khop chu hoa nguyen tu.
     for abbr in sorted(MEDICAL_ABBR, key=len, reverse=True):
-        out = re.sub(r"\b" + re.escape(abbr) + r"\b", lambda m: _slot(m.group(0)), out)
+        # FIX-F9: khong che tu dinh gach+cach vao tu sau ("X- dependent") - cat tu ghep.
+        out = re.sub(r"\b" + re.escape(abbr) + r"\b(?![-\u2010]\s+[a-z])", lambda m: _slot(m.group(0)), out)
     # Cum Latin giu nguyen - thay TAT CA lan xuat hien, khong chi lan dau.
     # BAT BUOC co ranh gioi tu (?<!\w)/(?!\w): khong co ranh gioi thi
     # "per se" khop giua "hyper sensitive" ("hy__SD0__nsitive"),
@@ -1029,6 +1114,10 @@ def protect_medical_text(text, slots=None, slot_open=None):
     # Ten thuoc (tu don)
     def _drug_sub(m):
         word = m.group(0)
+        # FIX-F9 (F8 G1 Bang 5.7 "__SD0__- dependent diabetes"): ten thuoc dinh gach (+cach)
+        # vao tu thuong sau = tu ghep -> KHONG che (placeholder cat tu ghep, Google dao tu).
+        if re.match(r"[-\u2010]\s*[a-z]", m.string[m.end():m.end() + 3]):
+            return word
         return _slot(word) if _is_drug(word) else word
 
     out = re.sub(r"\b[A-Za-z][A-Za-z\-]{3,}\b", _drug_sub, out)
@@ -1150,6 +1239,15 @@ def _expand_one_abbr(text, abbr, meaning, allcaps):
         return text
     pat = re.compile(r"\b" + re.escape(abbr) + r"\b")
     for m in pat.finditer(text):
+        # FIXEYE-4 (G1 v2 that): KHONG mo rong khi viet tat da duoc dinh nghia ngay truoc trong
+        # ngoac "secretory component (SC)" -> "(SC (đường tiêm dưới da))", hay la 1 phan cua ten
+        # "HIV-1" -> "HIV (vi-rút ...)-1", "CD4-" / "-SC".
+        _pv = text[: m.start()][-1:]
+        _nx = text[m.end():][:1]
+        if _pv == "(" and _nx == ")":
+            continue
+        if _nx in ("-", "\u2010", "\u2011", "\u2013") or _nx.isdigit() or _pv in ("-", "\u2010", "\u2011"):
+            continue
         if abbr == "IV":
             prev = re.search(r"([^\W\d_]+)\s*$", text[: m.start()])
             if prev and prev.group(1).lower() in _ROMAN_PREV:

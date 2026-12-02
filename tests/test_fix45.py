@@ -685,12 +685,14 @@ def _b23(ts, key=(0, 0)):
 
 _x = _b23(["Với", "suy", "tìm", "phân"])
 _r23 = _fmt(_x)
-check("N23 'suy tìm' (sai dau, khong to vang) -> sua 'suy tim' + TO VANG",
-      _r23 == [("tìm", "tim")] and _x[0]["words"][2]["text"] == "tim"
+# FIXEYE-4 (ROOTCAUSE RC3, "Da dày" -> "Dạ dày"): OCR KHONG BAO GIO tu thay chu - chi TO VANG + goi y.
+check("N23 'suy tìm' (sai dau) -> TO VANG + goi y 'tim', chu giu nguyen (FIXEYE-4 RC3)",
+      len(_r23) == 1 and _x[0]["words"][2]["text"] == "tìm" and _x[0]["words"][2].get("tone_suggest") == "tim"
       and _x[0]["words"][2]["conf"] <= 40, str(_x))
 _x = _b23(["viêm", "phối,", "mắc"])
 _fmt(_x)
-check("N23b 'viêm phối,' -> 'viêm phổi,' giu dau cau", _x[0]["words"][1]["text"] == "phổi,", str(_x))
+check("N23b 'viêm phối,' -> goi y 'phổi,' giu dau cau, chu giu nguyen", _x[0]["words"][1].get("tone_suggest") == "phổi,"
+      and _x[0]["words"][1]["text"] == "phối,", str(_x))
 _x = _b23(["đi", "tìm", "người", "suy", "tim"])
 check("N23c chu dung / khong phai thuat ngu -> KHONG doi, khong to vang",
       _fmt(_x) == [] and all(w["conf"] == 96 for w in _x[0]["words"]))
@@ -699,11 +701,11 @@ check("N23d khac dong -> khong ghep cap", _fmt(_x) == [])
 _x = _b23(["Với", "suy", "tìm", "phân"])
 _x[0]["text"] = "Với suy tìm phân\nsuất tống máu"
 _fmt(_x)
-check("N23f text cua block (dung de ghep chu ra) cung duoc sua", _x[0]["text"] == "Với suy tim phân\nsuất tống máu",
+check("N23f text cua block giu NGUYEN (khong sua chu)", _x[0]["text"] == "Với suy tìm phân\nsuất tống máu",
       repr(_x[0]["text"]))
 _x = _b23(["SUY", "TÌM"])
 _fmt(_x)
-check("N23e giu kieu chu HOA", _x[0]["words"][1]["text"] == "TIM", str(_x))
+check("N23e goi y giu kieu chu HOA", _x[0]["words"][1].get("tone_suggest") == "TIM", str(_x))
 
 # N24 - to vang hang loat (moi chu co dau) chi khi trang tieng Viet THAT SU mo.
 check("N24 nguong to vang dau tieng Viet: blur_heavy 54 / mo 1.0px 108 < nguong < scan 203-261",

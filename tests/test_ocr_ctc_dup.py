@@ -91,11 +91,11 @@ arr, text, wr = line(
     [("に", 0.494, box(181, 204)), ("に", 0.998, box(204, 228))], [(189, 219)], 233
 )
 t2, w2, nd, fl = run(arr, text, wr)
-check("CI: 1 hinh chu doc 2 lan -> bo 1 ban", nd == 1 and t2 == "高血圧のに血", repr(t2))
-check("CI: word_result con 1 'に'", [c[0] for c in w2].count("に") == 1, str([c[0] for c in w2]))
+check("CI FIX-F9 NOGUESS: 1 hinh chu doc 2 lan -> GIU ca 2 + to vang ca 2", nd == 0 and t2 == text and len(fl) == 2, repr(t2))
+check("CI: word_result con 2 'に'", [c[0] for c in w2].count("に") == 2, str([c[0] for c in w2]))
 kept = [i for i, c in enumerate(w2) if c[0] == "に"]
-check("CI: giu ban tin cay hon (0.998)", kept and float(w2[kept[0]][1]) > 0.9, str(w2))
-check("CI: ky tu con lai bi to vang", set(kept) <= set(fl) and bool(kept), f"{fl} {kept}")
+check("CI: ca 2 ban deu giu, ban 0.998 van tin cay", len(kept) == 2 and float(w2[kept[1]][1]) > 0.9, str(w2))
+check("CI: ca 2 ky tu bi to vang", set(kept) <= set(fl) and len(kept) == 2, f"{fl} {kept}")
 
 # 2) Lap THAT ("にに" 2 hinh chu o 2 o): KHONG duoc bo, khong to vang.
 arr, text, wr = line(
@@ -143,7 +143,7 @@ arr, text, wr = line(
     [("に", 0.494, box(181, 204)), ("に", 0.998, box(204, 228))], [(189, 219)], 233
 )
 t2, w2, nd, fl = run(arr, "高血圧の に に血", wr)
-check("bo ky tu van giu khoang trang", nd == 1 and t2.split() == ["高血圧の", "に血"], repr(t2))
+check("FIX-F9 NOGUESS: khong bo ky tu, giu khoang trang + to vang ca 2", nd == 0 and t2 == "高血圧の に に血" and len(fl) == 2, repr(t2))
 
 # --- Phan 2: trang that tu anh CI run #37 (anh day du - cat dong thi det
 # thu nho khac va loi khong con tai hien) --------------------------------

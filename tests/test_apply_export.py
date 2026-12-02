@@ -907,10 +907,18 @@ check(
 )
 
 
+def _no_annot(page):
+    """FIXEYE-4: o ngan duoc to vang 'lone' -> annot Highlight; PyMuPDF dem ca hinh cua annot trong
+    get_drawings -> dem luoi bang tren BAN SAO da bo annot (luoi ke cua trang van phai du nguyen)."""
+    d = fitz.open()
+    d.insert_pdf(page.parent, from_page=page.number, to_page=page.number, annots=False)
+    return d[0]
+
+
 def _line_items(page):
     """So doan thang ('l') - luoi bang; redaction them cac fill rect
     ('re') nen khong dem tong so drawing."""
-    return sum(1 for d in page.get_drawings() for it in d["items"] if it[0] == "l")
+    return sum(1 for d in _no_annot(page).get_drawings() for it in d["items"] if it[0] == "l")
 
 
 _s9 = fitz.open(_src9)

@@ -179,6 +179,9 @@ a = Analysis(
         "app.vi_lexicon",
         # FIXI-S (v1.6.7, G3h H-9): tu dien tieng Duc cho luat S (ocr_vlm import trong ham).
         "app.de_lexicon",
+        # FIXEYE/FIX-F9 (v1.6.7): bao ve nguon tieng Viet + bigram OCR - import trong ham (gom thang, phong xa).
+        "app.vi_protect",
+        "app.vi_bigrams",
         # v1.6.6: RapidOCR nap lop RapidOCR bang import dong (lazy
         # __getattr__) - PyInstaller khong tu thay, phai gom thang.
         "rapidocr",
