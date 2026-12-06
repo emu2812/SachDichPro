@@ -12,6 +12,15 @@ Chien luoc do chinh xac (can cu benchmark 2026):
 Moi block tra ve: {text, bbox, conf (0-100), engine}.
 """
 
+def _sd_note(where, err=None):  # 1.6.8 E3/G2: cho 'except: pass' ghi log ma E-INT-02 (khong im lang)
+    try:
+        from .silent_log import note
+
+        note(where, err)
+    except Exception:  # noqa: BLE001
+        return
+
+
 import difflib
 import math
 import os
@@ -98,7 +107,33 @@ def normalize_ocr_mode(value):
     return mode if mode in OCR_MODES else "auto"
 
 
-def page_needs_ocr(text_char_count, ocr_mode="auto", has_scan_image=None):
+_HIDDEN_FONT_RE = re.compile(r"glyphless|occulta", re.I)
+
+
+def page_text_visibility(page):
+    """PMT-8b/KS-1 (1.6.8): dem ky tu chu cua trang (ca chu trong Form XObject) theo
+    'nhin thay' / 'an'. An = che do ve 3/7 (alpha 0 trong get_text dict) hoac phong lop
+    OCR (GlyphLessFont cua Tesseract/OCRmyPDF, Occulta). Tra (tong, an). Loi -> (0, 0)."""
+    total = hidden = 0
+    try:
+        d = page.get_text("dict")
+    except Exception:  # noqa: BLE001 - khong doc duoc -> khong ket luan gi
+        return 0, 0
+    for b in d.get("blocks", []):
+        if b.get("type") != 0:
+            continue
+        for ln in b.get("lines", []):
+            for sp in ln.get("spans", []):
+                n = len((sp.get("text") or "").strip())
+                if not n:
+                    continue
+                total += n
+                if sp.get("alpha", 255) == 0 or _HIDDEN_FONT_RE.search(sp.get("font") or ""):
+                    hidden += n
+    return total, hidden
+
+
+def page_needs_ocr(text_char_count, ocr_mode="auto", has_scan_image=None, visible_char_count=None):
     """Quyet dinh 1 trang co can OCR khong. Tra ve (can_ocr, ly_do).
     ly_do: 'ocr_tat' / 'bat_buoc' / 'it_chu' / 'du_chu' / 'it_chu_khong_anh'.
     has_scan_image: True = trang co anh scan phu gan kin trang (trang
@@ -129,16 +164,27 @@ def page_needs_ocr(text_char_count, ocr_mode="auto", has_scan_image=None):
     # co hinh lon van co hang tram ky tu nen khong roi vao nhanh nay.
     if has_scan_image is True and text_char_count < SCAN_TEXT_SPARSE_MAX:
         return True, "it_chu_co_anh"
+    # PMT-8b (1.6.8): trang scan co LOP OCR AN cu (may scan/Acrobat/OCRmyPDF) - du chu
+    # nhung hau het la chu an -> chu NHIN THAY thua nhu M1 -> phai tu OCR (Tesseract/Lens),
+    # khong dich lop OCR cu (sai ma khong to vang). Trang so that co chu nhin thay
+    # nhieu -> khong doi.
+    if (
+        has_scan_image is True
+        and visible_char_count is not None
+        and visible_char_count < SCAN_TEXT_SPARSE_MAX
+    ):
+        return True, "lop_ocr_an"
     return False, "du_chu"
 
 
-def decide_page_ocr(text, settings=None, has_scan_image=None):
+def decide_page_ocr(text, settings=None, has_scan_image=None, visible_char_count=None):
     """Doc che do OCR tu settings (mac dinh 'auto') roi quyet dinh
     trang co can OCR khong. settings thieu khoa 'ocr_mode' -> 'auto'.
     has_scan_image xem page_needs_ocr()."""
     settings = settings or {}
     return page_needs_ocr(
-        len((text or "").strip()), settings.get("ocr_mode", "auto"), has_scan_image
+        len((text or "").strip()), settings.get("ocr_mode", "auto"), has_scan_image,
+        visible_char_count=visible_char_count,
     )
 
 
@@ -290,20 +336,20 @@ def available_engines(tesseract_cmd=None, deep=None):
                 pytesseract.pytesseract.tesseract_cmd = tesseract_cmd
             pytesseract.get_tesseract_version()
             out.append("tesseract")
-        except Exception:
-            pass
+        except Exception as _sd_e:
+            _sd_note("ocr_engine.available_engines", _sd_e)
     try:
         import easyocr  # noqa
 
         out.append("easyocr")
-    except Exception:
-        pass
+    except Exception as _sd_e:
+        _sd_note("ocr_engine.available_engines", _sd_e)
     try:
         import paddleocr  # noqa
 
         out.append("paddleocr")
-    except Exception:
-        pass
+    except Exception as _sd_e:
+        _sd_note("ocr_engine.available_engines", _sd_e)
     if rapidocr_available() if deep else rapidocr_available(deep=False):
         out.append("rapidocr")
     return out
@@ -643,8 +689,8 @@ def _win_short_path(path):
         n = ctypes.windll.kernel32.GetShortPathNameW(str(path), buf, 1024)
         if 0 < n < 1024 and buf.value:
             return buf.value
-    except Exception:
-        pass
+    except Exception as _sd_e:
+        _sd_note("ocr_engine._win_short_path", _sd_e)
     return path
 
 
@@ -1699,8 +1745,8 @@ def _components(mask):
         return [
             (int(x), int(y), int(x + w), int(y + h), int(a)) for x, y, w, h, a in st[1:n].tolist()
         ]
-    except Exception:  # noqa: BLE001 - khong co cv2 -> tu gan nhan (anh rat nho)
-        pass
+    except Exception as _sd_e:  # noqa: BLE001 - khong co cv2 -> tu gan nhan (anh rat nho)
+        _sd_note("ocr_engine._components", _sd_e)
     H, W = mask.shape
     seen = [[False] * W for _ in range(H)]
     m = mask.tolist()
@@ -2636,8 +2682,8 @@ def _strip_protected_word(t):
             _VI_WORDS_CACHE = VI_WORDS
         if _VI_WORDS_CACHE is not None and core.lower() in _VI_WORDS_CACHE:
             return True
-    except Exception:  # noqa: BLE001 - thieu tu dien -> chi bao ve theo do dai
-        pass
+    except Exception as _sd_e:  # noqa: BLE001 - thieu tu dien -> chi bao ve theo do dai
+        _sd_note("ocr_engine._strip_protected_word", _sd_e)
     return False
 
 
@@ -3450,8 +3496,8 @@ def rapidocr_models_dir(keys=("det", "multi")):
         import rapidocr
 
         cands.append(os.path.join(os.path.dirname(rapidocr.__file__), "models"))
-    except Exception:
-        pass
+    except Exception as _sd_e:
+        _sd_note("ocr_engine.rapidocr_models_dir", _sd_e)
     names = [RAPIDOCR_MODEL_FILES[k] for k in keys]
     for d in cands:
         if d and os.path.isdir(d) and all(os.path.isfile(os.path.join(d, n)) for n in names):
@@ -3522,8 +3568,8 @@ def prewarm_async(src_lang=None, delay=2.0):
             if delay:
                 time.sleep(delay)
             _rapid_import_probe()
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as _sd_e:  # noqa: BLE001
+            _sd_note("ocr_engine._run", _sd_e)
 
     t = threading.Thread(target=_run, name="sachdich-prewarm-ocr", daemon=True)
     t.start()
@@ -5868,21 +5914,21 @@ def _vi_ctx_index():
             from .vi_bigrams import VI_BIGRAMS
 
             pairs |= set(VI_BIGRAMS)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as _sd_e:  # noqa: BLE001
+            _sd_note("ocr_engine._vi_ctx_index", _sd_e)
         vals = []
         try:
             from .medical import MEDICAL_GLOSSARY
 
             vals += list(MEDICAL_GLOSSARY.values())
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as _sd_e:  # noqa: BLE001
+            _sd_note("ocr_engine._vi_ctx_index", _sd_e)
         try:
             from .vi_protect import VI_EN_HEADINGS, VI_EN_MEDICAL
 
             vals += list(VI_EN_MEDICAL) + list(VI_EN_HEADINGS)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as _sd_e:  # noqa: BLE001
+            _sd_note("ocr_engine._vi_ctx_index", _sd_e)
         for v in vals:
             syl = [unicodedata.normalize("NFC", x).lower() for x in str(v).split()]
             for a, b in zip(syl, syl[1:]):
@@ -6345,8 +6391,8 @@ def guess_latin_lang(words, installed=None):
             if c.prob >= 0.80 and tl in installed:
                 best = code
             break
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as _sd_e:  # noqa: BLE001
+        _sd_note("ocr_engine.guess_latin_lang", _sd_e)
     return best
 
 
@@ -6567,8 +6613,8 @@ def ocr_page(img, src_lang, settings, tesseract_cmd=None, progress=None):
         from . import perf_policy as _perf
 
         _perf.checkpoint()
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as _sd_e:  # noqa: BLE001
+        _sd_note("ocr_engine.ocr_page", _sd_e)
     _LAYER_FAILS.n = 0
     _LAYER_FAILS.first = None
     src_lang = canon_lang(src_lang)
@@ -6593,6 +6639,33 @@ def ocr_page(img, src_lang, settings, tesseract_cmd=None, progress=None):
     res["degraded_layers"] = n
     res["layer_error"] = getattr(_LAYER_FAILS, "first", None)
     res.setdefault("tess_lang", tess_lang_for(src_lang))
+    # 1.6.8 B1 (user 2026-12-02 19:52/20:10): Google Lens doc lai trang - cho khac bo doc trong may ->
+    # TO VANG; Lens loi/bi chan -> giu ket qua tren + thong bao. Tat / che do (3) -> khong gui gi.
+    try:
+        from . import ocr_lens
+
+        res = ocr_lens.apply_lens(img, res, src_lang, settings)
+    except Exception as e:  # noqa: BLE001 - lop phu khong bao gio lam mat trang
+        if type(e).__name__ == "LensWaitStopped":
+            raise  # user bam Dung khi dang cho Lens (che do Chi Lens) -> dung dot, khong doc may lang le
+        _log_event("WARNING", "E-OCR-LENS", f"Lop Google Lens loi, giu ket qua trong may: {e}", {"layer": "ocr_lens"})
+        res["degraded_layers"] = int(res.get("degraded_layers", 0) or 0) + 1
+        res["layer_error"] = res.get("layer_error") or f"ocr_lens: {e}"
+        try:  # 1.6.8: KHONG lang le dung bo doc may - Chi Lens: to vang ca trang + bao; Tu dong: bao + doc lai sau
+            from . import config as _cfg
+            from . import ocr_lens as _ol
+
+            _m = _cfg.ocr_reader_of(settings)
+            if _m != "machine" and _ol.lens_allowed(settings)[0]:
+                res["ocr_by"] = "machine"
+                if _m == "lens_only":
+                    _n = _ol._yellow_all(res, "lens_failed")
+                    res.setdefault("warnings", []).append(wmsg("ocr_lens_only_bad", why=wmsg("ocr_lens_why_error"), n=_n))
+                else:
+                    res["lens_pending"] = "error"
+                    res.setdefault("warnings", []).append(wmsg("ocr_lens_auto_fb", why=wmsg("ocr_lens_why_error")))
+        except Exception as _e2:  # noqa: BLE001
+            _sd_note("ocr_engine.ocr_page.lens_fallback", _e2)
     # OCRV (v1.6.7): Q90 + luat 'x' o MOI muc doc - chi THEM to vang, khong doi
     # chu/do tin cay (do that 23 trang: bat '04-25', '4.1)', 'x'->'×').
     try:
@@ -6618,7 +6691,9 @@ def ocr_page(img, src_lang, settings, tesseract_cmd=None, progress=None):
             low.extend(x for x in extra if x not in low)
             res["low_conf_words"] = low
         res["ocr_read_mode"] = "standard"
-        if str((settings or {}).get("ocr_read_mode", "standard")) == "best":
+        if str((settings or {}).get("ocr_read_mode", "standard")) == "best" and res.get("ocr_by") != "lens":
+            # 1.6.8 (3 che do OCR): trang Lens doc -> chu = DUNG chu Lens; Ky nhat (doc lai + thay chu vang) chi cho
+            # trang bo doc trong may doc
             res = ocr_vlm.second_read(img, res, src_lang, settings)
     except Exception as e:  # noqa: BLE001 - lop phu khong bao gio lam mat trang
         _log_event("WARNING", "E-OCR-02", f"Lop ocr_vlm loi, giu ket qua Chuan: {e}", {"layer": "ocr_vlm"})
@@ -7021,6 +7096,10 @@ def _ocr_page_impl(img, src_lang, settings, tesseract_cmd=None, progress=None):
         "low_sticky": low_sticky,
         # FIXR: vung OCR hong (moi engine loi) - toa do anh goc; buoc xuat giu anh goc rieng vung nay.
         "failed_regions": failed_regions,
+        # FIX-PC1 (user 2026-12-04 11:21 "tôi cần cả" dau/chan trang): so trang thuan o mep KHONG dich (anh goc giu
+        # nguyen) nhung KHONG duoc mat khoi ban ghi -> Word dat vao chan/dau trang that, xuat chu khac co du so trang
+        "page_numbers": [{"text": str(b.get("text") or "").strip(), "bbox": tuple(b["bbox"])}
+                         for b in removed if b.get("bbox") and str(b.get("text") or "").strip()],
     }
 
 
@@ -7043,6 +7122,7 @@ def selftest_main(args):
 
         settings = dict(config.DEFAULT_SETTINGS)
         settings["ocr_engine"] = "auto"
+        settings["ocr_lens"] = False  # 1.6.8 B1: tu kiem OCR (CI/PC) do RIENG bo doc cua app, khong goi Lens
         tess = config.find_tesseract(settings)
         rep["tesseract"] = tess
         # D12: thu muc tessdata THAT dung (CI kiem: phai la cua goi kem)
@@ -7230,8 +7310,8 @@ def _perf_register():
         from . import perf_policy as _perf
 
         _perf.on_release(release_ocr_models)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as _sd_e:  # noqa: BLE001
+        _sd_note("ocr_engine._perf_register", _sd_e)
 
 
 _perf_register()

@@ -19,7 +19,16 @@ Quy trinh dich 1 doan (de dat do chuan cao nhat):
   -> luu cache.
 """
 
-import contextlib  # noqa: I001
+def _sd_note(where, err=None):  # 1.6.8 E3/G2: cho 'except: pass' ghi log ma E-INT-02 (khong im lang)
+    try:
+        from .silent_log import note
+
+        note(where, err)
+    except Exception:  # noqa: BLE001
+        return
+
+
+import contextlib
 import hashlib
 import html as html_lib
 import json
@@ -484,8 +493,8 @@ class ProviderCooldown:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(self._until, f)
             os.replace(tmp, self.path)
-        except Exception:
-            pass
+        except Exception as _sd_e:
+            _sd_note("translator._save", _sd_e)
 
     def is_blocked(self, provider):
         until = self._until.get(provider)
@@ -532,8 +541,8 @@ def _parse_retry_after(err):
     if secs is not None:
         try:
             return max(0, min(int(round(float(secs))), _COOLDOWN_MAX_SECONDS))
-        except (TypeError, ValueError, OverflowError):
-            pass
+        except (TypeError, ValueError, OverflowError) as _sd_e:
+            _sd_note("translator._parse_retry_after", _sd_e)
     m = re.search(r"retry[- ]after[^0-9]*(\d+)", str(err), re.IGNORECASE)
     d = re.search(
         r"retry[- ]after\s*[:=]?\s*((?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),\s*\d{1,2}\s+\w{3}\s+\d{4}\s+"
@@ -629,8 +638,8 @@ class TranslationMemory:
             if conn is not None:
                 try:
                     conn.commit()
-                except Exception:
-                    pass
+                except Exception as _sd_e:
+                    _sd_note("translator.close", _sd_e)
                 conn.close()
 
     def __enter__(self):
@@ -643,8 +652,8 @@ class TranslationMemory:
     def __del__(self):
         try:
             self.close()
-        except Exception:
-            pass
+        except Exception as _sd_e:
+            _sd_note("translator.__del__", _sd_e)
 
     def get(
         self,
@@ -692,8 +701,8 @@ class TranslationMemory:
                     ),
                 )
                 conn.commit()
-        except Exception:
-            pass
+        except Exception as _sd_e:
+            _sd_note("translator.put", _sd_e)
 
 
 def chunk_paragraphs(paragraphs, max_chars=3500):
@@ -1432,7 +1441,7 @@ def _count_occurrences(text, value):
         return (text or "").count(value)
 
 
-# MINORFIX-C F1 (cong PC that 2026-11-30, B5/A4 xuat bo cuc sach A tr.545): chu cua
+# MINORFIX-C F1 (cong PC that 2026-11-30, B5/A4 xuat bo cuc sach Roitt tr.545): chu cua
 # khoi PDF giu dau GACH NOI NGAT DONG ("alemtu- zumab"); Google noi lai thanh "alemtuzumab"
 # -> ban dich co 2 lan gia tri bao ve, ban goc dem duoc 1 (lan dau bi ngat) -> (d) loai
 # nham E-PLACE-01, ca doan giu goc (luot dich cong viec dung doan da noi gach -> qua).
@@ -1449,11 +1458,36 @@ def _dehyphenate(text):
     return _LINEBREAK_HYPHEN.sub("", text or "")
 
 
+_BREAK_PAIR = re.compile(r"\b([A-Za-z]{2,})[-\u2010] ([a-z]{2,})\b")
+
+
+def _join_breaks_seen_in_para(text):
+    """PREP-6 (1.6.8, G3 test_minorc_pdf_f1): "rituxi- mab" (gach ngat dong con trong chu sach) -> "rituximab"
+    CHI khi dang noi lien xuat hien o CHO KHAC trong cung doan (bang chung tu chinh van ban, khong doan chu).
+    Truoc day _HYPHEN_SPACE_COMPOUND bien no thanh "rituxi-mab" -> bao ve thanh gia tri rieng, ban dich ra
+    "rituxi-mab" va dem gia tri bao ve lech -> E-PLACE-01 gia -> CA DOAN giu nguyen chua dich (co tu 1.6.7).
+    Tu ghep that ("Insulin- dependent") khong co dang noi lien trong doan -> giu nhu cu."""
+    if not text or "- " not in text and "\u2010 " not in text:
+        return text
+
+    def _rep(m):
+        joined = m.group(1) + m.group(2)
+        rest = text[:m.start()] + " " + text[m.end():]
+        if re.search(r"(?<![^\W\d_])" + re.escape(joined) + r"(?![^\W\d_])", rest, re.IGNORECASE):
+            return joined
+        return m.group(0)
+
+    return _BREAK_PAIR.sub(_rep, text)
+
+
+_GLUE_HYPHEN = re.compile(r"(?<=[^\W\d_])[-\u2010\u2011](?=[^\W\d_])")
+
+
 def _protected_count_ok(para, out, value):
     """So lan gia tri bao ve trong ban dich khop ban goc - tinh ca truong hop ban goc
     ngat dong bang gach noi ma ban dich da noi lai (hoac nguoc lai).
 
-    GATEFIX (cong PC that 2026-11-30 G1, sach A tr.177 + sach B tr.130, Google that):
+    GATEFIX (cong PC that 2026-11-30 G1, Roitt tr.177 + Chapel tr.130, Google that):
     (1) gach noi tu ghep bi ngat dong ("peptide- containing") -> noi gach thanh
     "peptidecontaining" lam MAT lan nhac -> so lan "dung" co the la so dem tren ban goc
     THO hoac ban goc da noi gach -> lay so LON hon cua moi ben (mat 1 lan nhac van lech). (2) gia tri bao ve KHONG co chu so (ten thuat ngu/thuoc, vd "peptide")
@@ -1463,7 +1497,17 @@ def _protected_count_ok(para, out, value):
     # so lan "that" trong ban goc = nhieu hon trong 2 cach dem (noi gach lam hien ra lan nhac
     # bi ngat "alemtu- zumab", hoac lam mat lan nhac trong tu ghep "peptide- containing")
     want = max(_count_occurrences(para, value), _count_occurrences(_dehyphenate(para), value))
+    if value and "-" in value and ("- " in (para or "") or "\u2010 " in (para or "")):
+        # V168-NEXT-1 (G4 p3 "high- dose co- trimoxazole", 1.6.8): _protect_para noi tu ghep "co- trimoxazole"
+        # -> "co-trimoxazole" (_HYPHEN_SPACE_COMPOUND / _join_breaks_seen_in_para) TRUOC khi bao ve, nen gia tri bao ve
+        # co gach ma ban goc tho thi "co- trimoxazole" -> dem tren goc tho = 0, ban dich = 1 -> E-PLACE-01 gia ->
+        # cau giu nguyen tieng Anh. Dem them tren goc DA chuan hoa dung nhu buoc bao ve (khong noi long: van phai khop).
+        _np = _HYPHEN_SPACE_COMPOUND.sub("-", _join_breaks_seen_in_para(para))
+        want = max(want, _count_occurrences(_np, value))
     got = max(_count_occurrences(out, value), _count_occurrences(_dehyphenate(out), value))
+    if got < want and value and "-" not in value:
+        # PREP-6: "rituxi-mab" (gach ngat dong da bi dinh lien) van la 1 lan nhac cua "rituximab"
+        got = max(got, _count_occurrences(_GLUE_HYPHEN.sub("", _dehyphenate(out)), value))
     if got == want:
         return True
     if got > want and value and not re.search(r"\d", value):
@@ -1977,8 +2021,8 @@ class Translator:
             # VI: 1 OutageBackoff cho moi GoogleTranslator (= moi tai lieu).
             GOOGLE_OUTAGE.reset()
             attach_outage_listener(self)
-        except Exception:  # noqa: BLE001 - trang thai khong bao gio lam hong dich
-            pass
+        except Exception as _sd_e:  # noqa: BLE001 - trang thai khong bao gio lam hong dich
+            _sd_note("translator.__init__", _sd_e)
         # fix45 (user 20:56): nut "Mo cua so Google Dich" mo lai cua so bat
         # cu luc nao (ca khi dang dich). 1 khoa cho viec TAO/BO worker trinh
         # duyet (luong GUI + luong dich khong bao gio tao 2 cua so); 1 luong
@@ -2021,8 +2065,8 @@ class Translator:
         if cb:
             try:
                 cb("google", text)
-            except Exception:
-                pass
+            except Exception as _sd_e:
+                _sd_note("translator._on_google_outage", _sd_e)
     def _notice_real_profile_fallback(self, exc):
         """MINORFIX-C F3-notice: Chrome hang ngay (ho so that) khong ket noi duoc ->
         app tu chuyen sang ho so rieng. Bao user NGAY, 1 LAN / phien (khong lap lai
@@ -2044,8 +2088,8 @@ class Translator:
         if cb:
             try:
                 cb("google", text)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as _sd_e:  # noqa: BLE001
+                _sd_note("translator._notice_real_profile_fallback", _sd_e)
 
     def clear_provider_block(self, provider):
         """Xoa cooldown cua 1 provider (dung khi provider da hoi, hoac
@@ -2066,6 +2110,20 @@ class Translator:
             "INFO", "E-VERIFY-02", "Google da duoc xac minh, dich tiep", {"provider": "google"}
         )
         return True
+
+    def google_window_state(self):
+        """1.6.8 muc 0: hoi cua so Google DANG MO trang thai trang (chi doc, khong
+        tai/khong mo cua so). None = khong biet (chua co cua so, cua so dang dich,
+        worker cu). Dung trong vong cho cua online_policy de dich tiep NGAY khi
+        user da tich xac minh sau lan het gio 600 s."""
+        w = getattr(self, "_browser_worker", None)
+        fn = getattr(w, "page_state", None) if w is not None else None
+        if fn is None:
+            return None
+        try:
+            return fn()
+        except Exception:  # noqa: BLE001
+            return None
 
     def defer_google_verification(self):
         """User bam 'De sau' o hop xac minh Google: nho de lan dich sau
@@ -2128,6 +2186,19 @@ class Translator:
         GUI hien thong bao nhe + nut 'De sau'. Khong dung
         last_verification_url (bien do danh cho duong requests + hop
         mo trinh duyet he thong)."""
+        # V168-NEXT-7c (live 06/12 09:26, PC): worker da nhan ra trang xac minh va dua cua
+        # so len NGAY, nhung log khong ghi gi toi khi het 600 s -> khong truy vet duoc. Ghi
+        # 1 dong ngay luc bat dau cho (moi lan cho 1 dong, khong lap).
+        if not getattr(self, "browser_verification_active", False):
+            try:
+                log_event(
+                    "WARNING",
+                    "E-VERIFY-02",
+                    "Google cần bạn xác minh trong cửa sổ Google Dịch - đã đưa cửa sổ lên, chờ bạn tick",
+                    {"provider": "google", "kind": "captcha" if "sorry" in (url or "") or not url else "page"},
+                )
+            except Exception:  # noqa: BLE001
+                pass
         self.browser_verification_active = True
         self.last_browser_verification_url = url
         # realfix B2: user da chon "Dịch offline ngay" (hoac dang Tam dung /
@@ -2154,8 +2225,8 @@ class Translator:
         self._wait_cancel_reason = reason
         try:
             worker.cancel()
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as _sd_e:  # noqa: BLE001
+            _sd_note("translator._interrupt_online_waits", _sd_e)
         done = getattr(self, "_browser_wait_done", None) or _threading_mod.Event()
 
         def _again():
@@ -2167,8 +2238,8 @@ class Translator:
                     return
                 try:
                     w.cancel()
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as _sd_e:  # noqa: BLE001
+                    _sd_note("translator._again", _sd_e)
 
         _threading_mod.Thread(target=_again, name="sachdich-cancel-wait", daemon=True).start()
         return True
@@ -2365,8 +2436,8 @@ class Translator:
         if worker is not None:
             try:
                 worker.close()
-            except Exception:
-                pass
+            except Exception as _sd_e:
+                _sd_note("translator.close_browser_worker", _sd_e)
         return True
 
     def cancel_browser_verification(self):
@@ -2378,8 +2449,8 @@ class Translator:
         if worker is not None:
             try:
                 worker.cancel()
-            except Exception:
-                pass
+            except Exception as _sd_e:
+                _sd_note("translator.cancel_browser_verification", _sd_e)
         self.defer_google_verification()
         return True
 
@@ -2477,8 +2548,8 @@ class Translator:
             # dot mat Google, roi N3 quyet dinh (khong bao gio N x 600 s).
             try:
                 self.browser_block.mark_blocked("google", retry_after=_google_block_seconds(None))
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as _sd_e:  # noqa: BLE001
+                _sd_note("translator._ask", _sd_e)
             err = RateLimitedError("Google hết thời gian chờ xác minh (600s)")
             err.browser_path = True
             raise err
@@ -2510,8 +2581,8 @@ class Translator:
                     # doan sau khong mo lai cho xac minh, dich offline ngay.
                     try:
                         self.browser_block.mark_blocked("google", retry_after=_google_block_seconds(None))
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as _sd_e:  # noqa: BLE001
+                        _sd_note("translator._ask", _sd_e)
                 log_event("INFO", "E-NET-03", "Người dùng đã chọn - dừng chờ xác minh Google ngay", {"reason": reason})
                 raise self.online_policy.interrupted(reason) from None
             self.defer_google_verification()
@@ -2555,8 +2626,8 @@ class Translator:
         try:
             if w is not None and (not hasattr(w, "is_open") or w.is_open()):
                 return "open"
-        except Exception:
-            pass
+        except Exception as _sd_e:
+            _sd_note("translator.google_window_status", _sd_e)
         return "closed"
 
     def set_google_window_mode(self, choice):
@@ -2632,8 +2703,8 @@ class Translator:
                 if on_done is not None:
                     try:
                         on_done(*res)
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as _sd_e:  # noqa: BLE001
+                        _sd_note("translator._run", _sd_e)
 
             t = _threading.Thread(target=_run, name="google-window-reopen", daemon=True)
             self._reopen_thread = t
@@ -2967,8 +3038,8 @@ class Translator:
             if on_done:
                 try:
                     on_done(n)
-                except Exception:
-                    pass
+                except Exception as _sd_e:
+                    _sd_note("translator._run", _sd_e)
 
         self._upgrade_thread = _th.Thread(target=_run, name="sachdich-offline-upgrade", daemon=True)
         self._upgrade_thread.start()
@@ -3005,7 +3076,7 @@ class Translator:
             # FIXT-4: DUNG 1 ham voi prefetch_google (_resolve_src) - truoc day lo
             # lay truoc dung "auto" cho khoi ngan con day dung goi y trang -> khoa
             # khong khop -> moi o bang/nhan hinh ngan gui RIENG 1 request (that:
-            # 20/32 request xuat file tren 5 trang sach A).
+            # 20/32 request xuat file tren 5 trang Roitt).
             _det = detect_language(text)
             src = self._resolve_src(text, src, dst)
             if src != "auto" and src != _det:
@@ -3224,8 +3295,8 @@ class Translator:
                             if cb:
                                 try:
                                     cb()
-                                except Exception:
-                                    pass
+                                except Exception as _sd_e:
+                                    _sd_note("translator.translate_raw", _sd_e)
                     else:
                         self._offline_announced = False
                         if self.online_policy.prompted:
@@ -3542,8 +3613,8 @@ class Translator:
 
             GOOGLE_OUTAGE.reset()
             self.outage_notice = None
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as _sd_e:  # noqa: BLE001
+            _sd_note("translator.reset_batch_flags", _sd_e)
         reset_browser_backends()
         self._browser_unavailable = False
         # fix45 (VI: NetworkBlock() moi cho moi tai lieu tren duong trinh
@@ -3625,8 +3696,8 @@ class Translator:
                 + ", ".join(f"{r['provider']}={r['status']}" for r in results),
                 {},
             )
-        except Exception:
-            pass
+        except Exception as _sd_e:
+            _sd_note("translator.check_providers", _sd_e)
         return results
 
     def _vi_source(self, src, para):
@@ -3669,7 +3740,7 @@ class Translator:
             # trang da la ngon ngu dich (vd trang tieng Viet co nhan tieng Anh) -> dung
             # ngon ngu doan duoc, khong ep "vi->vi" (Google tra y nguyen).
             return detected
-        # Khoi ngan (o bang, nhan hinh, tieu de): langdetect doan bua (that, sach A:
+        # Khoi ngan (o bang, nhan hinh, tieu de): langdetect doan bua (that, Roitt:
         # "Principal molecular forms", "Serum (~...), tissues" -> ngon ngu khac) -> moi
         # khoi thanh 1 nhom ngon ngu rieng = 1 request rieng, va Google nhan sai
         # ngon ngu goc. Cung he chu voi trang -> dung ngon ngu cua trang.
@@ -3725,7 +3796,9 @@ class Translator:
             try:
                 if self.tm.get(para, src, dst, specialty, glossary, _mg, _provider):
                     continue
-                if self._ctx_lookup(para, dst) is not None:
+                if self._flag_memo_has(para, src, dst, specialty, glossary, _mg, _provider):
+                    continue  # PREP-8 lean 1: da co ban (co co) trong phien -> khong gui lai
+                if self._ctx_lookup(para, dst, self._ctx_cfg(specialty, glossary, _mg, _provider)) is not None:
                     continue  # FIXEYE-4 RC2: da co ban luot 1 (du ngu canh) -> khong gui lai
                 if self._heading_gloss(para, src, dst) is not None or self._label_gloss(para, src, dst) is not None:
                     continue  # FIXEYE-3/4: tieu de / nhan theo tu dien - khong gui Google
@@ -3778,7 +3851,9 @@ class Translator:
             try:
                 if self.tm.get(para, src, dst, specialty, glossary, _mg, _provider):
                     continue
-                if self._ctx_lookup(para, dst) is not None:
+                if self._flag_memo_has(para, src, dst, specialty, glossary, _mg, _provider):
+                    continue  # PREP-8 lean 1: da co ban (co co) trong phien -> khong gui lai
+                if self._ctx_lookup(para, dst, self._ctx_cfg(specialty, glossary, _mg, _provider)) is not None:
                     continue
                 text, slots, slot_open, _pg, _terms = self._protect_para(para, glossary, specialty, src)
                 g, type_n = self._gloss_dict_for(dst)
@@ -3914,6 +3989,7 @@ class Translator:
         #     "__SD0__- dependent" lam dao tu). Khong noi gach treo "pre- and post-".
         text = re.sub(r"\xad\s+", "", text)
         if not self._vi_source(src, para):
+            text = _join_breaks_seen_in_para(text)  # PREP-6: "rituxi- mab" + "rituximab" trong doan -> noi
             text = _HYPHEN_SPACE_COMPOUND.sub("-", text)
         # 1. Bao ve URL / email (khong bao gio dich)
         for pat in (URL_RE, EMAIL_RE, DATE_RE):
@@ -3936,8 +4012,8 @@ class Translator:
                 text, slots = protect_vi_source(
                     text, slots, slot_open, SLOT_CLOSE,
                     medical=(specialty == "medical" or bool(self.settings.get("medical_glossary"))))
-        except Exception:  # noqa: BLE001 - bao ve them khong bao gio lam hong doan
-            pass
+        except Exception as _sd_e:  # noqa: BLE001 - bao ve them khong bao gio lam hong doan
+            _sd_note("translator._rep", _sd_e)
         # 2. Bao ve chuyen nganh - CHI 1 chuyen nganh duoc ap dung cho
         #    moi doan, dung chung dict slots (danh so placeholder tiep
         #    tuc, khong trung key). Logistics KHONG dung tu dien y khoa:
@@ -4116,7 +4192,7 @@ class Translator:
         if _lg is not None:
             return _lg
         if _provider != "argos" and not self.settings.get("offline_only"):
-            _cx = self._ctx_lookup(para, dst)
+            _cx = self._ctx_lookup(para, dst, self._ctx_cfg(specialty, glossary, _mg, _provider))
             if _cx is not None:
                 return _cx
         cached = self.tm.get(para, src, dst, specialty, glossary, _mg, _provider)
@@ -4130,6 +4206,9 @@ class Translator:
             if _provider == "argos" or self.settings.get("offline_only"):
                 self._mark_offline()
             return cached
+        _fm = self._flag_memo_get(para, src, dst, specialty, glossary, _mg, _provider)
+        if _fm is not None:
+            return _fm
         off_cached = None
         if _provider != "argos" and not offline_disabled(self.settings):  # G3a: chi online
             # Da co ban offline DA KIEM cho doan nay (cache rieng khoa "argos"):
@@ -4148,6 +4227,13 @@ class Translator:
         slotted = text  # text da bao ve, truoc khi gui provider
         self._skip_argos = bool(off_cached)
         self._last_from_prefetch = False
+        # V168-NEXT-8b (A3 live 18:27-18:37): doan CHI con placeholder / dau cau sau bao ve (vd nhan hinh "IL-2" ->
+        # "__SD0__") khong co gi de dich -> KHONG gui Google (truoc day gui "__SD0__" 2 lan lien, lan 2 treo 600 s roi
+        # bao "het thoi gian cho xac minh" du trang Google binh thuong). Ban dich = chinh doan goc (khoi phuc slot).
+        if slots and not re.sub(r"__S[DXYZQWVU]\d+__|[\W_]", "", text):
+            self._offline_hint = None
+            self.stats["slot_only_skip"] = self.stats.get("slot_only_skip", 0) + 1
+            return restore_protected_text(text, slots)
         try:
             out = self.translate_raw(text, src, dst)
         except (AllProvidersBlocked, GoogleVerificationNeeded, VerificationDeferredError):
@@ -4181,8 +4267,8 @@ class Translator:
                 # cung ket qua; lop tren khong ghi viec "cho Google nang cap".
                 try:
                     bad_exc.online_rejected = True
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as _sd_e:  # noqa: BLE001
+                    _sd_note("translator._translate_paragraph_core", _sd_e)
             if not bad or getattr(self, "_exclude_providers", None):
                 raise
             if "E-NUM-01" in str(bad_exc):
@@ -4226,6 +4312,8 @@ class Translator:
         # 6. fix45 prov: ap thuat ngu tu dien SAU khi dich (ban goc gui di
         #    thuan, khong chen tieng Viet). Offline tu ap tu dien rieng.
         _flagged = False
+        _rv0 = getattr(self, "review_count", 0)
+        _tfa = getattr(self, "term_flag_count", 0)
         if getattr(self, "last_provider", None) != "argos":
             # realfix F: cong ky hieu y khoa cho ban dich ONLINE (truoc tu
             # dien; ban tu dien lam mat lai ky hieu -> giu ban da qua cong).
@@ -4255,10 +4343,12 @@ class Translator:
             # Doan "cần kiểm tra" KHONG luu TM: luu roi lan sau trung cache se
             # mat co (cho qua im lang); khong luu -> lan sau dich lai qua cong.
             self.stats["translated"] += 1
+            if _put_provider != "argos":
+                self._flag_memo_put(para, out, src, dst, specialty, glossary, _mg, _provider, _rv0, _tfa)
             return out
         self.tm.put(para, out, src, dst, specialty, glossary, _mg, _put_provider)
         if _put_provider != "argos":
-            self._ctx_remember(para, out, src, dst)
+            self._ctx_remember(para, out, src, dst, self._ctx_cfg(specialty, glossary, _mg, _provider))
         self.stats["translated"] += 1
         return out
 
@@ -4279,12 +4369,22 @@ class Translator:
         t = re.sub(r"(\w)-\s+(?=[a-zà-ỹ])", r"\1", t)  # "polypep- tide" -> "polypeptide"
         return " ".join(t.split())
 
-    def _ctx_remember(self, para, out, src, dst):
+    @staticmethod
+    def _ctx_cfg(specialty, glossary, medical_glossary, provider):
+        """PREP-6 (1.6.8): bo nho ngu canh trong phien PHAI theo cau hinh dich (chuyen nganh, tu dien cua
+        nguoi dung, tu dien y khoa, provider) nhu TM - truoc day khoa chi (dich, chu) nen doi tu dien / chuyen
+        nganh roi dich lai trong CUNG phien van ra ban cu, bo qua tu dien moi (test_audit_fixes bat duoc)."""
+        try:
+            return _hash("", "", "", specialty, glossary, medical_glossary, provider)
+        except Exception:  # noqa: BLE001
+            return repr((specialty, sorted((glossary or {}).items()), medical_glossary, provider))
+
+    def _ctx_remember(self, para, out, src, dst, cfg=""):
         try:
             mem = self.__dict__.setdefault("_ctx_mem", {})
             if len(mem) > 20000:
                 mem.clear()
-            key = (str(dst or ""), self._ctx_norm(para))
+            key = (str(dst or "") + "\x00" + str(cfg or ""), self._ctx_norm(para))
             if len(key[1]) < 2 or not str(out or "").strip():
                 return
             mem[key] = out
@@ -4297,16 +4397,16 @@ class Translator:
                     for a, b in pairs:
                         if len(a.split()) >= 3:
                             sm.setdefault((key[0], a), b)
-        except Exception:  # noqa: BLE001 - chi la bo nho phu
-            pass
+        except Exception as _sd_e:  # noqa: BLE001 - chi la bo nho phu
+            _sd_note("translator._ctx_remember", _sd_e)
 
-    def _ctx_lookup(self, para, dst):
+    def _ctx_lookup(self, para, dst, cfg=""):
         try:
             mem = self.__dict__.get("_ctx_mem")
             if not mem:
                 return None
             n = self._ctx_norm(para)
-            d = str(dst or "")
+            d = str(dst or "") + "\x00" + str(cfg or "")
             hit = mem.get((d, n))
             if hit is None:
                 sm = self.__dict__.get("_ctx_sent_mem") or {}
@@ -4379,8 +4479,8 @@ class Translator:
         try:
             try:
                 time.sleep(self._inter_request_delay(first_provider))
-            except Exception:
-                pass
+            except Exception as _sd_e:
+                _sd_note("translator._enforce_glossary", _sd_e)
             raw2 = self.translate_raw(masked, src, dst)
         except Exception as e:  # noqa: BLE001 - tu dien khong bao gio lam hong doan
             self.last_provider = first_provider
@@ -4428,8 +4528,8 @@ class Translator:
 
             if str(dst or "").lower().startswith("vi"):
                 st |= {k.lower() for k in MEDICAL_STRICT}
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as _sd_e:  # noqa: BLE001
+            _sd_note("translator._gloss_strict", _sd_e)
         ctx = getattr(self, "_gloss_ctx", None)
         if ctx:
             st |= {str(k).lower() for k in (ctx[1] or {})}
@@ -4438,9 +4538,85 @@ class Translator:
 
             if str(dst or "").lower().startswith("en"):
                 st |= {k.lower() for k in VI_EN_MEDICAL}
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as _sd_e:  # noqa: BLE001
+            _sd_note("translator._gloss_strict", _sd_e)
         return st
+
+    # PREP-8 lean 1 ("xuat dung lai ban dich da co"): doan online bi gan co (thuat ngu chat sai / lech ky hieu)
+    # KHONG vao TM (de lan sau khong mat co) -> truoc day XUAT LAI cung file gui lai Google moi doan do (do VM
+    # tren G1 p8: 64/84 luot). Nay nho TRONG PHIEN (bo nho, khong ghi dia): ban dich + co; trung -> tra lai ban
+    # dich VA dat lai DUNG co (term_flag_count/last_term_flag, review_count/review_flags qua _mark_review) ->
+    # lop tren to vang y nhu lan dau. Tat: cai dat "export_reuse_flagged" = False.
+    _FLAG_MEMO_MAX = 5000
+
+    def _flag_memo_key(self, para, src, dst, specialty, glossary, mg, provider):
+        return _hash(para, src, dst, specialty, glossary, mg, provider)
+
+    def _flag_memo_put(self, para, out, src, dst, specialty, glossary, mg, provider, rv0, tf0):
+        try:
+            if not self.settings.get("export_reuse_flagged", True):
+                return
+            memo = self.__dict__.setdefault("_flag_memo", {})
+            term = list(getattr(self, "last_term_flag", None) or []) if getattr(self, "term_flag_count", 0) > tf0 else None
+            rev = None
+            if getattr(self, "review_count", 0) > rv0 and getattr(self, "review_flags", None):
+                rev = (self.review_flags[-1].get("why", ""), self.review_flags[-1].get("provider", ""))
+            if term is None and rev is None:
+                return
+            if len(memo) >= self._FLAG_MEMO_MAX:
+                memo.pop(next(iter(memo)))
+            memo[self._flag_memo_key(para, src, dst, specialty, glossary, mg, provider)] = (out, term, rev)
+        except Exception as _sd_e:  # noqa: BLE001 - chi la toi uu, khong bao gio lam hong doan
+            _sd_note("translator._flag_memo_put", _sd_e)
+
+    def _flag_memo_has(self, para, src, dst, specialty, glossary, mg, provider):
+        if not self.__dict__.get("_reuse_depth") or not self.settings.get("export_reuse_flagged", True):
+            return False
+        memo = self.__dict__.get("_flag_memo")
+        return bool(memo) and self._flag_memo_key(para, src, dst, specialty, glossary, mg, provider) in memo
+
+    class _ReuseFlagged:
+        def __init__(self, tr):
+            self.tr = tr
+
+        def __enter__(self):
+            self.tr.__dict__["_reuse_depth"] = self.tr.__dict__.get("_reuse_depth", 0) + 1
+            return self.tr
+
+        def __exit__(self, *exc):
+            self.tr.__dict__["_reuse_depth"] = max(0, self.tr.__dict__.get("_reuse_depth", 1) - 1)
+            return False
+
+    def reuse_flagged(self):
+        """lean 1 (PREP-8): CHI trong buoc XUAT FILE (gui._run_layout_export) moi dung lai doan co co da dich trong
+        phien. Ngoai buoc xuat (dot dich, 'Dich lai', tu thu lai doan loi) doan co co VAN dich lai qua Google
+        (realfix_f B11: lan sau co the ra ban dung, khong tra cache mat co)."""
+        return Translator._ReuseFlagged(self)
+
+    def _flag_memo_get(self, para, src, dst, specialty, glossary, mg, provider):
+        try:
+            if not self.settings.get("export_reuse_flagged", True):
+                return None
+            if not self.__dict__.get("_reuse_depth"):
+                return None
+            memo = self.__dict__.get("_flag_memo")
+            if not memo:
+                return None
+            hit = memo.get(self._flag_memo_key(para, src, dst, specialty, glossary, mg, provider))
+            if hit is None:
+                return None
+            out, term, rev = hit
+            if term is not None:
+                self.term_flag_count = getattr(self, "term_flag_count", 0) + 1
+                self.last_term_flag = list(term)
+            if rev is not None:
+                self._mark_review([rev[0]] if rev[0] else [], rev[1])
+            self.stats["flag_memo_hit"] = self.stats.get("flag_memo_hit", 0) + 1
+            self.stats["cache_hit"] += 1
+            return out
+        except Exception as _sd_e:  # noqa: BLE001
+            _sd_note("translator._flag_memo_get", _sd_e)
+            return None
 
     def _term_flag(self, missing, gstrict):
         """FIXEYE-4: thuat ngu CHAT van thieu sau khi dich lai -> dem term_flag_count; lop tren (PDF /
@@ -4525,8 +4701,8 @@ class Translator:
                     pf.pop(k, None)
             try:
                 time.sleep(self._inter_request_delay(provider))
-            except Exception:
-                pass
+            except Exception as _sd_e:
+                _sd_note("translator._online_symbol_gate", _sd_e)
             raw2 = self.translate_raw(slotted, src, dst)
             if getattr(self, "last_provider", None) == provider:
                 cand = restore_protected_text(raw2, slots)
@@ -4576,7 +4752,7 @@ class Translator:
         provider = self._primary_provider()
         # (a) Sot placeholder dung tien to cua doan nay (literal goc
         # dung tien to khac la text thuong, khong phai loi).
-        # FIXT-3 (cong PC that 2026-11-30, xuat bo cuc sach A): tien to '__SD'
+        # FIXT-3 (cong PC that 2026-11-30, xuat bo cuc sach Roitt): tien to '__SD'
         # khop ca token CONG THUC '__SDF<n>__' cua pdf_translate (co san trong doan
         # goc, pdf_translate tu khoi phuc + kiem dem) -> moi khoi co cong thuc/ky hieu
         # (o bang, nhan hinh) bi loai nham E-PLACE-01, giu goc + gui le lai. Bo qua
@@ -4641,7 +4817,7 @@ class Translator:
                 raise RuntimeError("Bản dịch mất giá trị bảo vệ (E-PLACE-01)")
 
     # ------------------------------------------------------------------ FIXT
-    # Cong PC that 2026-11-30 (Google that, sach A): 1 gia tri bao ve / 1 so
+    # Cong PC that 2026-11-30 (Google that, sach Roitt): 1 gia tri bao ve / 1 so
     # lech trong ban dich -> _validate_translation loai CA doan -> ca doan giu goc.
     # Luat user 21:46-21:57 (don vi nho nhat): chi giu goc + to vang DUNG cau loi,
     # cac cau khac dich binh thuong. Cach lam: chia doi doan theo ranh gioi cau,
@@ -4689,8 +4865,8 @@ class Translator:
             r0 = b.stats["requests"] if b is not None else 0
             try:
                 self.prefetch_google([c for c, _s in pieces], src, dst, glossary, specialty)
-            except Exception:  # noqa: BLE001 - lay truoc chi la toi uu
-                pass
+            except Exception as _sd_e:  # noqa: BLE001 - lay truoc chi la toi uu
+                _sd_note("translator._translate_rejected_split", _sd_e)
             b = self._google_batcher
             used = (b.stats["requests"] if b is not None else 0) - r0
             budget[0] -= max(0, used)
