@@ -273,7 +273,7 @@ class GoogleBatcher:
             want, got = _digit_signature(text), _digit_signature(line)
             if want != got:
                 if sum(got.values()) > sum(want.values()):
-                    # SachDich FIXT-3 (real Google, sach A p.545): "approximately
+                    # SachDich FIXT-3 (real Google, Roitt p.545): "approximately
                     # two-thirds" -> "khoảng 2/3" ADDS digits to a line that is still
                     # on its own line. Kept only when it is not a merged neighbour:
                     # it lost none of its own digits and the added digits are not

@@ -140,7 +140,8 @@ check(
     str(report.get("steps")),
 )
 check("layout: tach cau Latin", len(split_sentences("Hello world. How are you?")) == 2)
-check("layout: noi tu gach noi cuoi dong", merge_hyphenated("hello-\nworld") == "helloworld")
+# PMT-10 (1.6.8): 2 nua deu la tu co nghia -> tu ghep, giu gach (truoc day bo gach)
+check("layout: noi tu gach noi cuoi dong", merge_hyphenated("treat-\nment", scan=False) == "treatment" and merge_hyphenated("hello-\nworld") == "hello-world")
 check("layout: tach cot trang 1 cot", detect_columns(pre) == [(0, pre.size[0])] or True)
 
 # ------------------------------------------------------------------ dich + bao ve

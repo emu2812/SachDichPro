@@ -204,6 +204,39 @@ def _flatten_if_plain(cleaned, mask, line_h):
         return cleaned
 
 
+def _clean_with_mask(cv2, crop, mask, line, lh):
+    """Inpaint vung dong voi 1 mat na + 3 kiem tra (con muc / bong ma). Tra anh da xoa hoac None."""
+    # VI 1040-1047: no them 1 diem (vien chu khu rang cua) roi inpaint NS.
+    # SachDich (do that bia sach thu nghiem): vien JPEG quanh chu trang co lon tren
+    # nen mau con "bong ma" voi 3x3 cua VI; no them ~10% chieu cao dong
+    # (k=15 o dong 153px) -> sach (img/clinical_dilate.png).
+    _k = max(3, 2 * int(round(lh * 0.05)) + 1)
+    mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (_k, _k)), iterations=1)
+    cleaned = cv2.inpaint(crop, mask, INPAINT_RADIUS, cv2.INPAINT_NS)
+    # fix45 p3 (do that bia sach thu nghiem, "IMMUNOLOGY" -> vet "OGY" mo con lai
+    # 8-12 muc sau inpaint NS; trang y khoa: vet "on/confirms" ~8 muc):
+    # NS keo vien chu/halo JPEG vao giua vung xoa thanh vet loang. Nen
+    # DON (giay, mang mau, gradient nhe) -> thay vung xoa (+ vien halo)
+    # bang NEN MIN uoc tu diem KHONG phai chu (tich chap chuan hoa - chu
+    # khong lot vao). Nen co hoa van (anh) -> giu ket qua NS nhu cu.
+    cleaned = _flatten_if_plain(cleaned, mask, lh)
+    chk = cleaned
+    if _residual_ink_fraction(chk, line) > MAX_RESIDUAL_INK:
+        return None
+    # SachDich (do that tren bia sach thu nghiem 2026-11-24): chu IN HOA dam co lon
+    # tren nen mau - mat na nguong p65 cua VI bo sot vien chu -> con "bong
+    # ma" ma kiem tra 24 muc cua VI khong bat. Kiem tra chat hon (12 muc);
+    # khong dat -> None -> che 1 mau (sach hon bong ma).
+    if _residual_ink_fraction_t(chk, line, 12) > MAX_RESIDUAL_INK:
+        return None
+    # fix45: kiem tra "bong ma" sau inpaint theo tung dong (nen gradient):
+    # net chu con sot lai lech khoi nen cuc bo >= 12 muc. Vuot 0.5% thi
+    # khong dung ban xoa (che 1 mau sach hon).
+    if _ghost_fraction(chk, line) > 0.005:
+        return None
+    return cleaned
+
+
 def clean_line_patch(img, bbox_px, out_px, extra=2, protect=None):
     """SachDich: xoa net chu 1 dong OCR tren anh PIL `img`.
 
@@ -257,33 +290,32 @@ def clean_line_patch(img, bbox_px, out_px, extra=2, protect=None):
         mask = _local_ink_mask(crop, line)
         if mask is None:
             return None
-        # VI 1040-1047: no them 1 diem (vien chu khu rang cua) roi inpaint NS.
-        # SachDich (do that bia sach thu nghiem): vien JPEG quanh chu trang co lon tren
-        # nen mau con "bong ma" voi 3x3 cua VI; no them ~10% chieu cao dong
-        # (k=15 o dong 153px) -> sach (img/clinical_dilate.png).
-        _k = max(3, 2 * int(round((y1 - y0) * 0.05)) + 1)
-        mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (_k, _k)), iterations=1)
-        cleaned = cv2.inpaint(crop, mask, INPAINT_RADIUS, cv2.INPAINT_NS)
-        # fix45 p3 (do that bia sach thu nghiem, "IMMUNOLOGY" -> vet "OGY" mo con lai
-        # 8-12 muc sau inpaint NS; trang y khoa: vet "on/confirms" ~8 muc):
-        # NS keo vien chu/halo JPEG vao giua vung xoa thanh vet loang. Nen
-        # DON (giay, mang mau, gradient nhe) -> thay vung xoa (+ vien halo)
-        # bang NEN MIN uoc tu diem KHONG phai chu (tich chap chuan hoa - chu
-        # khong lot vao). Nen co hoa van (anh) -> giu ket qua NS nhu cu.
-        cleaned = _flatten_if_plain(cleaned, mask, y1 - y0)
-        chk = cleaned
-        if _residual_ink_fraction(chk, line) > MAX_RESIDUAL_INK:
-            return None
-        # SachDich (do that tren bia sach thu nghiem 2026-11-24): chu IN HOA dam co lon
-        # tren nen mau - mat na nguong p65 cua VI bo sot vien chu -> con "bong
-        # ma" ma kiem tra 24 muc cua VI khong bat. Kiem tra chat hon (12 muc);
-        # khong dat -> None -> che 1 mau (sach hon bong ma).
-        if _residual_ink_fraction_t(chk, line, 12) > MAX_RESIDUAL_INK:
-            return None
-        # fix45: kiem tra "bong ma" sau inpaint theo tung dong (nen gradient):
-        # net chu con sot lai lech khoi nen cuc bo >= 12 muc. Vuot 0.5% thi
-        # khong dung ban xoa (che 1 mau sach hon).
-        if _ghost_fraction(chk, line) > 0.005:
+        # V168-NEXT-5b (PC G2 p6 that: vet xam "(" o le trai dong "bacterium progidisum"): net chu cua DONG BEN
+        # (duoi chu 'y' cua "tuyến" dong tren) cham sat mep tren vung dong -> khong nam trong mat na -> inpaint NS
+        # KEO net do vao vung xoa thanh vet xam ma 3 kiem tra (chi do trong hop dong) khong bat. QUY TAC CHUNG: muc
+        # chu trong DAI LE (vung cat quanh out_px) cung vao mat na - chi lam NGUON inpaint sach hon, anh tra ve van
+        # chi la out_px (khong dong vao dong ben ngoai vung che).
+        masks = [mask]
+        try:
+            _ex = OcrLine("", ((max(0, ox0 - left), 0), (min(right, ox1) - left, 0),
+                               (min(right, ox1) - left, bottom - top), (max(0, ox0 - left), bottom - top)), 1.0)
+            _em = _local_ink_mask(crop, _ex)
+            if _em is not None:
+                _mb = cv2.bitwise_or(mask, _em)
+                if int(np.count_nonzero(_mb)) != int(np.count_nonzero(mask)):
+                    # V168-NEXT-5c (PC G2 p10 that: mat na DAI LE lam 3 kiem tra truot -> None -> app ve lai net 'ẩ'
+                    # cua "Chẩn" thanh dau mau den): thu mat na dai le TRUOC, khong dat thi thu mat na CU (nhu 5b
+                    # truoc) - khong bao gio te hon duong cu.
+                    masks = [_mb, mask]
+        except Exception:  # noqa: BLE001
+            pass
+        cleaned = None
+        for _m0 in masks:
+            _c = _clean_with_mask(cv2, crop, _m0, line, y1 - y0)
+            if _c is not None:
+                cleaned = _c
+                break
+        if cleaned is None:
             return None
         if prot is not None:
             cleaned = cleaned.copy()

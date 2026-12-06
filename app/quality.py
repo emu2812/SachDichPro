@@ -251,6 +251,20 @@ def _fr_frac(m):
     return _frac_str(n, d) or m.group(0)
 
 
+_SUP_DIGITS = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁻", "0123456789-")
+_SUP_AFTER_DIGIT_RE = re.compile(r"(\d)([⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)")
+# G-5: so AM (dau tru dinh lien chu so, dung sau khoang trang / dau dong / ( = : ;) - "−2.5 °C", "-20 °C". Khong
+# tinh khoang "2-5", "0,7-1,2" (truoc dau la chu so) hay gach dau dong "- 5 mg" (co khoang trang sau dau).
+_NEG_NUM_RE = re.compile(r"(?:(?<=[\s(=:;\[])|^)[\u2212\-\u2012\u2013](\d+(?:[.,]\d+)?)(?![\d.,]*[\-\u2013]\d)")
+
+
+def _neg_values(text, conv):
+    out = Counter()
+    for m in _NEG_NUM_RE.finditer(unicodedata.normalize("NFC", text or "")):
+        out[_num_key(m.group(1), conv)] += 1
+    return out
+
+
 def _prep_num_text(text, words=True):
     """Chuan hoa text de trich so so sanh ban goc - ban dich.
     - Dau thap phan/hang nghin KHONG xu ly o day: so sanh GIA TRI theo
@@ -264,6 +278,9 @@ def _prep_num_text(text, words=True):
       phan de so sanh cung nhau ('1/2 tablet' dich 'nua vien' la dung).
     """
     t = text
+    # G-5 (gop y #2/#4, an toan lieu): so mu NGAY SAU chu so ("10⁹", "2⁵") -> "10^9" TRUOC NFKC. Truoc day NFKC bien
+    # "10⁹" thanh "109" -> ban dich "109 cells/L" (gia tri doi 10^9 -> 109) duoc coi la KHOP, khong vang.
+    t = _SUP_AFTER_DIGIT_RE.sub(lambda m: m.group(1) + "^" + m.group(2).translate(_SUP_DIGITS), t)
     # realfix G: chu/so TOAN KHO (ban tieng Nhat/Trung: "８．２％", "ＨｂＡ１ｃ")
     # -> dang thuong truoc khi so (NFKC), khong thi "８．２" tach thanh 2 so.
     t = unicodedata.normalize("NFKC", t)
@@ -293,11 +310,11 @@ def _prep_num_text(text, words=True):
                lambda m: f"{int(m.group(1))} {m.group(2)}", t)
     t = _MONTH_YEAR_RE.sub(lambda m: f"{_MONTHS[m.group(1).lower()]} {m.group(2)}", t)
 
-    # FIXT-5 (real Google, sach A p.545: "two‐thirds" -> "2/3" bi coi la lech so ->
+    # FIXT-5 (real Google, Roitt p.545: "two‐thirds" -> "2/3" bi coi la lech so ->
     # cau giu goc + to vang nham): phan so viet bang chu (Anh) -> so thap phan, cung
     # dang voi 'a/b' ben duoi (2 ben).
     t = _WORD_FRAC_RE.sub(_word_frac, t)
-    # FIXT-5 (A4 sach A p.545 doc lai bang code moi: "over one‐third" -> Google
+    # FIXT-5 (A4 Roitt p.545 doc lai bang code moi: "over one‐third" -> Google
     # "hơn một phần ba" bi coi la lech so): phan so viet chu tieng Viet
     # "<a> phần <b>" va tieng Phap "un tiers / deux tiers / un quart / trois quarts".
     t = _VI_FRAC_RE.sub(_vi_frac, t)
@@ -683,12 +700,30 @@ def _num_key(raw, conv):
     return ("a", raw)
 
 
+# PREP-6b (1.6.8, BO SUNG parent 19:45 PMT-4): the kieu <bN>...</bN> (app/style_tags.py) co CHU SO. Google bo the ->
+# truoc day check_numbers bao "thieu so 1, 1, 2, 2" (so cua THE, khong phai so cua sach) -> E-NUM-01 loai ban dich
+# Google DUNG (do that VM: '<b1>Acute fulminant hepatitis</b1> ...' -> 'Thiếu số ... gốc 1, 1, 2, 2'). Chi go the khi ban
+# goc CO cap the dung dang (style_tags.build khong bao gio gan the cho chu goc co '<') -> chu sach khong bi dong.
+_STYLE_TAG_RE = re.compile(r"(?:<|&lt;)\s*/?\s*b\s*\d{1,2}\s*(?:>|&gt;)", re.IGNORECASE)
+_STYLE_PAIR_RE = re.compile(r"<b(\d{1,2})>.+?</b\1>", re.DOTALL)
+
+
+def _untag_numbers(src, dst):
+    try:
+        if src and _STYLE_PAIR_RE.search(str(src)):
+            return _STYLE_TAG_RE.sub(" ", str(src)), _STYLE_TAG_RE.sub(" ", str(dst or ""))
+    except Exception:  # noqa: BLE001
+        pass
+    return src, dst
+
+
 def compare_numbers(src, dst, src_lang=None, dst_lang=None, src_words=True):
     """So sanh so ban goc - ban dich theo GIA TRI. Tra dict:
     missing: so cua ban goc khong con (hoac doi gia tri) trong ban dich;
     ambiguous: [(goc, dich)] so ma cach viet dau co the lam doi gia tri;
     src_numbers / dst_numbers: danh sach so (de bao cao).
     So THEM trong ban dich la binh thuong (khong bao)."""
+    src, dst = _untag_numbers(src, dst)  # PREP-6b: so cua the <bN> khong phai so sach
     sc = num_convention(src_lang)
     dc = num_convention(dst_lang)
     if sc is None:
@@ -737,6 +772,17 @@ def compare_numbers(src, dst, src_lang=None, dst_lang=None, src_words=True):
     # So giu Y NGUYEN cach viet nhung 2 ngon ngu doc khac nhau ("1,000" Anh =
     # mot nghin, tieng Viet doc 1,000 = mot): KHONG loai ban dich (chinh ban
     # goc viet vay) nhung check_paragraph bao "can kiem tra".
+    # G-5: dau am bi mat ("−2.5 °C" -> "2.5 °C") = doi gia tri -> thieu so (gia tri van con nen phep dem tren khong thay).
+    try:
+        _nd = _neg_values(dst, dc)
+        for m in _NEG_NUM_RE.finditer(unicodedata.normalize("NFC", src or "")):
+            k = _num_key(m.group(1), sc)
+            if k[0] != "a" and _nd[k] > 0:
+                _nd[k] -= 1
+            elif k[0] != "a":
+                missing.append("-" + m.group(1))
+    except Exception:  # noqa: BLE001
+        pass
     kept = []
     if sc and dc and sc != dc:
         for r in (common & Counter(r for r, code in a if not code)).elements():
@@ -820,6 +866,35 @@ def _only_article_ones(src, dst, missing):
         return False
 
 
+def _ordinals_plus_article_ones(src, dst, missing):
+    """1.6.8 MINOR-10 (cong PC that 2026-12-01, 1 doan G2): doan co CA so thu tu viet chu
+    ("thứ hai" -> "second") LAN chu "một" ("một viên" -> "a pill") -> truoc day moi
+    loi giai thich chi chap nhan khi MOI so thieu cung loai nen doan bi giu goc oan.
+    Nay: tru phan so thieu duoc so thu tu giai thich (goc co "thứ N" VA dich co
+    second/third...), phan con lai phai toan '1' va duoc _only_article_ones giai thich.
+    Chu so that trong goc (2, 1 mg) KHONG bao gio duoc bo qua."""
+    try:
+        from collections import Counter
+
+        need = Counter(str(x) for x in missing)
+        for k in need:
+            if re.search(r"(?<![\d.,])" + re.escape(k) + r"(?![\d.,])", src or ""):
+                return False
+        have_src = Counter(str(_VI_ORD[m.group(1).lower()]) for m in _VI_ORD_RE.finditer(src or ""))
+        have_dst = Counter(str(_EN_ORD[m.group(1).lower()]) for m in _EN_ORD_RE.finditer(dst or ""))
+        rest = []
+        used = False
+        for k, n in need.items():
+            o = min(n, have_src[k], have_dst[k])
+            used = used or o > 0
+            rest += [k] * (n - o)
+        if not used or not rest:
+            return False  # khong phai truong hop lan (da co 2 loi giai thich rieng)
+        return _only_article_ones(src, dst, rest)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _has_extra_numbers(r):
     """Ban dich co so ma ban goc KHONG co (dem so lan) - vd 'một viên' -> 'two tablets'."""
     try:
@@ -865,12 +940,14 @@ def check_numbers(src, dst, src_lang=None, dst_lang=None):
     realfix G (P-F3): dau thap phan theo quy uoc ngon ngu - "7.0" -> "7,0"
     (tieng Viet) DUNG; "1,000" -> "1.000" DUNG; "1.500" -> "1,500" (co the
     doi gia tri 1500 <-> 1,5) BAO LOI; ma "I50.9" phai y nguyen."""
+    src, dst = _untag_numbers(src, dst)  # PREP-6b: so cua the <bN> khong phai so sach
     r = compare_numbers(src, dst, _lang_or_none(src_lang), _lang_or_none(dst_lang))
     if r["ambiguous"]:
         pairs = ", ".join(f"{s} → {d}" if d else s for s, d in r["ambiguous"][:4])
         return _num_ambiguous_msg(pairs)
     if r["missing"] and ((not _has_extra_numbers(r) and _only_article_ones(src, dst, r["missing"]))
-                         or _only_ordinals(src, dst, r["missing"])):
+                         or _only_ordinals(src, dst, r["missing"])
+                         or (not _has_extra_numbers(r) and _ordinals_plus_article_ones(src, dst, r["missing"]))):
         return ""
     if r["missing"]:
         return wmsg(

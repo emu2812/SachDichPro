@@ -452,7 +452,17 @@ def subset_fonts_file(path, report=None, save_opts=None, verify_dpi=SUBSET_VERIF
 
 
 # ------------------------------------------------------------------ TXT
+def _script_view(pages):
+    try:
+        from .script_text import export_view
+
+        return export_view(pages)
+    except Exception:  # noqa: BLE001 - chi la thong tin them; loi -> xuat nhu 1.6.7
+        return pages
+
+
 def export_txt(path, title, pages):
+    pages = _script_view(pages)  # 1.6.8 C5/N10: 10⁹ khong thanh "109" o ban chu thuong
     with _atomic_write_dest(path) as tmp:
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(title + "\n" + "=" * len(title) + "\n\n")
@@ -464,6 +474,7 @@ def export_txt(path, title, pages):
 
 # ------------------------------------------------------------------ DOCX
 def export_docx(path, title, pages, dst_lang="vi", src_lang="en"):
+    pages = _script_view(pages)  # 1.6.8 C5/N10: 10⁹ khong thanh "109" o ban chu thuong
     from docx import Document
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
@@ -539,6 +550,7 @@ def _epub_labels(dst_lang):
 
 
 def export_epub(path, title, pages, dst_lang="vi", author="SachDich Pro"):
+    pages = _script_view(pages)  # 1.6.8 C5/N10: 10⁹ khong thanh "109" o ban chu thuong
     if not pages:
         raise ValueError("Khong co trang nao de xuat EPUB")
     title = clean_xml_text(title)
@@ -896,6 +908,7 @@ def export_bilingual_pdf(path, title, pages, dst_lang="vi", src_lang="en"):
     He chu phai xet CA BAN GOC lan BAN DICH (loi that: goc tieng Trung
     dich sang tieng Viet di duong ReportLab, cot ban goc chi toan ky tu
     NUL vi font Latin khong co glyph CJK)."""
+    pages = _script_view(pages)  # 1.6.8 C5/N10: 10⁹ khong thanh "109" o ban chu thuong
     dst_script = script_of_lang(dst_lang)
     src_script = script_of_lang(src_lang)
     if dst_script in ("cjk", "arabic", "indic") or src_script in ("cjk", "arabic", "indic"):

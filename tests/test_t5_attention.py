@@ -537,6 +537,9 @@ check("C9b ... va KHONG ghi de settings.json", open(config.SETTINGS_PATH, encodi
 # --- C10: F3 / Shift+F3 / F4 that tren tab Hieu chinh OCR
 G.App._ATTN_API = FakeApi()
 app, api = mk_app()
+# 1.6.8 C3: o "Soat chu nguy hiem truoc" mac dinh BAT doi thu tu F3; cac kiem C10 duoi day
+# kiem thu tu VI TRI cua 1.6.7 -> tat o nay (thu tu theo rui ro: tests/test_risk_review.py).
+app.rv_risk_var.set(False)
 app.pages = [
     {"page_no": 0, "file": "a.pdf", "source": "", "orig": "Bệnh nhân sốt cao, phổi có ran.", "trans": "x",
      "low_words": ["phổi", "ran"]},

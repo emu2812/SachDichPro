@@ -413,18 +413,157 @@ HYPHEN_KEEP_FIRST = {
 }
 
 
-def merge_hyphenated(text):
-    """Noi tu bi ngat dong bang gach noi: 'treat-\\nment' -> 'treatment'.
-    Tu ghep that ('well-\\nknown') GIU lai gach noi -> 'well-known'.
-    """
+# PMT-10 (1.6.8): MOT luat noi gach noi cuoi dong chung cho moi duong (chu so, scan, OCR).
+# Loi 1.6.7 (tai hien tren may ao 02/12): chi giu gach khi phan truoc nam trong
+# HYPHEN_KEEP_FIRST -> "IL-2"->"IL2", "HLA-DR"->"HLADR", "T-cell"->"Tcell",
+# "antigen-presenting"->"antigenpresenting"; duong scan con bo ca danh sach.
+_GREEK_RE = re.compile(r"[\u0370-\u03ff\u1f00-\u1fff]")
+_HYPH_LEFT_RE = re.compile(r"(\S+)-$")
+
+
+class BookHyphenForms:
+    """(b) Dang viet trong CHINH cuon sach: dem tu co gach ('antigen-presenting') va tu
+    lien ('treatment') o GIUA dong (khong tinh manh cuoi dong co '-'). Xay luoi (lazy)
+    tu 1 ham tra ve cac chuoi chu cua sach."""
+
+    def __init__(self, text_source=None):
+        self._src = text_source
+        self._hy = None
+        self._jo = None
+
+    def _build(self):
+        hy, jo = {}, {}
+        try:
+            texts = self._src() if callable(self._src) else (self._src or [])
+        except Exception:  # noqa: BLE001 - khong co du lieu sach -> (b) khong quyet
+            texts = []
+        for t in texts:
+            for w in str(t).split():
+                # PREP-6b: gach Unicode U+2010/U+2011 ('anti‐self' Roitt) = gach thuong (truoc day dem thanh tu lien)
+                w = w.strip(".,;:!?()[]{}\"'\u201c\u201d\u2018\u2019").replace("\u2010", "-").replace("\u2011", "-").lower()
+                if not w or w.endswith("-") or w.endswith("\xad"):
+                    continue
+                if "-" in w:
+                    hy[w] = hy.get(w, 0) + 1
+                elif w.isalpha():
+                    jo[w] = jo.get(w, 0) + 1
+        self._hy, self._jo = hy, jo
+
+    def decide(self, left, right):
+        """True = giu gach, False = noi lien, None = sach khong co ca 2 dang."""
+        if self._hy is None:
+            self._build()
+        a = f"{left}-{right}".lower()
+        b = f"{left}{right}".lower()
+        nh, nj = self._hy.get(a, 0), self._jo.get(b, 0)
+        if nh == 0 and nj == 0:
+            return None
+        return nh >= nj  # hoa -> giu gach (khong chac thi giu)
+
+
+def _in_lexicon(word):
+    w = word.lower()
+    try:
+        from app.en_lexicon import EN_LOWER
+        from app.word_lexicon import FR_WORDS
+        from app.de_lexicon import DE_WORDS
+    except Exception:  # noqa: BLE001
+        return False
+    return w in EN_LOWER or w in FR_WORDS or w in DE_WORDS
+
+
+# PREP-6b (PC 19:45): 'homo-|dimerization' -> 1.6.8 giu gach (sai; 1.6.7 dung 'homodimerization') vi luat (c)
+# "ca 2 nua la tu" ('homo' co trong tu dien). Tien to DINH (khong dung rieng trong van y khoa) -> NOI khi sach
+# khong co dang gach; tru khi chu cuoi tien to = chu dau nua sau la nguyen am ('auto-oxidation', 'micro-organism').
+BOUND_PREFIX_JOIN = frozenset((
+    "homo", "hetero", "auto", "trans", "intra", "sub", "poly", "mono", "micro", "macro", "hyper", "hypo",
+    "endo", "exo", "immuno", "cyto", "neuro", "glyco", "lipo", "phospho", "iso", "allo", "xeno", "oligo", "peri",
+))
+_SUFFIX_HALF = frozenset(("ingly", "ingness", "ness", "nesses", "ment", "ments", "tion", "tions", "sion", "sions",
+                          "ation", "ations", "ity", "ities", "ally", "ously", "ingly", "edly", "ance", "ences",
+                          "ence", "ances", "ible", "able", "ably", "ibly", "ism", "isms", "ist", "ists", "ize",
+                          "ized", "izes", "izing", "ise", "ised", "ising", "ings", "ers"))
+
+
+def hyphen_keep(stem, nxt, forms=None, scan=False):
+    """PMT-10. stem = chu truoc (ket thuc bang '-'), nxt = chu dong sau.
+    Tra True = GIU gach ("IL-2"), False = bo gach noi lien ("treat-ment"->"treatment").
+    (a) giu khi: truoc '-' khong co chu cai ("5-"); manh truoc co chu so, IN HOA toan bo,
+        hoac thuoc HYPHEN_KEEP_FIRST, hoac 1-2 chu co chu hoa ("T-", "B-"); hoac dong sau
+        KHONG bat dau bang chu thuong (chu hoa, so, chu Hy Lap, ky hieu).
+    (b) dang co trong chinh cuon sach.  (c) chi trang chu so: tu lien co trong tu dien
+        (en/fr/de cua Tesseract) -> noi; khong -> giu.  Trang scan: chi (a)+(b), khong
+        quyet duoc -> GIU gach (khong doan chu).  Gach mem U+00AD xu ly o noi goi (noi lien)."""
+    s = stem.rstrip()
+    m = _HYPH_LEFT_RE.search(s)
+    if not m:
+        return True
+    tok = m.group(1)
+    # PREP-6b: tach o MOI loai gach ('α‐galactosylcera-', 'IL‐13‐pro-' Roitt: U+2010) - truoc day seg = ca
+    # 'α‐galactosylcera' (co chu Hy Lap -> giu gach sai) / 'IL‐13‐pro' (co so -> giu gach sai)
+    seg = re.split(r"[-\u2010\u2011]", tok)[-1]
+    seg = re.sub(r"^[^\w]+", "", seg)
+    if not seg or not any(c.isalpha() for c in seg):
+        return True
+    if any(c.isdigit() for c in seg):
+        return True
+    letters = [c for c in seg if c.isalpha()]
+    if all(c.isupper() for c in letters):
+        return True
+    if len(letters) <= 2 and any(c.isupper() for c in letters):
+        return True
+    if _GREEK_RE.search(seg):
+        return True
+    if seg.lower() in HYPHEN_KEEP_FIRST:
+        if not scan:
+            _rw0 = re.match(r"[^\W\d_]+", (nxt or "").lstrip())
+            _r0 = _rw0.group(0) if _rw0 else ""
+            # PREP-6b: 'pre-|vent' - tien to giu gach, NHUNG chinh cuon sach viet lien ('prevent') nhieu hon
+            # dang gach -> noi (luat b dua len truoc cho tien to; khong co trong sach -> giu nhu cu)
+            if _r0 and _r0[0].islower() and forms is not None and forms.decide(seg, _r0) is False:
+                return False
+        return True
+    n = (nxt or "").lstrip()
+    if not n:
+        return True
+    c0 = n[0]
+    if not (c0.isalpha() and c0.islower()) or _GREEK_RE.match(c0):
+        return True
+    rw = re.match(r"[^\W\d_]+", n)
+    right = rw.group(0) if rw else ""
+    if not right:
+        return True
+    if forms is not None:
+        d = forms.decide(seg, right)
+        if d is not None:
+            return d
+    if scan:
+        return True
+    # (c) chi trang chu so, tu dien en/fr/de cua Tesseract (khong doan chu):
+    #   tu lien co trong tu dien -> noi ("thrombocyto-penia" -> "thrombocytopenia");
+    #   ca 2 nua deu la tu co nghia -> tu ghep that, giu gach ("antigen-presenting");
+    #   con lai -> noi (do tren med5 Roitt that 02/12: "immunocom-promised",
+    #   "dysgammaglobuline-mia" la ngat tu mem, ban dau giu gach se lam hong 2 cap nay).
+    if _in_lexicon(seg + right):
+        return False
+    if right.lower() in _SUFFIX_HALF:
+        return False  # PREP-6b: 'tell-|ingly' - nua sau la HAU TO (tu dien Tesseract co 'ingly') -> ngat tu, noi
+    if seg.lower() in BOUND_PREFIX_JOIN and not (seg[-1].lower() in "aeiou" and seg[-1].lower() == right[0].lower()):
+        return False  # PREP-6b: 'homo-|dimerization' -> 'homodimerization' (sach co dang gach -> (b) da quyet o tren)
+    return _in_lexicon(seg) and _in_lexicon(right)
+
+
+def merge_hyphenated(text, forms=None, scan=True):
+    """Noi tu bi ngat dong bang gach noi theo PMT-10 (hyphen_keep).
+    Duong OCR (blocks_to_text) = scan -> chi luat (a)+(b), khong quyet duoc thi giu gach."""
 
     def _rep(m):
         first, second = m.group(1), m.group(2)
-        if first.lower() in HYPHEN_KEEP_FIRST:
+        if hyphen_keep(first + "-", second, forms=forms, scan=scan):
             return f"{first}-{second}"
         return f"{first}{second}"
 
-    return re.sub(r"([A-Za-zà-ỹÀ-Ỹ]+)-\n([a-zà-ỹ])", _rep, text)
+    return re.sub(r"(\S+)-\n(\S)", _rep, text)
 
 
 def blocks_to_text(blocks, join_paragraphs=True):

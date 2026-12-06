@@ -13,6 +13,9 @@ translate_pdf_layout với bộ dịch giả. Yêu cầu:
    Latin) vẫn bị giữ gốc + báo, không thành ô vuông.
 Chạy: python tests/test_fixs_glyph.py
 """
+import os as _os_g, sys as _sys_g  # V168-NEXT-2: chan mo cua so ngoai
+_sys_g.path.insert(0, _os_g.path.dirname(_os_g.path.abspath(__file__)))
+import _no_open  # noqa: E402,F401
 import os
 import sys
 import tempfile

@@ -348,9 +348,12 @@ check(
     and "dispatchEvent(" not in _VERDICT_JS
     and "requestSubmit(" not in _VERDICT_JS,
 )
+# V168-NEXT-6f: run_js CHI duoc dung de DOC (boc JSON.stringify quanh dung bieu thuc doc duoc
+# truyen vao driver.evaluate_js - trong app chi la _VERDICT_JS, da kiem o tren la chi doc).
 check(
-    "khong co lenh run_js (chi evaluate_js doc)",
-    "run_js(" not in src,
+    "run_js chi de doc (dung 1 cho, boc JSON.stringify(script))",
+    src.count("run_js(") == 1 and 'run_js("JSON.stringify(" + script + ")")' in src
+    and src.count("driver.evaluate_js(") == src.count("driver.evaluate_js(_VERDICT_JS)"),
 )
 check(
     "khong dien token CAPTCHA (g-recaptcha-response)",

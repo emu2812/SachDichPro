@@ -100,7 +100,21 @@ out, _ = vote_words(
     [[_w("thể", 70)], [_w("thế", 85)], [_w("thể", 60)]],
     weights=[1.5, 1.0, 1.0],
 )
-check("bo phieu: dau hoi dung thang dau sac sai", out[0]["text"] == "thể", str(out))
+# PREP-7 (1.6.8): luat user 2026-12-02 06:41 - ban doc chinh tin cay >= VOTE_KEEP_PRIMARY_CONF (70) va KHONG
+# view nao (cach doc KHAC) tin cay bang/hon no -> GIU ban doc chinh "thế" + TO VANG (khong de 2 view yeu thang).
+# Truoc day test doi "thể" (truoc FIX-F9) -> FAIL ca 1.6.7 lan 1.6.8 du app dung luat.
+check("bo phieu: ban chinh tin cay 80 > moi cach doc khac -> GIU 'thế' (luat giu ban chinh)",
+      out[0]["text"] == "thế", str(out))
+check("bo phieu: giu ban chinh nhung TO VANG (conf <= 40) + ghi cach doc khac 'thể'",
+      out[0]["conf"] <= 40 and "thể" in (out[0].get("crosscheck") or ()), str(out))
+# Vote van DOI chu khi co 1 view doc KHAC tin cay hon ban chinh: "thế" 72 vs "thể" 90 -> "thể" (van vang)
+out, _ = vote_words(
+    [_w("thế", 72)],
+    [[_w("thể", 90)], [_w("thế", 60)], [_w("thể", 75)]],
+    weights=[1.5, 1.0, 1.0],
+)
+check("bo phieu: view doc khac tin cay hon (90 > 72) -> 'thể' thang", out[0]["text"] == "thể", str(out))
+check("bo phieu: chu bi doi luon to vang (conf <= 40)", out[0]["conf"] <= 40, str(out))
 # Ca that 2026-11-22 (fr, Sans): "mmol/L." 90 + 89 vs "mmol//L." 69 (x1.5) + 58
 out, _ = vote_words(
     [_w("mmol/L.", 90)],

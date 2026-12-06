@@ -2278,3 +2278,50 @@ def exponent_problems(src_text, out_text):
         else:
             bad.append(f"{x[0]}^{x[1]}")
     return bad
+
+
+# V168-NEXT-7 (d, G2 p6 that: Lens doc DUNG 'neuramini-dase', app gui NGUYEN 'neuramini-dase' (ban ghi request
+# runG2r_io.jsonl), Google tra 'neuramin-dase.' = MAT CHU 'i' khong ai bao): tu GIU NGUYEN (Latin, >= 6 ky tu, khong
+# dau tieng Viet) cua ban goc ma ban dich KHONG co nguyen tu nhung co 1 tu NGAN HON 1-2 chu, la day con cua tu goc,
+# cung 3 chu dau -> may dich lam rung chu. Chi PHAT HIEN (to vang), khong sua chu.
+_COPY_TOK = re.compile(r"^[A-Za-z][A-Za-z0-9-]{5,}$")
+_COPY_STRIP = "\"'“”‘’()[]{}.,;:!?…·*•"
+
+
+def _subseq(short, long_):
+    it = iter(long_)
+    return all(ch in it for ch in short)
+
+
+_VI_MARK_RE = re.compile(r"[ăâđêôơưàáạảãầấậẩẫằắặẳẵèéẹẻẽềếệểễìíịỉĩòóọỏõồốộổỗờớợởỡùúụủũừứựửữỳýỵỷỹ]", re.IGNORECASE)
+
+
+def copy_damage(src_text, out_text):
+    """[(tu_goc, tu_trong_ban_dich)] cho tu giu nguyen bi mat 1-2 ky tu. Khong co -> []."""
+    try:
+        st = [w.strip(_COPY_STRIP) for w in str(src_text or "").split()]
+        ot = [w.strip(_COPY_STRIP) for w in str(out_text or "").split()]
+        oset = {w.casefold() for w in ot if w}
+        # V168-NEXT-8b (rx8n10c G5 p2 that: vi->en, nguon OCR 'late-oncet' -> Google 'late-once', truoc B2 to vang, sau B2
+        # mat vang): ban dich KHONG phai tieng Viet (vd vi->en) -> tu tieng Anh giu nguyen phai CHEP NGUYEN; chi bo qua
+        # so nhieu (-s/-es) va bo gach noi. Phien am cat duoi (enzyme -> enzym, monomer -> monome) chi xay ra khi dich SANG
+        # tieng Viet.
+        _out_vi = bool(_VI_MARK_RE.search(str(out_text or "")))
+        out = []
+        for s in st:
+            if not _COPY_TOK.match(s) or s.casefold() in oset:
+                continue
+            sf = s.casefold()
+            for t in ot:
+                tf = t.casefold()
+                if (sf.replace("-", "") == tf.replace("-", "")
+                        or (sf.startswith(tf) and (_out_vi or sf[len(tf):] in ("s", "es", "-")))):
+                    # V168-NEXT-8 B2: chi cat DUOI tu = phien am / so it (enzyme -> enzym, glycoproteins -> glycoprotein,
+                    # bacteria -> bacteri) hoac chi bo gach noi -> KHONG phai mat chu. Mat chu GIUA tu moi to vang.
+                    continue
+                if (5 <= len(tf) < len(sf) and len(sf) - len(tf) <= 2 and tf[:3] == sf[:3] and _subseq(tf, sf)
+                        and (s, t) not in out):
+                    out.append((s, t))
+        return out
+    except Exception:  # noqa: BLE001
+        return []

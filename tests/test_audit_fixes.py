@@ -400,7 +400,9 @@ check("tieu de toan trang dung dau", ordered[0] == "Title of the chapter here", 
 check("chu thich cuoi trang dung cuoi", ordered[-1] == "Note 1.", str(ordered))
 check("cot trai truoc cot phai", ordered[1:3] == ["LEFT 1", "LEFT 2"], str(ordered))
 check("well-known giu gach noi", layout.merge_hyphenated("well-\nknown") == "well-known")
-check("treatment noi lai dung", layout.merge_hyphenated("treat-\nment") == "treatment")
+# PMT-10 (1.6.8): duong OCR/scan khong doan chu -> khong co bang chung thi giu gach; trang so (scan=False) dung tu dien
+check("treatment noi lai dung", layout.merge_hyphenated("treat-\nment", scan=False) == "treatment")
+check("PMT-10 scan khong bang chung giu gach", layout.merge_hyphenated("treat-\nment") == "treat-ment")
 check(
     "state-of-the-art giu gach noi",
     layout.merge_hyphenated("state-\nof-the-art") == "state-of-the-art",

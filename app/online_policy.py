@@ -47,6 +47,10 @@ MIN_PROBE_GAP = 15.0
 NETWORK_PROBE_GAP = 60.0
 MAX_PROBE_GAP = 3600.0
 TICK = 1.0
+# 1.6.8 muc 0: trong luc cho vi cua so Google het gio xac minh (chan 600 s), cu
+# WINDOW_CHECK_EVERY giay hoi cua so (chi doc trang thai). User da tich -> trang
+# khong con la trang xac minh -> bo chan, thu Google NGAY (truoc day: doi het 600 s).
+WINDOW_CHECK_EVERY = 5.0
 
 
 class OnlineWaitStopped(AllProvidersBlocked):
@@ -320,6 +324,34 @@ class OnlinePolicy:
                 out[p] = rem
         return out
 
+    def _window_verified(self):
+        """1.6.8 muc 0: chan Google la do CUA SO het gio cho xac minh (browser_block)
+        VA cua so dang mo bao trang KHONG con la trang xac minh/dong y (user da tich)
+        -> bo chan Google (nhu nut 'Da xac minh, dich tiep') va tra True. Moi truong
+        hop khac (khong hoi duoc, van la CAPTCHA, chan do 429 qua duong requests) ->
+        False, giu lich cu. Khong gui request nao toi Google."""
+        tr = self.tr
+        try:
+            if not tr.browser_block.is_blocked("google"):
+                return False
+            fn = getattr(tr, "google_window_state", None)
+            kind = fn() if fn is not None else None
+        except Exception:  # noqa: BLE001
+            return False
+        if kind not in ("result", "loading"):
+            return False
+        try:
+            tr.mark_google_verified()
+        except Exception:  # noqa: BLE001
+            return False
+        try:
+            from .error_codes import log_event
+
+            log_event("INFO", "E-VERIFY-02", "Cửa sổ Google đã qua bước xác minh - dịch tiếp ngay", {"kind": kind})
+        except Exception:  # noqa: BLE001
+            pass
+        return True
+
     def classify(self, errors):
         joined = " | ".join(str(e) for e in (errors or ())).lower()
         if getattr(self.tr, "verification_deferred", False) or "xác minh" in joined or "xac minh" in joined:
@@ -461,6 +493,7 @@ class OnlinePolicy:
                         cb(reason, retry_at)
                     except Exception:
                         pass
+        win_check_at = self.now() + WINDOW_CHECK_EVERY
         try:
             while True:
                 if self.effective() == "offline":
@@ -484,6 +517,10 @@ class OnlinePolicy:
                             blocked=["google"],
                         )
                 blocked_now = set(self._blocked_online())
+                if "google" in blocked_now and self.now() >= win_check_at:
+                    win_check_at = self.now() + WINDOW_CHECK_EVERY
+                    if self._window_verified():
+                        blocked_now = set(self._blocked_online())
                 early = bool(blocked_at_start) and not (blocked_now & blocked_at_start)
                 # HARDEN G6: gio LUI (dong bo gio sau khi may thuc day) -> khong
                 # cho them dung khoang lui; gio TIEN (may vua ngu) -> da qua han.
@@ -541,9 +578,14 @@ def pending_blocks(report):
     có dịch vụ trực tuyến". Ban ghi cu (chua co pending_blocks) -> offline_blocks."""
     if not isinstance(report, dict):
         return 0
+    # 1.6.8 che do OCR Tu dong: trang scan / anh doc bang bo doc trong may vi Lens loi -> cho DOC LAI bang Lens
+    try:
+        _ocr = len(report.get("ocr_lens_pending_pages") or ()) + int(report.get("ocr_lens_pending_pics") or 0)
+    except (TypeError, ValueError):
+        _ocr = 0
     if "pending_blocks" in report:
         try:
-            return max(0, int(report.get("pending_blocks") or 0))
+            return max(0, int(report.get("pending_blocks") or 0))  # ban ghi da gom ca phan OCR
         except (TypeError, ValueError):
             return 0
     try:
@@ -559,7 +601,7 @@ def pending_blocks(report):
         n += max(0, _ld)
     except (TypeError, ValueError):
         pass
-    return max(0, n)
+    return max(0, n) + max(0, _ocr)
 
 
 def _short_err(e):
@@ -692,6 +734,10 @@ class PendingUpgrades:
                 "offline_blocks": int((report or {}).get("offline_blocks") or 0),
                 "pending_blocks": n,
                 "translated_blocks": int((report or {}).get("translated_blocks") or 0),
+                # 1.6.8 Tu dong: trang/anh doc bang may cho doc lai bang Lens (so sanh khi nang cap)
+                "ocr_lens_pending": len((report or {}).get("ocr_lens_pending_pages") or ())
+                + int((report or {}).get("ocr_lens_pending_pics") or 0),
+                "pages_not_full_n": len(set((report or {}).get("pages_not_full") or ())),
                 "blocks": blocks,
                 "recorded_at": time.time(),
                 # G3a MAJOR-3: dau van tay file ket qua (va ban song ngu neu co)
@@ -794,6 +840,16 @@ def upgrade_job(translator, job, tesseract_cmd=None, translate_fn=None):
     state = dst_state(job)
     if state != "same":
         return 0, {"upgrade_skip": state}
+    if int(job.get("ocr_lens_pending") or 0) > 0 and before <= int(job.get("ocr_lens_pending") or 0):
+        # 1.6.8 Tu dong: viec CHI cho doc lai bang Lens -> thu Lens 1 lan nhe truoc (khong OCR lai ca file vo ich)
+        try:
+            from . import ocr_lens as _ol
+
+            _ok, _w = _ol.probe(dict(job.get("opts") or {}))
+        except Exception as e:  # noqa: BLE001
+            _ok, _w = False, f"error: {e}"
+        if not _ok:
+            return 0, {"upgrade_skip": "lens_down", "why": _w}
     root, ext = os.path.splitext(dst)
     tmp = f"{root}.nang-cap-online{ext or '.pdf'}"
     _k = 1
@@ -811,6 +867,9 @@ def upgrade_job(translator, job, tesseract_cmd=None, translate_fn=None):
     # thi giu ban offline cu (lan sau thu lai).
     translator._upgrading_offline = True
     try:
+        from . import ocr_lens as _ol
+
+        _ol._TL.no_wait = True  # nang cap chay nen: Lens loi -> doc may nhu Tu dong (khong CHO), lan sau thu lai
         rep = translate_fn(job["src"], tmp, translator, opts, tesseract_cmd)
     except BaseException:
         # B2: dich lai loi giua chung -> KHONG de file tam do dang trong thu muc
@@ -822,11 +881,21 @@ def upgrade_job(translator, job, tesseract_cmd=None, translate_fn=None):
             pass
         raise
     finally:
+        try:
+            from . import ocr_lens as _ol
+
+            _ol._TL.no_wait = False
+        except Exception:  # noqa: BLE001
+            pass
         translator._upgrading_offline = saved_upgrading
         pol.session_choice = saved_choice
     after = pending_blocks(rep)
     # 0 doan bi mat: so doan da dich cua ban moi KHONG duoc it hon ban cu.
     lost = int((rep or {}).get("translated_blocks") or 0) < int(job.get("translated_blocks") or 0)
+    if lost and int(job.get("ocr_lens_pending") or 0) > 0 and isinstance(rep, dict):
+        # 1.6.8 doc lai bang Lens: so dong / doan cua trang Lens doc KHAC bo doc may (Lens bo net ve may doc nham la
+        # chu, gop dong khac) -> so doan khong so sanh duoc. Thay vao do: so trang CHUA DU khong duoc tang.
+        lost = len(set(rep.get("pages_not_full") or ())) > int(job.get("pages_not_full_n") or 0)
     ok = (
         isinstance(rep, dict)
         and rep.get("status") not in ("error", "skipped")
@@ -950,7 +1019,7 @@ def upgrade_all(translator, store=None, tesseract_cmd=None, translate_fn=None):
                 store.remove(job["key"])
             else:
                 store.record(job["src"], job["dst"], job.get("opts"), rep, mode=job.get("mode"))
-        elif skip != "publish_failed" and skip != "locked":
+        elif skip not in ("publish_failed", "locked", "lens_down"):  # lens_down: Lens chua dung lai - khong tinh
             # Luot that khong giam doan cho (Google van tra ban bi loai...). File dang
             # mo (publish_failed) khong tinh - do khong phai loi dich. File ket qua
             # bi khoa giua luc kiem lai (locked, FIXC NEW-MINOR-4) cung khong tinh.

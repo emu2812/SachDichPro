@@ -249,6 +249,39 @@ def _assign_tokens(tokens, segs, col, h):
     return out
 
 
+def _assign_boxed_words(words, tight, x0, h):
+    """V168-NEXT-5b: chia CHU co toa do that (chu Lens: 'box' = (x0, y0, x1, y1) cung he toa do anh voi hop dong) vao
+    cac o theo TAM X. Tra list (moi o) cac dict chu - giu nguyen thu tu chu trong dong (thu tu doc cua Lens) - hoac
+    None khi khong dung duoc (thieu toa do / co o khong co chu nao / o khong co muc chu) -> goi cach cu."""
+    real = [w for w in (words or []) if str(w.get("text") or "").strip("|")]
+    if not real or not tight or any(not isinstance(w.get("box"), (list, tuple)) or len(w["box"]) != 4 for w in real):
+        return None
+    parts = [[] for _ in tight]
+    for w in real:
+        try:
+            cx = (float(w["box"][0]) + float(w["box"][2])) / 2.0 - float(x0)
+        except (TypeError, ValueError):
+            return None
+        inside = [k for k, (a, e) in enumerate(tight) if a - 0.5 * h <= cx <= e + 0.5 * h]
+        if inside:
+            k = min(inside, key=lambda c: abs(cx - (tight[c][0] + tight[c][1]) / 2.0))
+        else:
+            k = min(range(len(tight)), key=lambda c: min(abs(cx - tight[c][0]), abs(cx - tight[c][1])))
+        parts[k].append(w)
+    if any(not p for p in parts):
+        return None
+    return parts
+
+
+def _join_cell_words(texts):
+    try:
+        from .ocr_engine import join_ocr_words
+
+        return join_ocr_words(list(texts))
+    except Exception:  # noqa: BLE001
+        return " ".join(texts)
+
+
 def split_table_cells(img, blocks, rules, rtl=False):
     """Tach dong OCR gop nhieu o (khoang trong >= 2.5 x chieu cao dong hoac
     duong ke doc cat ngang) thanh tung o. Tra (blocks_moi, so_dong_da_tach,
@@ -307,17 +340,27 @@ def split_table_cells(img, blocks, rules, rtl=False):
             tight.append((idx[0], idx[-1] + 1))
         # token "|" la duong ke doc OCR doc nham - bo
         real = [t for t in toks if t.strip("|")]
-        parts = _assign_tokens(real, tight, col, h)
+        words = b.get("words") or []
+        # V168-NEXT-5b (PC G2 p3 that, Chi Lens): dong may (Tesseract) doc CA HANG bang 1 dong; chu Lens gan vao
+        # dong do xep theo TUNG DONG LENS (Lens doc o cot 2 roi o cot 3, cot 4...) chu KHONG theo x -> chia chu theo
+        # TY LE BE RONG (gia dinh trai->phai) dua chu sang o KHAC: "suis Người bệnh tiếp tiêm tĩnh mạch 12 từ lợn
+        # không nấu chín." / "2 g/lần, tiêm xúc với thực phẩm giờ/lần". QUY TAC CHUNG: chu co TOA DO that (box) ->
+        # chia o theo TAM X cua tung chu (giu thu tu doc cua chu trong o); khong du toa do -> cach cu (ty le).
+        parts, wparts = _assign_boxed_words(words, tight, x0, h), None
+        if parts is not None:
+            wparts = parts
+            parts = [[str(w.get("text") or "") for w in p] for p in wparts]
+        else:
+            parts = _assign_tokens(real, tight, col, h)
         if parts is None:
             n_unsure += 1
             out.append(b)
             continue
-        words = b.get("words") or []
         wl = [w for w in words if (w.get("text") or "").strip("|")] if len(words) == len(toks) else None
         wi = 0
         for ci, ((a, e), p) in enumerate(zip(tight, parts)):
             nb = dict(b)
-            nb["text"] = " ".join(p)
+            nb["text"] = _join_cell_words(p) if wparts is not None else " ".join(p)
             nb["bbox"] = _tight_rows(img, (x0 + a, b["bbox"][1], x0 + e, b["bbox"][3]), rules, cols=True)
             nb["cell_split"] = True
             # cho trong ben phai o (toi truoc o ke ben 0.5 x chieu cao dong /
@@ -329,7 +372,13 @@ def split_table_cells(img, blocks, rules, rtl=False):
                 if vr:
                     room = min(room, x0 + vr[0] - 0.25 * h)
                 nb["cell_room_x1"] = max(float(x0 + e), room)
-            if wl is not None and len(wl) == len(real):
+            if wparts is not None:
+                sub = wparts[ci]
+                nb["words"] = sub
+                cs = [float(w["conf"]) for w in sub if isinstance(w.get("conf"), (int, float)) and w["conf"] >= 0]
+                if cs:
+                    nb["conf"] = round(sum(cs) / len(cs), 1)
+            elif wl is not None and len(wl) == len(real):
                 sub = wl[wi:wi + len(p)]
                 nb["words"] = sub
                 cs = [float(w["conf"]) for w in sub if isinstance(w.get("conf"), (int, float)) and w["conf"] >= 0]

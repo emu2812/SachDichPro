@@ -670,6 +670,64 @@ def _ga_pair(segs, i):
         or (len(word) >= 4 and word.startswith(_GA_WORD_STEMS))  # 'hsd2' = 11β-HSD2
 
 
+# PREP-6b (1.6.8, B1 Lens tren PC 2026-12-03): 8 cho Hy Lap -> Latin KHONG vang tren sach that
+# (G2 p5 'B1'/'B2' = β1/β2 canh 'chuỗi'; G5 p1 'RFce' = RFcε, 'œ,B và y' = α,β và γ; G5 p2 'TGFB' = TGFβ,
+# 'y globulin' = γ globulin). Luat CHI TO VANG (khong doan, khong thay chu).
+_GL_CHAIN = ("chuỗi", "chain", "chains", "chaîne", "chaînes", "kette", "ketten", "subunit", "subunits",
+             "receptor", "receptors", "thụ", "integrin", "integrins")
+_GL_CHAIN_TOK = re.compile(r"(?:[Bßy][0-9]{0,2}|a[0-9]{1,2}|y[0-9]{0,2}|Y[0-9]{1,2})")
+_GL_FC = re.compile(r"(?:R?Fc[eyaE]R?[I1l]{0,3}|FcR[eyaE][I1l]{0,3})")  # PHAI co chu giong Hy Lap ("FcR" khong vang)
+_GL_SPACE_LETTERS = frozenset(("y", "Y", "B", "\u00df"))
+
+
+def greek_lookalike_ctx_flag(tok, prev_toks=(), next_tok=None):
+    """PREP-6b: token Latin co HINH chu Hy Lap trong ngu canh y sinh -> True (TO VANG, khong thay).
+    (a) tien to + chu dinh lien, ca chu HOA: 'TGFB', 'TNFB', 'IFNY' (bo sung _GA_NOHYPHEN chi co chu thuong);
+    (b) thu the Fc: 'RFce', 'FceRI', 'FcRy', 'Fcy' (ε/γ/α);
+    (c) 'B1','B2','B','y1','a2' dung RIENG khi 4 tu truoc co 'chuỗi'/'chain'/'receptor'/'thụ (thể)';
+    (d) 'y'/'Y'/'B'/'ß' dung rieng ngay truoc goc tu y sinh ('y globulin', 'B receptor');
+    (e) 'y' (thuong) dung rieng khi 4 tu truoc co chu Hy Lap/œ/ß ('œ,B và y'); 'Y' hoa = tyrosine -> khong."""
+    core = unicodedata.normalize("NFC", str(tok or "")).strip(_PUNCT_STRIP).translate(_GA_DASHES)
+    if not core:
+        return False
+    # (a)
+    m = re.fullmatch(r"([A-Z]{2,5})([A-Za-z\u00df])([0-9]{0,2})", core)
+    _nxg = unicodedata.normalize("NFC", str(next_tok or "")).strip(_PUNCT_STRIP).lower()
+    if m and m.group(2).isupper() and (m.group(3) or _nxg.startswith(("gene", "gen"))):
+        m = None  # ky hieu GEN viet hoa ('TGFB1', 'PLCG2', 'IFNG gene' - Roitt) la dung -> khong vang
+    if m and m.group(1) in _GA_PREFIX and m.group(1) not in ("ER", "TR", "LH", "LT") \
+            and m.group(2) in _GA_PREFIX[m.group(1)]:
+        # chi chu CO HINH giong Hy Lap (B/ß=β, Y/y=γ, K=κ, a/e/d...): 'G' hoa KHONG giong γ -> 'PPARG',
+        # 'IFNG' la ky hieu gen that (test_fixk F5-NEG) -> khong vang
+        return True
+    # (b)
+    if _GL_FC.fullmatch(core):
+        return True
+    prev = [unicodedata.normalize("NFC", str(x or "")).strip(_PUNCT_STRIP).lower() for x in list(prev_toks)[-4:]]
+    # (c)
+    if _GL_CHAIN_TOK.fullmatch(core):
+        # chu tran ('B', 'y') chi canh 'chuỗi'/'chain' (Roitt: 'receptor B', 'B cells' la ten that);
+        # co so ('B1', 'a2', 'y1') thi them receptor/integrin. Khong bao gio truoc 'cell(s)'/'lympho'.
+        _bare = not re.search(r"[0-9]", core)
+        _nx0 = unicodedata.normalize("NFC", str(next_tok or "")).strip(_PUNCT_STRIP).lower()
+        if not _nx0.startswith(("cell", "lympho")):
+            if any(p.startswith(_GL_CHAIN[:7]) for p in prev if p):  # chuỗi/chain/kette: moi dang
+                return True
+            # receptor/subunit/integrin: CHI co so 1-2 (β1/β2 integrin; 'B7' (CD80) la ten that, Roitt)
+            if not _bare and re.fullmatch(r"\D[12]", core) and any(p.startswith(_GL_CHAIN) for p in prev if p):
+                return True
+    nx = unicodedata.normalize("NFC", str(next_tok or "")).strip(_PUNCT_STRIP).lower()
+    # (d)
+    if core in _GL_SPACE_LETTERS and len(nx) >= 4 and (nx.startswith(_GA_WORD_STEMS) or nx in _GA_WORD_EXACT):
+        return True
+    # (e)
+    if core == "y":  # 'Y' hoa = tyrosine ('ITAM Y Y', 'a Y shape') -> khong
+        win = " ".join(unicodedata.normalize("NFC", str(x or "")) for x in list(prev_toks)[-4:])
+        if re.search(r"[\u03b1-\u03c9\u0153\u00df]", win) and not re.search(r"[\u03b3]", win):
+            return True
+    return False
+
+
 def greek_ascii_flag(tok, next_tok=None):
     """FIXJ-S2: token la thuat ngu y sinh co chu Hy Lap da bi OCR doi thanh chu ASCII
     giong ('TNF-a', 'IL-1B', 'y-GT', 'B-blocker', 'NF-kB', 'ß-lactam') -> True (TO
@@ -1091,6 +1149,10 @@ def flag_standard(blocks, src_lang=None):
             # FIXJ-S2: 'TNF-a' / 'y-GT' / 'B-blocker' (chu Hy Lap bi ASCII hoa, conf
             # cao) -> LUON vang, khong doi chu. FIXK-S (F5): ca dang ghep / so dung truoc.
             w["flag_greek"] = True
+            if t not in out:
+                out.append(t)
+        if greek_lookalike_ctx_flag(t, [str(x.get("text", "")) for x in flat[max(0, i - 4):i]], next_t):
+            w["flag_greek"] = True  # PREP-6b: Hy Lap -> Latin theo ngu canh (chi vang)
             if t not in out:
                 out.append(t)
         prev_t = str(flat[i - 1].get("text", "")) if i > 0 else ""

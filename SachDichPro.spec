@@ -122,6 +122,20 @@ except Exception:
     _fonttools_mods = ["fontTools.ttLib"]
 
 
+# 1.6.8 B1: Google Lens (chrome-lens-py 4.1.0, MIT). __init__ cua thu vien import DONG
+# (importlib) nen PyInstaller khong tu thay -> gom ro moi module con (tru CLI/may chu/tu cap nhat
+# khong dung) + httpx/h2/socksio (httpx[http2,socks]).
+try:
+    from PyInstaller.utils.hooks import collect_submodules as _cs_lens
+
+    _lens_mods = _cs_lens(
+        "chrome_lens_py",
+        filter=lambda n: not any(n.startswith("chrome_lens_py." + x) for x in ("cli", "server", "daemon", "manage", "update", "__main__")),
+    ) + _cs_lens("httpx") + _cs_lens("h2") + ["socksio", "anyio", "filetype", "rich"]
+except Exception:
+    _lens_mods = ["chrome_lens_py", "chrome_lens_py.api", "chrome_lens_py.exceptions", "httpx", "h2", "socksio"]
+
+
 a = Analysis(
     ["run.py"],
     pathex=[],
@@ -172,6 +186,30 @@ a = Analysis(
         "app.auto_resume",
         # FIXK-P (v1.6.7): kiem noi ghi ban dich - exporter/office/pdf import trong ham (gom thang).
         "app.outdest",
+        # 1.6.8 B1: bo doc Google Lens - ocr_engine import trong ham (gom thang).
+        "app.ocr_lens",
+        "app.notify_phone",
+        "app.searchable_pdf",
+        "app.after_done",
+        "app.history",
+        "app.tray",
+        "app.schedule_start",
+        "app.term_consistency",
+        # 1.6.8 (PREP-11): module moi 1.6.8 import trong ham - gom thang (phong xa)
+        "app.crash_bundle",
+        "app.review_sheet",
+        "app.user_fixes",
+        "app.dose_report",
+        "app.glossary_xlsx",
+        "app.picture_text",
+        "app.para_record",
+        "app.reading_order",
+        "app.review_nav",
+        "app.script_text",
+        "app.silent_log",
+        "app.style_tags",
+        "app.trial_run",
+        "app.word_flow",
         # FIXG-S (v1.6.7): tu dien luat S Ky nhat - ocr_vlm import trong ham (gom thang).
         "app.word_lexicon",
         "app.vi_syllable",
@@ -205,7 +243,9 @@ a = Analysis(
         # bang import dong theo ten bang (getTableModule) -> gom thang.
         "app.fontfix",
     ]
-    + _fonttools_mods,
+    + _fonttools_mods
+    + _lens_mods
+    + ["pystray", "pystray._win32", "pystray._base", "pystray._util", "pystray._util.win32"],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

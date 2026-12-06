@@ -1,4 +1,4 @@
-"""FIXT - cong PC that 2026-11-30: trang lop chu PDF (sach A, Google that).
+"""FIXT - cong PC that 2026-11-30: trang lop chu PDF (sach Roitt, Google that).
 
 Loi that: ca trang = 1 doan -> 1 gia tri bao ve / 1 so lech trong ban dich Google
 -> _validate_translation loai CA doan -> ca trang giu goc (3/5 trang), nhan
@@ -255,7 +255,7 @@ check("F7b trang > 5000 byte: <= 4 request, khong co request thuat ngu le", len(
       f"{len(Worker.calls)} request, segs={segs}")
 check("F7b moi doan co thuat ngu", all(TERMS[n % 4][1] in seg for n, seg in enumerate(o.split("\n\n"))))
 
-# F8 - FIXT-3 (Google THAT, sach A tr.545): "approximately two-thirds" -> "khoảng 2/3"
+# F8 - FIXT-3 (Google THAT, Roitt tr.545): "approximately two-thirds" -> "khoảng 2/3"
 # THEM so vao 1 dong van dung cho -> giu lo (truoc: chia doi ca lo 3 lan -> tat gop lo
 # ca tai lieu -> moi doan 1 request). Dong la dong ghep voi hang xom -> van chia doi.
 def _joined(batch, answer_lines):

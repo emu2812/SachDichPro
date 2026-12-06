@@ -215,9 +215,93 @@ Offline translation models (downloaded on demand, not bundled):
 - Libraries: PyMuPDF (AGPL-3.0), OpenCV (Apache-2.0), NumPy (BSD-3-Clause),
   ONNX Runtime (MIT), CTranslate2 (MIT), SentencePiece (Apache-2.0),
   deep-translator (MIT), Pillow (HPND). Each keeps its own licence.
+- **chrome-lens-py 4.1.0** (Copyright (c) 2024 Bropines,
+  https://github.com/bropines/chrome-lens-py) — MIT. Used to read scanned
+  pages with Google Lens (1.6.8). Its dependencies: httpx, httpcore
+  (BSD-3-Clause), h11, h2, hpack, hyperframe (MIT), anyio (MIT), filetype
+  (MIT), socksio (MIT), rich (MIT), markdown-it-py (MIT), mdurl (MIT),
+  Pygments (BSD-2-Clause).
+- **pystray 0.19.5** (Copyright (c) Moses Palmér,
+  https://github.com/moses-palmer/pystray) — LGPL-3.0. Used unmodified for the
+  system-tray icon on Windows (1.6.8), loaded as a separate Python package; its
+  source is available from the project page above and can be replaced with
+  another compatible version.
+
+## Python packages bundled in the Windows build
+
+Every package pinned in `requirements.txt` is bundled (unmodified) by PyInstaller.
+Licences below are read from each installed package's own metadata on the
+build-check PC (1.6.8, G-9); each package keeps its own licence and copyright
+notice, available from the project page. All are compatible with AGPL-3.0.
+LGPL packages (python-bidi, pystray) are loaded as separate Python packages and
+can be replaced with another compatible version.
+
+| Package | Version | Licence | Project |
+|---|---|---|---|
+| PyMuPDF | 2.1 | AGPL-3.0 (dual: Artifex commercial) | https://github.com/pymupdf/pymupdf |
+| pytesseract | 0.3.13 | Apache-2.0 | https://github.com/madmaze/pytesseract |
+| Pillow | 13.0.0 | MIT-CMU (HPND) | https://python-pillow.org |
+| deep-translator | 1.11.4 | MIT | https://github.com/nidhaloff/deep_translator |
+| python-docx | 1.2.0 | MIT | https://github.com/python-openxml/python-docx |
+| openpyxl | 3.1.5 | MIT | https://openpyxl.readthedocs.io |
+| python-pptx | 1.0.2 | MIT | https://github.com/scanny/python-pptx |
+| lxml | 6.1.3 | BSD-3-Clause | https://lxml.de/ |
+| reportlab | 5.1.0 | BSD-3-Clause | https://www.reportlab.com/ |
+| requests | 2.34.2 | Apache-2.0 | https://github.com/psf/requests |
+| numpy | 2.5.5 | BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0 | https://numpy.org |
+| langdetect | 1.0.9 | Apache-2.0 (metadata also says MIT) | https://github.com/Mimino666/langdetect |
+| arabic-reshaper | 3.1.0 | MIT | https://github.com/mpcabd/python-arabic-reshaper/ |
+| python-bidi | 0.6.12 | LGPL-3.0 | https://github.com/MeirKriheli/python-bidi |
+| tkinterdnd2 | 0.7.0 | MIT | https://github.com/Eliav2/tkinterdnd2 |
+| pywebview | 6.2.1 | BSD-3-Clause | https://pywebview.flowrl.com/ |
+| bottle | 0.13.4 | MIT | http://bottlepy.org/ |
+| proxy_tools | 0.1.0 | MIT | http://github.com/jtushman/proxy_tools |
+| rapidocr | 3.10.0 | Apache-2.0 | https://github.com/RapidAI/RapidOCR |
+| onnxruntime | 1.32.0 | MIT | https://onnxruntime.ai |
+| opencv-python-headless | 5.1.0.95 | Apache-2.0 | https://github.com/opencv/opencv-python |
+| pyclipper | 1.4.0 | MIT | https://github.com/fonttools/pyclipper |
+| shapely | 2.2.0 | BSD-3-Clause | https://github.com/shapely/shapely |
+| omegaconf | 2.4.0 | BSD-3-Clause | https://github.com/hydra-ecosystem/omegaconf |
+| PyYAML | 6.0.4 | MIT | https://pyyaml.org/ |
+| six | 1.17.0 | MIT | https://github.com/benjaminp/six |
+| tqdm | 4.70.1 | MPL-2.0 AND MIT | https://tqdm.github.io |
+| colorlog | 6.12.0 | MIT | https://github.com/borntyping/python-colorlog |
+| flatbuffers | 25.12.19 | Apache-2.0 | https://google.github.io/flatbuffers/ |
+| protobuf | 7.36.2 | BSD-3-Clause | https://developers.google.com/protocol-buffers/ |
+| packaging | 26.3 | Apache-2.0 OR BSD-2-Clause | https://github.com/pypa/packaging |
+| ctranslate2 | 4.9.1 | MIT | https://opennmt.net |
+| sentencepiece | 0.2.3 | Apache-2.0 | https://github.com/google/sentencepiece |
+| fonttools | 4.68.0 | MIT | http://github.com/fonttools/fonttools |
+| chrome_lens_py | 4.1.0 | MIT | https://github.com/bropines/chrome-lens-py |
+| httpx | 0.29.0 | BSD-3-Clause | https://github.com/encode/httpx |
+| httpcore | 1.0.9 | BSD-3-Clause | https://www.encode.io/httpcore/ |
+| h11 | 0.16.0 | MIT | https://github.com/python-hyper/h11 |
+| h2 | 4.4.1 | MIT | https://github.com/python-hyper/h2/ |
+| hpack | 4.2.0 | MIT | https://github.com/python-hyper/hpack/ |
+| hyperframe | 6.1.0 | MIT | https://github.com/python-hyper/hyperframe/ |
+| anyio | 4.16.0 | MIT | https://github.com/agronholm/anyio |
+| filetype | 1.2.0 | MIT | https://github.com/h2non/filetype.py |
+| socksio | 1.0.0 | MIT | https://github.com/sethmlarson/socksio |
+| rich | 15.0.0 | MIT | https://github.com/Textualize/rich |
+| markdown-it-py | 4.3.0 | MIT | https://github.com/executablebooks/markdown-it-py |
+| mdurl | 0.1.2 | MIT | https://github.com/executablebooks/mdurl |
+| Pygments | 2.21.0 | BSD-2-Clause | https://pygments.org |
+| pystray | 0.19.5 | LGPLv3 | https://github.com/moses-palmer/pystray |
 
 ## Services
 
 Google Translate is a third-party web service used from the user's own
 computer (MyMemory was removed on 2026-11-24). It does not sponsor or
 endorse SachDich Pro; its terms of use apply.
+
+Google Lens (1.6.8) is a third-party Google service: when "Read scanned pages
+with Google Lens" is on (default) and the translation mode is not "Offline
+only", an image of each scanned page is sent to Google Lens without signing
+in. Google does not sponsor or endorse SachDich Pro; its terms apply.
+
+ntfy.sh (1.6.8, optional, OFF by default) is a free third-party push service
+(ntfy, Apache-2.0/GPL-2.0 server by Philipp C. Heckel). When "Notify my phone"
+is turned on, the app sends only the random channel name and one fixed
+sentence (for example "Google verification needs your tick") to
+https://ntfy.sh — never a book name, file name or book text. ntfy does not
+sponsor or endorse SachDich Pro; its terms apply.

@@ -474,8 +474,8 @@ MEDICAL_GLOSSARY.update(MEDICAL_STRICT)
 # chuyển"). Chi ap khi CA khoi dung bang nhan nay.
 EN_VI_LABELS = {
     "target cell": "Tế bào đích", "target cells": "Tế bào đích", "nucleus": "Nhân tế bào",
-    "secretory": "Dạng tiết", "pentamer": "Pentamer (ngũ phân)", "dimer": "Dimer (nhị phân)",
-    "monomer": "Monomer (đơn phân)", "trimer": "Trimer (tam phân)", "titre": "Hiệu giá", "titer": "Hiệu giá",
+    "secretory": "Dạng tiết", "pentamer": "Pentamer", "dimer": "Dimer",
+    "monomer": "Monomer", "trimer": "Trimer", "titre": "Hiệu giá", "titer": "Hiệu giá",
     "healing": "Khỏi bệnh", "host factors": "Yếu tố vật chủ", "carrier": "Người mang mầm bệnh",
     "human subclasses": "Phân lớp ở người", "subclasses": "Phân lớp", "serum level": "Nồng độ huyết thanh",
     "half-life": "Thời gian bán thải", "placental transfer": "Qua nhau thai", "membrane": "Màng",

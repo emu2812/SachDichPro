@@ -192,6 +192,10 @@ _INTERNAL = {
     ("error_codes.py", "Ly do '3' khong nam trong bang co dinh (3) - khong duoc them ly do moi tuy tien"),
     # khoa kenh noi bo worker trinh duyet (bat trong _worker_main, ghi log)
     ("google_browser.py", "thieu khoa kenh worker"),
+    # V168-NEXT-6f: doc trang qua han (BrowserReadTimeout) -> bat ngay trong vong doc cua worker (doc lai / tai lai /
+    # nang cua so + bao user bang chuoi co dau), khong bao gio toi user nguyen van
+    ("google_browser.py", "doc trang qua 3 s"),
+    ("google_browser.py", "lan doc trang truoc van chua xong"),
     # loi nhom doan -> bat ngay, canh bao chi mang MA LOI (pdf_translate V-raw)
     ("pdf_translate.py", "o bang: khong ghep duoc ban dich"),
     ("pdf_translate.py", "chu thich bang/hinh: ban dich trong"),

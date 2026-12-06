@@ -1,4 +1,4 @@
-# 📖 Sách Dịch Pro v1.6.7 — Dịch sách mọi ngôn ngữ, OCR cực chuẩn, miễn phí 100%
+# 📖 Sách Dịch Pro v1.6.8 — Dịch sách mọi ngôn ngữ, OCR cực chuẩn, miễn phí 100%
 
 Phần mềm Windows dịch sách (PDF, ảnh scan) và tài liệu Office (Word, Excel,
 PowerPoint) sang tiếng Việt và 90+ ngôn ngữ khác, đọc kỹ từng chữ, từng chi
@@ -7,6 +7,32 @@ trí cũ, bảng/công thức/hình ảnh ở nguyên chỗ.
 Đặc biệt mạnh với **sách chuyên ngành y tế** và **tài liệu logistics**.
 
 ## Lịch sử phiên bản
+
+- **v1.6.8** — Tập trung vào chất lượng dịch online (Google Dịch + Google Lens).
+  - **Google Lens là bộ đọc chữ mặc định cho trang scan** (chế độ "Chỉ Lens").
+    Còn 2 chế độ khác: "Chỉ máy (offline)" và "Tự động" (Lens khi có mạng,
+    bộ đọc trên máy khi mất mạng). App dùng đúng chữ Lens đọc, không đoán chữ;
+    chỗ nghi sai được tô vàng.
+  - **Chỗ Lens bỏ sót trên trang scan không còn bị mất lặng lẽ:** app tìm chỗ
+    còn mực in mà không có chữ dịch, giữ chữ gốc trong khung vàng "không đọc
+    được", và cho Lens đọc lại riêng vùng đó (đọc được thì vẫn để vàng để bạn
+    đối chiếu).
+  - **Chữ trong hình** (Word, Excel, PowerPoint, hình trong PDF) được đọc và
+    dịch, vẽ bản dịch lên chính hình. Chỗ không xoá được chữ gốc mà không làm
+    hỏng hình thì giữ hình gốc, tô vàng nhãn và đặt bản dịch ngay cạnh hình.
+  - **Chia đoạn trang scan theo đúng cách sách viết:** khoảng cách dòng, ô bảng
+    và đường kẻ, thụt đầu dòng, chữ hoa đầu câu và dấu kết câu. Câu vắt qua cột
+    và qua trang được gửi Google nguyên câu.
+  - **Xuất Word giữ bố cục** (chỉ bản dịch hoặc song ngữ): bảng thật, hình nằm
+    đúng chỗ, đầu/chân trang trong header/footer thật, giữ chữ vàng; có thanh
+    tiến độ và nút Dừng.
+  - **Xác minh Google:** cửa sổ Google tự hiện lên trên khi Google hỏi, bạn tick
+    xong là app dịch tiếp ngay (không còn chờ tới 10 phút).
+  - Trợ giúp › **Kiểm tra bản mới**; biểu tượng ở khay hệ thống; hẹn giờ bắt
+    đầu dịch; lịch sử các bản đã dịch; "Khi dịch xong" cho máy ngủ/tắt; phiếu
+    soát chữ vàng (mở trên điện thoại); báo cáo liều/đơn vị và thuật ngữ cả sách;
+    gói báo lỗi khi app gặp sự cố.
+  - Giới hạn đã biết: xem `docs/GIOI_HAN_1.6.8_vi.md`.
 
 - **v1.6.7** — File cài đặt Windows thật (`SachDichPro-Setup.exe`, Inno
   Setup): cài riêng cho bạn không cần quyền quản trị hoặc cài cho mọi người
@@ -684,6 +710,9 @@ Cửa sổ này **ở mở tới khi bạn tự đóng**. Lỡ đóng thì bấm
 **Chuẩn** (mặc định, ~15–25 giây/trang) đủ cho hầu hết sách. **Kỹ nhất** đọc lại cả trang bằng AI, rất chậm (~5 phút/trang, mô hình ~1,9 GB, ≥ 3,3 GB RAM trống); chỗ nghi ngờ được **tô vàng để bạn soát**, số/liều/đường dùng **không bị tự sửa**.
 
 *OCR và dịch không thể hoàn hảo 100%: ứng dụng đánh dấu mọi chỗ chưa chắc — bạn soát chữ vàng và các trang "giữ nguyên bản gốc".*
+
+#### 9. Google dịch sai một thuật ngữ lặp lại? Thêm vào Từ điển riêng
+Google đôi khi dịch thuật ngữ chuyên ngành theo nghĩa thường (ví dụ *Route* → "Tuyến đường" thay vì "Đường dùng", *Ward* → "phường" thay vì "khoa/phòng bệnh"). Ứng dụng **không tự đoán** để sửa. Khi thấy một từ bị dịch sai nhiều lần, vào **Cài đặt › Từ điển riêng**, thêm một dòng *từ gốc → bản dịch bạn muốn* (ví dụ `Route` → `Đường dùng`). Từ lần dịch sau, ứng dụng luôn dùng đúng từ của bạn cho cả cuốn sách. Muốn áp dụng cho phần đã dịch thì bấm **Dịch lại** file đó.
 
 ### Tab 📖 Dịch sách
 1. **Thêm PDF** (sách PDF) / **Thêm ảnh** (ảnh chụp từng trang) / **Thêm thư mục ảnh**.

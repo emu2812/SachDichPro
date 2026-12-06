@@ -189,6 +189,10 @@ def run(argv):
                 "ocr_engine": settings.get("ocr_engine") or "auto",
                 # Khong co nguoi bam nut N3 (exe chay khong GUI).
                 "offline_fallback_policy": "offline",
+                # 1.6.8 B1: tu kiem cua exe KHONG goi Google Lens (trang tu ve, ket
+                # qua phai on dinh; Lens do rieng bang goi do tren PC).
+                "ocr_lens": False,
+                "first_run_guide_done": True,
             }
         )
         # ONL (user 2026-11-26 14:10/14:12): mac dinh moi "Chỉ dịch online" KHONG BAO

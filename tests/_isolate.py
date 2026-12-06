@@ -119,6 +119,11 @@ for _k in ("APPDATA", "LOCALAPPDATA"):
     os.makedirs(os.environ[_k], exist_ok=True)
 tempfile.tempdir = None  # gettempdir() doc lai TMPDIR/TEMP
 os.environ.pop("SACHDICH_OFFLINE_MODELS", None)
+# 1.6.8 B1: bo test cu (truoc Lens) khong bi Google Lens chen canh bao "mat mang"/nhip 4 s vao ket qua;
+# tests/test_lens_reader.py xoa bien nay de thu Lens THAT (van duoi tripwire chan mang).
+os.environ["SACHDICH_TEST_NO_LENS"] = "1"
+# 1.6.8: huong dan lan dau khong tu bat len trong bo test cu (test rieng: test_first_guide.py)
+os.environ["SACHDICH_TEST_NO_FIRST_GUIDE"] = "1"
 
 
 # ---------------------------------------------------------------- chan mang

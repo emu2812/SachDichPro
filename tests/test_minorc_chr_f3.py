@@ -16,6 +16,9 @@ system_browser.RealProfileDriver / real_profile_status.
 
 Run: python tests/test_minorc_chr_f3.py   (exit 0 = all pass)
 """
+import os as _os_g, sys as _sys_g  # V168-NEXT-2: chan mo cua so ngoai
+_sys_g.path.insert(0, _os_g.path.dirname(_os_g.path.abspath(__file__)))
+import _no_open  # noqa: E402,F401
 import base64  # noqa: I001
 import hashlib
 import json

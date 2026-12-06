@@ -142,6 +142,7 @@ _ps = [patch.object(T, "_google_translate", side_effect=_google_a),
        patch.object(G.messagebox, "showwarning", lambda *x, **k: None)]
 for p in _ps:
     p.start()
+_orig_layout = PT.translate_pdf_layout  # 1.6.8 N13: dat TRUOC try (finally tung NameError che loi that)
 try:
     c = G.App()
     c.update()
@@ -150,7 +151,6 @@ try:
     config.apply_translate_mode(c.settings, "offline_only")
     c.translator.settings = c.settings
     c.translator.probe_online = lambda: False  # hen 5 s luc mo app khong duoc nang cap truoc
-    _orig_layout = PT.translate_pdf_layout
     _done = []
 
     def _wrapped(src, dst, tr, opts, tess=None):
@@ -283,8 +283,13 @@ try:
         c2._run_job_inner([_ja, _jb], dict(OPTS), {})
     check("A12 dich lai dot: 0 doan ALPHA (trang che do (3)) toi Google",
           not any("ALPHA" in s for s in wB.sent), str(wB.sent[:3]))
-    check("A13 dich lai dot: trang BRAVO van dich online binh thuong",
-          any("BRAVO" in s for s in wB.sent), str(wB.sent[:3]))
+    # 1.6.8 N13: cau BRAVO da dich Google o phan A (cung noi dung) -> bo nho dich tra lai ban Google, khong
+    # gui lai (wB.sent rong la DUNG). Dieu can kiem: trang BRAVO co ban dich ONLINE, khong phai offline / goc.
+    check("A13 dich lai dot: trang BRAVO van dich online binh thuong (gui moi hoac ban Google da nho)",
+          any("BRAVO" in s for s in wB.sent)
+          or any(p.get("source") == _jb and str(p.get("trans", "")).startswith("Google: ")
+                 and not p.get("offline") for p in c2.pages),
+          str((wB.sent[:3], [(p.get("source"), p.get("trans", "")[:30], p.get("offline")) for p in c2.pages])))
     check("A14 trang ALPHA giu nguyen ban offline trong bang trang",
           any(p.get("source") == _ja and p.get("offline_only_mode") and p.get("trans", "").startswith("[OFF]")
               for p in c2.pages),

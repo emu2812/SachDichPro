@@ -253,7 +253,7 @@ check("D6 sai thang / mat so / 'nam' thay so 5 VAN bi bat",
       bool(Q.check_numbers("THÁNG 12/2026", "NOVEMBER 2026")) and bool(Q.check_numbers("uống 5 viên", "uống nam viên"))
       and bool(Q.check_numbers("Thứ 3 (24/11)", "Tuesday (25/11)")))
 
-check("D7 'two‐thirds' -> '2/3' (sach A p.545 that) khong lech so; 'half-life' van la thuat ngu",
+check("D7 'two‐thirds' -> '2/3' (Roitt p.545 that) khong lech so; 'half-life' van la thuat ngu",
       not Q.check_numbers("in approximately two\u2010thirds of progressive MS patients for 5 years",
                           "ở khoảng 2/3 số bệnh nhân MS tiến triển trong 5 năm")
       and not Q.check_numbers("a half-life of 2 h", "thời gian bán hủy 2 giờ")

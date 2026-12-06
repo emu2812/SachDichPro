@@ -16,7 +16,7 @@ import re
 import sys
 
 APP_NAME = "SachDich Pro"
-VERSION = "1.6.7"
+VERSION = "1.6.8"
 
 
 # ---------------------------------------------------------------- duong dan
@@ -287,6 +287,12 @@ ENGINE_NAMES = {
 # HOAN TOAN - khong con trong danh sach/chuoi dich o moi che do. Settings cu chon
 # "libretranslate" -> "google" (_migrate_keyless); khoa libretranslate_url cu GIU
 # NGUYEN trong file nhung khong bao gio duoc dung (tests/test_libre_tripwire.py).
+# V168-NEXT-5b (USER 19:48 + tham khao 20:03 B-1/B-2): nguong RANH GIOI KHOI trang scan (do theo TUNG TRANG:
+# L = trung vi buoc dong than bai, X = le trai doan; ty le, khong phai so tuyet doi).
+SCAN_BLOCK_GAP_L = 1.4        # buoc dong >= 1.4 L -> khoi moi
+SCAN_BLOCK_INDENT_LINES = 1.2  # dong duoi lui vao > 1.2 chieu cao dong so voi le doan -> doan moi (thut dau dong)
+SCAN_BLOCK_SHORT_LINES = 2.5   # dong tren dung truoc mep phai cot > 2.5 chieu cao dong = dong ngan (het doan)
+SCAN_SPLIT_GAP_L = 1.2       # G-12: ". + Chu hoa" chi tach khi buoc dong >= 1.2 L (hoac dong tren ngan / dong duoi thut)
 TRANSLATE_PROVIDERS = ["google", "argos"]
 KEYLESS_PROVIDERS = frozenset(TRANSLATE_PROVIDERS)
 # Khoa cai dat cu cua dich vu can key - bo khi nap (khong dung, khong luu lai).
@@ -385,6 +391,8 @@ DEFAULT_SETTINGS = {
     "open_after": "file",
     "open_with": "",
     "last_open_dir": "",
+    # 1.6.8 y 5: nho chu user da sua o tab Hieu chinh -> CHI goi y o thanh trang thai (khong tu thay)
+    "remember_fixes": True,
     # T5 (user 2026-11-26 22:56): giu may thuc khi dang dich (KHONG giu man hinh
     # sang) + bao xong / bao can ban qua tieng, nhay nut thanh tac vu, thong bao
     # Windows. Mac dinh BAT het; tat tung muc o Cai dat > "Khi dich & khi xong".
@@ -392,6 +400,12 @@ DEFAULT_SETTINGS = {
     "notify_sound": True,
     "notify_flash": True,
     "notify_toast": True,
+    # 1.6.8 D1: bao sang dien thoai qua ntfy - MAC DINH TAT; ten kenh ngau nhien tao
+    # khi bat (app/notify_phone.py). Chi gui ten kenh + 1 cau co dinh.
+    "notify_phone": False,
+    # 1.6.8 C3: F3 soat chu vang nguy hiem truoc (so/lieu/don vi -> thuoc -> Hy Lap -> dau -> khac)
+    "review_risk_first": True,
+    "notify_phone_topic": "",
     # (D) tu dich tiep sau mat dien / khoi dong lai (user 2026-11-26 23:00): con dot
     # dang chay -> HKCU Run --resume; lan dang nhap sau dem nguoc 60 s roi dich tiep.
     "auto_resume_reboot": True,
@@ -406,7 +420,34 @@ DEFAULT_SETTINGS = {
     "dark_mode": False,
     "font_size": 12,
     "glossary": {},
+    "never_translate": [],  # 1.6.8 lean 4: ten khong bao gio dich (vd ten thuoc)
+    # 1.6.8 PMT-1: MAC DINH BAT tu V168-NEXT-4 (do Google that LIVE-1: cach sai quanh ky hieu 29 -> 8, mat ky hieu 0/28;
+    # " ." sau ky hieu da sua o _restore_formula_placeholders). PMT-4: van TAT (the 1 chu cai giua tu lam Google cat tu).
+    "pmt1_symbol_glue": True,
+    "nc_reread_bad_font": False,  # PREP-8 N-C: doc lai doan phong hong bang OCR (MAC DINH TAT, chi bat khi PC dem > 0)
+    "export_reuse_flagged": True,  # PREP-8 lean 1: xuat lai dung lai ban dich co co trong phien (giu nguyen co vang)
+    "pmt4_style_tags": False,
+    # 1.6.8 N-A/N-B (PREP-6) ve ban dich len anh. MAC DINH BAT tu PICON 2026-12-04 (user 07:42 "Tôi đã bảo mọi chữ
+    # đều nhận diện đủ cơ mà", 07:46 "Cả PowerPoint nữa chứ"): chu trong anh Word/Excel/PowerPoint + hinh PDF so luon dich
+    "picture_text_redraw": True,
+    # 1.6.8 0b (PREP-9): xuat Word giu bo cuc kieu chay (app/word_flow.py). V168-NEXT-2: gan vao giao dien -
+    # "off" (MAC DINH: chi PDF) | "translation" | "bilingual"; ban cu luu False/True -> gui.word_flow_mode doi
+    "word_flow_export": "off",
     "keep_numbers": True,
+    # 1.6.8 B1 (user 2026-12-02 19:52 dong y gui anh trang len Google Lens; 20:10 chon Lens): doc trang
+    # scan bang Google Lens (khong dang nhap, khong khoa), chu khac bo doc trong may -> TO VANG. Mac dinh
+    # BAT; tat o Cai dat > OCR. Khong gui gi khi tat / che do (3) / cai dat khong doc duoc (ocr_lens.py).
+    "ocr_lens": True,
+    # 1.6.8 (user 2026-12-04 09:32 + 09:34): 3 CHE DO OCR cho trang scan + chu trong anh -
+    # "lens_only" (Chi Lens, MAC DINH: chu = dung chu Lens doc, mat mang -> CHO Lens), "auto" (Tu dong: Lens khi co
+    # mang, mat mang -> bo doc trong may + bao, co mang lai -> doc lai bang Lens), "machine" (Chi may / offline).
+    # Khoa phan chieu "ocr_lens" = (ocr_reader != "machine") cho code cu.
+    "ocr_reader": "lens_only",
+    # 1.6.8: huong dan lan dau (chi cai MOI; nguoi nang cap co file cai dat cu -> coi nhu da xem)
+    "first_run_guide_done": False,
+    # 1.6.8: bieu tuong khay he thong (Windows); thu nho xuong khay mac dinh TAT
+    "tray_icon": True,
+    "tray_minimize": False,
 }
 
 
@@ -513,6 +554,17 @@ def set_online_only(value):
     _ONLINE_ONLY[0] = bool(value)
 
 
+# 1.6.8 (B1 Google Lens): ban trong bo nho cua che do (3) "Chỉ dịch offline" - cac lop gui MANG
+# ngoai dich (Google Lens OCR) doc o day MOI TRANG, nen doi sang (3) giua dot co hieu luc ngay ca khi
+# dict settings cua luong OCR la ban sao cu. Cap nhat o apply_translate_mode / save_settings.
+_OFFLINE_ONLY_LIVE = [False]
+
+
+def live_offline_only():
+    """True = che do dang dung (ban trong bo nho) la (3) "Chỉ dịch offline"."""
+    return bool(_OFFLINE_ONLY_LIVE[0])
+
+
 def offline_disabled(settings=None):
     """True = che do "Chỉ dịch online": KHONG duoc goi bo dich offline nao.
     settings (dict) co thi doc tu do (va dong bo ban trong bo nho)."""
@@ -559,6 +611,56 @@ def translate_mode_of(settings):
     return "online_ask_offline"
 
 
+OCR_READERS = ("lens_only", "auto", "machine")
+DEFAULT_OCR_READER = "lens_only"
+_OCR_READER_LIVE = [None]  # ban trong bo nho (GUI doi giua dot -> trang/anh ke tiep theo ngay)
+
+
+def normalise_ocr_reader(value):
+    v = str(value or "").strip().lower()
+    return v if v in OCR_READERS else None
+
+
+def ocr_reader_of(settings):
+    """Che do OCR DANG CO HIEU LUC. Dong an toan: "ocr_lens" khong phai True (tat, dict tu dung thieu khoa, self-test)
+    -> "machine" (khong gui gi). Ban trong bo nho (GUI vua doi) thang dict - tru khi dict noi "machine"."""
+    s = settings or {}
+    if s.get("ocr_lens") is not True:
+        return "machine"
+    m = normalise_ocr_reader(s.get("ocr_reader")) or DEFAULT_OCR_READER
+    live = _OCR_READER_LIVE[0]
+    if live and m != "machine":
+        return live
+    return m
+
+
+def apply_ocr_reader(settings, mode, live=False):
+    """Dat che do OCR (gia tri la -> mac dinh) + khoa phan chieu. live=True (GUI doi che do, ke ca GIUA dot): cap
+    nhat ca ban trong bo nho -> luong dich dang chay (dict opts la ban sao) theo NGAY o trang/anh ke tiep."""
+    m = normalise_ocr_reader(mode) or DEFAULT_OCR_READER
+    settings["ocr_reader"] = m
+    settings["ocr_lens"] = m != "machine"
+    if live:
+        _OCR_READER_LIVE[0] = m
+    return m
+
+
+def live_ocr_reader():
+    return _OCR_READER_LIVE[0]
+
+
+def _migrate_ocr_reader(data):
+    """settings.json chua co "ocr_reader" (ban thu 1.6.8 truoc 2026-12-04 / 1.6.7): ocr_lens True -> Chi Lens,
+    False -> Chi may (user 09:35); khong co gi -> mac dinh Chi Lens."""
+    d = data if isinstance(data, dict) else {}
+    saved = normalise_ocr_reader(d.get("ocr_reader"))
+    if saved:
+        return saved
+    if d.get("ocr_lens") is False:
+        return "machine"
+    return DEFAULT_OCR_READER
+
+
 def apply_translate_mode(settings, mode):
     """Dat che do (gia tri la -> mac dinh) + dong bo 2 khoa phan chieu va ban
     trong bo nho. Tra ve che do da dat. Dict dang dung chung voi Translator
@@ -583,6 +685,7 @@ def apply_translate_mode(settings, mode):
         settings["offline_only"] = False
     settings["translate_mode"] = m
     set_online_only(settings["online_only"])
+    _OFFLINE_ONLY_LIVE[0] = m == "offline_only"
     return m
 
 
@@ -664,8 +767,12 @@ def load_settings():
         _migrate_save(s, data)
     except Exception:  # noqa: BLE001
         s["save_location"] = s.get("save_location") or "beside_source"
+    if isinstance(data, dict) and data and "first_run_guide_done" not in data:
+        s["first_run_guide_done"] = True  # 1.6.8: nguoi nang cap khong bi hien huong dan lan dau
     if s.get("ocr_read_mode") not in ("standard", "best"):
         s["ocr_read_mode"] = "standard"  # gia tri la/hong -> mac dinh an toan
+    apply_ocr_reader(s, _migrate_ocr_reader(data))  # 1.6.8: 3 che do OCR
+    _OCR_READER_LIVE[0] = None  # doc lai tu file: dict la su that
     # ONL: che do dich - file moi co "translate_mode" hop le thi theo no (2 khoa
     # phan chieu cu bi ghi de cho khop); khong co / la -> chuyen tu lua chon cu.
     _saved = normalise_translate_mode(data.get("translate_mode")) if isinstance(data, dict) else None
@@ -726,6 +833,15 @@ def save_settings(settings):
         # ONL: "translate_mode" luon khop 2 khoa phan chieu (code cu dat thang
         # settings["online_only"]/["offline_only"] van luu dung che do).
         apply_translate_mode(data, translate_mode_of(data))
+        if "ocr_reader" in data or "ocr_lens" in data:
+            # 1.6.8: che do OCR luon khop khoa phan chieu (code cu dat thang ocr_lens=False -> Chi may)
+            _r = normalise_ocr_reader(data.get("ocr_reader")) or DEFAULT_OCR_READER
+            if data.get("ocr_lens") is False:
+                _r = "machine"
+            data["ocr_reader"] = _r
+            data["ocr_lens"] = _r != "machine"
+            if _OCR_READER_LIVE[0] is not None:
+                _OCR_READER_LIVE[0] = _r  # luu tu hop Cai dat -> ban trong bo nho cung theo
         os.makedirs(os.path.dirname(SETTINGS_PATH) or ".", exist_ok=True)
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
@@ -736,6 +852,7 @@ def save_settings(settings):
                 pass
         _replace_retry(tmp, SETTINGS_PATH)
         set_online_only(data.get("online_only"))
+        _OFFLINE_ONLY_LIVE[0] = translate_mode_of(data) == "offline_only"
         return True
     except Exception:
         try:

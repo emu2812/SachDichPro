@@ -10,6 +10,9 @@ Moi test goi HAM THAT cua app/ocr_engine.py. Phai FAIL tren ban truoc MINORFIX-B
   B4  'C2'/'c2' (bang bo the, sach cua user): chu hoa/thuong theo chieu cao chu so.
   B5  A13: o Fibrinogen b05_p002 (sach cua user, fixture rieng tu - skip neu khong co).
 """
+import os as _os_g, sys as _sys_g  # V168-NEXT-2: chan mo cua so ngoai
+_sys_g.path.insert(0, _os_g.path.dirname(_os_g.path.abspath(__file__)))
+import _no_open  # noqa: E402,F401
 import os  # noqa: I001
 import sys
 try:  # MINORFIX-C: UTF-8 stdout truoc lenh in dau tien (test_final_s3 H; Windows cp1252)

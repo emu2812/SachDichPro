@@ -281,7 +281,21 @@ def deskew_angle(gray):
 def rotate(img, angle):
     if abs(angle) < 0.15:
         return img
-    return img.rotate(-angle, resample=Image.BICUBIC, expand=False, fillcolor=(255, 255, 255))
+    # PREP-6b (PC B1 17:31): fillcolor RGB tren anh che do "L"/"1"/"RGBA"/"P" -> TypeError/sai mau. Nen TRANG
+    # theo dung che do anh; "P"/"1" -> doi sang "L"/"RGB" truoc (BICUBIC khong ap duoc cho anh bang mau).
+    mode = img.mode
+    if mode == "P":
+        img = img.convert("RGBA" if "transparency" in img.info else "RGB")
+        mode = img.mode
+    elif mode == "1":
+        img = img.convert("L")
+        mode = "L"
+    elif mode not in ("L", "RGB", "RGBA", "LA", "I", "F", "CMYK"):
+        img = img.convert("RGB")
+        mode = "RGB"
+    white = {"L": 255, "LA": (255, 255), "RGB": (255, 255, 255), "RGBA": (255, 255, 255, 255),
+             "I": 255, "F": 255.0, "CMYK": (0, 0, 0, 0)}[mode]
+    return img.rotate(-angle, resample=Image.BICUBIC, expand=False, fillcolor=white)
 
 
 def preprocess(img, settings=None, return_gray=False):

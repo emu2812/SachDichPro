@@ -90,6 +90,60 @@ _DEFAULT_POLL_INTERVAL = 0.5
 # lau truoc khi ket luan Google tra ve trang rong (trang dang load cham
 # thi trong khoang nay ket qua se xuat hien; vuot qua thi la loi that).
 _NO_RESULT_GRACE = 60.0
+# V168-NEXT-6c (live 06/12 07:13): cua so Google RIENG cua app (WebView2) gap trang xac minh
+# phai len TREN CUNG (khoi phuc neu thu nho, TOPMOST->NOTOPMOST, nhap nhay thanh tac vu, thu
+# foreground) va NANG LAI dinh ky trong luc cho (cua so khac co the de len sau do).
+VERIFY_RERAISE_EVERY = 45.0
+# V168-NEXT-6f (live 06/12 07:44-07:54): sau khi user tick, trang dich trong cua so rieng KHONG
+# doc duoc (pywebview evaluate_js cho su kien _pywebviewready toi 20 s/lan, lan nao cung loi) ->
+# _poll_once tra None mai, vong dich chay trong 600 s ma khong phan loai trang, khong bao gi.
+# Sua: (1) moi lan doc trang co gioi han rieng EVAL_TIMEOUT (luong phu, khong treo vong dich);
+# (2) khong doc duoc trang lien tuc UNREADABLE_RELOAD_AFTER s -> tai lai DUNG URL dich 1 lan;
+# (3) van khong doc duoc sau UNREADABLE_SHOW_AFTER s -> dua cua so len tren + bao user (co the
+# Google dang hien buoc can nguoi); doc lai duoc thi phan loai lai binh thuong (xac minh moi ->
+# nang cua so + bao lai).
+EVAL_TIMEOUT = 8.0
+UNREADABLE_RELOAD_AFTER = 30.0
+UNREADABLE_SHOW_AFTER = 60.0
+
+
+class BrowserReadTimeout(Exception):
+    """Doc trang (evaluate_js) qua EVAL_TIMEOUT giay."""
+
+
+def raise_own_windows(title_part="Google", pid=None, _api=None, focus=True):
+    """V168-NEXT-6c: dua cac cua so cap cao (dang hien) CUA TIEN TRINH NAY co tieu de chua
+    ``title_part`` len tren cung tren Windows. Khong dong, khong thu nho, khong doi trang, khong
+    dung cua so tien trinh khac. Tra dict {found, raised:[{hwnd,title,restored,topmost,flashed,fg}]}."""
+    if _api is None:
+        if os.name != "nt":
+            return {"found": 0, "raised": []}
+        from .system_browser import _Win32Api
+
+        _api = _Win32Api()
+    pid = os.getpid() if pid is None else int(pid)
+    out = {"found": 0, "raised": []}
+    for hwnd, cls, title, rect, visible in _api.windows():
+        if not visible or not title or title_part not in title:
+            continue
+        try:
+            if int(_api.window_pid(hwnd)) != pid:
+                continue
+        except Exception:  # noqa: BLE001
+            continue
+        out["found"] += 1
+        r = {"hwnd": int(hwnd), "title": title[:80], "restored": False}
+        try:
+            if _api.is_iconic(hwnd):
+                _api.restore(hwnd)
+                r["restored"] = True
+            r["topmost"] = bool(_api.topmost_toggle(hwnd))
+            r["flashed"] = bool(_api.flash(hwnd))
+            r["fg"] = bool(_api.foreground(hwnd)) if focus else False
+        except Exception as exc:  # noqa: BLE001
+            r["error"] = repr(exc)[:120]
+        out["raised"].append(r)
+    return out
 _BROWSER_WINDOW_TITLE = "Google Translate - Sách Dịch Pro"
 _BROWSER_PROFILE_DIRNAME = "google-browser"
 
@@ -391,6 +445,7 @@ class PyWebViewDriver(WebViewDriver):
                 f"Khong mo duoc trinh duyet: pywebview chua duoc cai dat ({exc})"
             ) from exc
         self._webview = webview
+        self._title = title
         self.window = webview.create_window(title, url, hidden=True, width=1000, height=700)
         # GWIN: biet ngay khi USER tu dong cua so (nut X) -> lan dich dang
         # cho dung trong <= 2 s (is_open), worker thoat, app mo lai khi can.
@@ -421,7 +476,52 @@ class PyWebViewDriver(WebViewDriver):
     def load_url(self, url):
         self.window.load_url(url)
 
-    def evaluate_js(self, script):
+    def evaluate_js(self, script, timeout=None):
+        """V168-NEXT-6f: doc trang co gioi han rieng. pywebview 6.2.1 cho su kien
+        _pywebviewready toi 20 s moi lan va ExecuteScriptAsync co the khong bao gio xong ->
+        chay trong luong phu; qua han -> BrowserReadTimeout. Lan doc cu con treo thi KHONG
+        mo them luong (bao qua han ngay) - toi da 1 luong treo."""
+        limit = EVAL_TIMEOUT if timeout is None else float(timeout)
+        pending = getattr(self, "_eval_pending", None)
+        if pending is not None and pending.is_alive():
+            pending.join(min(limit, 1.0))
+            if pending.is_alive():
+                raise BrowserReadTimeout("lan doc trang truoc van chua xong")
+        box = {}
+
+        def _run():
+            try:
+                box["v"] = self._read_page(script)
+            except BaseException as exc:  # noqa: BLE001
+                box["e"] = exc
+
+        t = threading.Thread(target=_run, name="gb-eval", daemon=True)
+        self._eval_pending = t
+        t.start()
+        t.join(limit)
+        if t.is_alive():
+            raise BrowserReadTimeout(f"doc trang qua {limit:.0f} s")
+        self._eval_pending = None
+        if "e" in box:
+            raise box["e"]
+        return box.get("v")
+
+    def _read_page(self, script):
+        """V168-NEXT-6f (live 06/12 07:44-08:00, PC): sau khi user tick xac minh, cua so hien
+        DUNG ban dich (PrintWindow next6f/cap/cap0.png) nhung window.evaluate_js cua pywebview
+        6.2.1 cho su kien _pywebviewready (cau noi JS cua pywebview) - su kien nay KHONG BAO GIO
+        duoc dat lai tren trang dich sau chuoi chuyen huong sorry->translate -> moi lan doc treo
+        20 s roi loi -> app tuong Google khong tra loi, het 600 s, ghi 'bi chan'. Doc bang
+        window.run_js (chi cho before_load, KHONG can cau noi pywebview): bieu thuc duoc boc
+        JSON.stringify(...) va ta tu giai JSON. Khong co run_js (pywebview cu) -> evaluate_js."""
+        run_js = getattr(self.window, "run_js", None)
+        if run_js is not None:
+            raw = run_js("JSON.stringify(" + script + ")")
+            if raw is None:
+                return None
+            if isinstance(raw, str):
+                return json.loads(raw)
+            return raw
         return self.window.evaluate_js(script)
 
     def current_url(self):
@@ -432,6 +532,14 @@ class PyWebViewDriver(WebViewDriver):
 
     def show(self):
         self.window.show()
+
+    def raise_to_front(self, focus=True):
+        """V168-NEXT-6c: khoi phuc (neu thu nho) + dua cua so len tren cung + nhap nhay."""
+        try:
+            self.window.restore()
+        except Exception:  # noqa: BLE001 - pywebview cu / chua thu nho
+            pass
+        return raise_own_windows(title_part=getattr(self, "_title", None) or "Google", focus=focus)
 
     def hide(self):
         # fix45 (user 07:22): cua so Google cua app KHONG an giua cac lan
@@ -503,6 +611,7 @@ class GoogleBrowserSession:
         self._started = False
         self._loop_started = False
         self._verified_shown = False
+        self._last_raise = None
 
     def __enter__(self):
         self.start()
@@ -577,6 +686,9 @@ class GoogleBrowserSession:
         open_check_at = self._now() + 2.0
         human_step = False
         self._consent_logged = False
+        unread_since = None
+        unread_reloaded = False
+        unread_shown = False
         while True:
             # User bam 'De sau' o GUI (worker nhan lenh cancel): dung
             # ngay, khong cho het timeout - kiem tra dau moi vong poll.
@@ -603,8 +715,45 @@ class GoogleBrowserSession:
                     if not still:
                         raise GoogleBrowserUnavailableError("Cửa sổ Google Dịch đã bị đóng")
             if verdict is None:
+                # V168-NEXT-6f: trang khong doc duoc -> khong cho mu 600 s.
+                now = self._now()
+                if unread_since is None:
+                    unread_since = now
+                gone = now - unread_since
+                if gone >= UNREADABLE_RELOAD_AFTER and not unread_reloaded:
+                    unread_reloaded = True
+                    log_event(
+                        "WARNING",
+                        "E-VERIFY-03",
+                        "Không đọc được trang Google trong cửa sổ - tải lại trang dịch",
+                        {"waited": round(gone, 1)},
+                    )
+                    try:
+                        self.driver.load_url(url_q)
+                    except GoogleBrowserUnavailableError:
+                        raise
+                    except Exception:  # noqa: BLE001
+                        pass
+                elif gone >= UNREADABLE_SHOW_AFTER and not unread_shown:
+                    unread_shown = True
+                    log_event(
+                        "WARNING",
+                        "E-VERIFY-03",
+                        "Vẫn không đọc được trang Google - đưa cửa sổ lên để bạn xem "
+                        "(Google có thể đang cần bạn xác minh/bấm)",
+                        {"waited": round(gone, 1)},
+                    )
+                    self._verified_shown = False
+                    self._handle_verification("")
+                    human_step = True
+                elif unread_shown:
+                    # van cho: nang lai dinh ky, khong cuop ban phim
+                    self._handle_verification("")
                 self._sleep(self.poll_interval)
                 continue
+            unread_since = None
+            unread_reloaded = False
+            unread_shown = False
             url = verdict.get("url") or ""
             body = (verdict.get("body") or "").lower()
             kind, result = page_verdict(verdict, params)
@@ -669,6 +818,37 @@ class GoogleBrowserSession:
                 raise RuntimeError("Google khong tra ve ket qua dich")
             self._sleep(self.poll_interval)
 
+    def page_kind(self):
+        """1.6.8 muc 0 (LIVE-1 2026-12-05): trang thai cua so KHONG can biet cau
+        dang hoi: 'verification' | 'consent' | 'network' | 'result' | 'loading' |
+        'unknown'. Chi doc (1 lan evaluate_js), khong tai, khong bam.
+        Ban cu goi page_verdict(v, {}) -> KeyError o trang dich that -> luon
+        'unknown' -> app khong bao gio dich tiep som sau khi user tich."""
+        v = self._poll_once()
+        if v is None:
+            return "unknown"
+        url = v.get("url") or ""
+        body = (v.get("body") or "").lower()
+        try:
+            from urllib.parse import urlparse
+
+            u = urlparse(url)
+        except Exception:  # noqa: BLE001
+            return "unknown"
+        if u.hostname in ("www.google.com", "google.com") and (u.path or "").startswith("/sorry/"):
+            return "verification"
+        if _is_consent_state(v):
+            return "consent"
+        res = v.get("result")
+        if not (isinstance(res, str) and res.strip()):
+            if u.scheme == "chrome-error" or any(m in body for m in _NETWORK_ERROR_MARKERS):
+                return "network"
+            if self._is_verification_page(url, body):
+                return "verification"
+        if u.hostname == "translate.google.com" and isinstance(res, str) and res.strip():
+            return "result"
+        return "loading"
+
     def _poll_once(self):
         try:
             data = self.driver.evaluate_js(_VERDICT_JS)
@@ -690,12 +870,32 @@ class GoogleBrowserSession:
             return True
         return any(marker in body_lower for marker in _CAPTCHA_MARKERS)
 
+    def _raise_driver(self, focus=True):
+        """V168-NEXT-6c: dua cua so Google len tren cung (driver co raise_to_front)."""
+        self._last_raise = self._now()
+        fn = getattr(self.driver, "raise_to_front", None)
+        if fn is None:
+            return None
+        try:
+            return fn(focus=focus)
+        except TypeError:
+            return fn()
+        except Exception:  # noqa: BLE001
+            return None
+
     def _handle_verification(self, url):
+        if self._verified_shown:
+            # V168-NEXT-6c: van dang cho user -> nang lai + nhap nhay dinh ky.
+            if self._last_raise is None or self._now() - self._last_raise >= VERIFY_RERAISE_EVERY:
+                # nang lai KHONG cuop ban phim (user co the dang go o cua so khac): len tren + nhap nhay
+                self._raise_driver(focus=False)
+            return
         if not self._verified_shown:
             try:
                 self.driver.show()
             except Exception:
                 pass
+            self._raise_driver()
             self._verified_shown = True
             if self.on_verification_needed is not None:
                 try:
@@ -1511,6 +1711,18 @@ def _worker_main_inner(session_factory, driver_factory, stdin, stdout, argv):
                     _send({"status": "ok"}, gen)
                 except Exception as exc:  # noqa
                     _send({"status": "error", "error": f"{type(exc).__name__}: {exc}"}, gen)
+            elif cmd == "state":
+                # 1.6.8 muc 0: hoi trang THAI cua so (KHONG tai trang, KHONG bam gi):
+                # het cho 600 s ma user tich sau do -> app biet ngay de dich tiep,
+                # khong doi het chan 600 s. Tra loi kem state_id de app bo loi tra muon.
+                kind = "none"
+                try:
+                    session = holder.get("session")
+                    if session is not None:
+                        kind = session.page_kind()
+                except Exception:  # noqa: BLE001
+                    kind = "unknown"
+                _send({"status": "ok", "state_id": req.get("id"), "kind": kind}, gen)
             elif cmd == "cancel":
                 # Da xu ly o luong doc (_read_commands set event ngay);
                 # nhan nay chi de phong lenh lot qua hang doi.
@@ -2194,6 +2406,8 @@ class GoogleBrowserWorker:
             cap = float(wait_timeout) if wait_timeout is not None else float(timeout) + 60.0
             try:
                 resp = self._responses.get(timeout=cap)
+                while isinstance(resp, dict) and "state_id" in resp:
+                    resp = self._responses.get(timeout=cap)  # 1.6.8: tra loi "state" muon - bo
             except queue.Empty:
                 self.shutdown()  # treo: dong THAT
                 raise GoogleBrowserUnavailableError(
@@ -2228,11 +2442,47 @@ class GoogleBrowserWorker:
             self._send({"cmd": "show"})
             try:
                 resp = self._responses.get(timeout=timeout)
+                while isinstance(resp, dict) and "state_id" in resp:
+                    resp = self._responses.get(timeout=timeout)  # 1.6.8: tra loi "state" muon - bo
             except queue.Empty:
                 raise GoogleBrowserUnavailableError("Worker trinh duyet khong tra loi lenh hien cua so")
         if resp is None or resp.get("status") != "ok":
             raise GoogleBrowserUnavailableError(f"Khong hien duoc cua so Google: {(resp or {}).get('error')}")
         return True
+
+    def page_state(self, timeout=3.0):
+        """1.6.8 muc 0: trang thai cua so Google ('verification' | 'consent' |
+        'result' | 'loading' | 'network' | 'unknown' | 'none') hoac None khi khong
+        hoi duoc (worker dang dich, chua mo, ban worker cu khong hieu lenh). KHONG
+        tai trang, KHONG mo cua so moi - chi doc. Tra loi muon bi bo o lan doc sau."""
+        if self._proc is None or self._proc.poll() is not None or self._closed:
+            return None
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            self._state_seq = getattr(self, "_state_seq", 0) + 1
+            sid = self._state_seq
+            try:
+                self._send({"cmd": "state", "id": sid})
+            except Exception:  # noqa: BLE001
+                return None
+            end = time.monotonic() + float(timeout)
+            while True:
+                left = end - time.monotonic()
+                if left <= 0:
+                    return None
+                try:
+                    resp = self._responses.get(timeout=left)
+                except queue.Empty:
+                    return None
+                if resp is _EOF:
+                    self._responses.put(_EOF)
+                    return None
+                if isinstance(resp, dict) and resp.get("state_id") == sid:
+                    return str(resp.get("kind") or "unknown")
+                # tra loi state cu (id khac) -> bo; tra loi khac khong the co (dang giu khoa)
+        finally:
+            self._lock.release()
 
     def cancel(self):
         """Gui lenh 'de sau' toi worker (fire-and-forget, khong doi tra

@@ -23,6 +23,7 @@ tra None, pipeline chay y nhu cu (bao cho nguoi dung).
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 
 # VI pdf2zh/ocr.py 28-30
@@ -233,6 +234,95 @@ def _label_bg_safe(img, bbox, pad=None):
         return False
 
 
+def _ring_line_mask(dark, frac=0.6):
+    """V168-NEXT-7 (b): hang/cot TOI LIEN TUC >= frac chieu dai vung = DUONG KE / VIEN O (khong phai chu, khong phai
+    net ve nho) -> mat na (bool) cac hang/cot do (+-1 px)."""
+    import numpy as np
+
+    h, w = dark.shape
+    rows = dark.mean(axis=1) >= frac if w >= 8 else np.zeros(h, bool)
+    cols = dark.mean(axis=0) >= frac if h >= 8 else np.zeros(w, bool)
+    rows = rows | np.r_[rows[1:], False] | np.r_[False, rows[:-1]]
+    cols = cols | np.r_[cols[1:], False] | np.r_[False, cols[:-1]]
+    return rows[:, None] | cols[None, :], rows, cols
+
+
+def _label_bg_safe2(img, bbox, others=(), pad=None):
+    """V168-NEXT-7 (b, G5 p4 Hinh XI.2 that: 13/22 nhan trong o so do 'Bước 1', 'Ung thư / bất hoạt',
+    'Phát triển / u do polyoma' giu goc vi vanh 0.5 x dong quanh chu cham VIEN O (ke ngang/doc thang) hoac DONG CHU
+    KE BEN cua cung nhan): cung tieu chi nen phang nhu _label_bg_safe nhung trong vanh BO (1) pixel thuoc hop chu cac
+    dong OCR khac (others, +2 px) va (2) hang/cot toi lien tuc >= 60 % vung (duong ke / vien o thang). Them dieu kien:
+    KHONG co duong ke nao cat qua vung se xoa (hop chu +-2 px) -> xoa/viet lai khong bao gio cat vien. Mui ten, net
+    cong, anh, chu sat vien van lam vanh 'khong phang' -> False (giu bao ve)."""
+    try:
+        import numpy as np
+
+        W, H = img.size
+        x0, y0, x1, y1 = (float(v) for v in bbox)
+        h = max(4.0, y1 - y0)
+        p = pad if pad is not None else 0.5 * h
+        X0, Y0, X1, Y1 = int(max(0, x0 - p)), int(max(0, y0 - p)), int(min(W, x1 + p)), int(min(H, y1 + p))
+        if X1 - X0 < 8 or Y1 - Y0 < 8:
+            return False
+        g = np.asarray(img.crop((X0, Y0, X1, Y1)).convert("L")).astype(np.int16)
+        med0 = float(np.median(g))
+        dark = (med0 - g) > 60
+        lm, rows, cols = _ring_line_mask(dark)
+        ix0, iy0 = int(x0) - X0 - 2, int(y0) - Y0 - 2
+        ix1, iy1 = int(x1) - X0 + 3, int(y1) - Y0 + 3
+        cy0, cy1, cx0, cx1 = max(0, iy0), max(0, iy1), max(0, ix0), max(0, ix1)
+        if rows[cy0:cy1].any() or cols[cx0:cx1].any():
+            return False  # duong ke cat qua vung xoa
+        m = np.ones(g.shape, bool)
+        m[cy0:cy1, cx0:cx1] = False
+        m &= ~lm
+        for ob in others or ():
+            try:
+                ox0, oy0, ox1, oy1 = (float(v) for v in ob[:4])
+            except (TypeError, ValueError):
+                continue
+            a0, b0 = int(ox0) - X0 - 2, int(oy0) - Y0 - 2
+            a1, b1 = int(ox1) - X0 + 3, int(oy1) - Y0 + 3
+            if a1 > 0 and b1 > 0 and a0 < m.shape[1] and b0 < m.shape[0]:
+                m[max(0, b0):max(0, b1), max(0, a0):max(0, a1)] = False
+        ring = g[m]
+        if ring.size < 50:
+            return False
+        med = float(np.median(ring))
+        off = np.abs(ring - med) > 40
+        return float(off.mean()) <= 0.015 and float(ring[~off].std()) <= 12.0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+_FIG_CODE_RE = re.compile(r"^[A-Z]{1,5}-?[0-9]{1,4}[a-z]?(?:[-/][A-Z0-9]{1,5})?$")
+
+
+def figure_code_label(text):
+    """V168-NEXT-7 (b, G5 p4: 'MC1', 'MC2' tinh la '17 dong chu trong hinh CHUA dich'): nhan chi la MA KY HIEU (chu
+    HOA + so, vd MC1, CD4, IL-2, SV40) - ban dich = chinh no -> khong phai 'chua dich'."""
+    t = (text or "").strip()
+    return bool(t) and all(_FIG_CODE_RE.match(w) for w in t.split()) and len(t.split()) <= 2
+
+
+def _stacked_pair(a, c):
+    """2 dong nhan xep chong (dong duoi bat dau chu thuong, khe <= 0.8 dong, tam ngang lech it, co chu +-35 %)."""
+    ax0, ay0, ax1, ay1 = [float(v) for v in a["bbox"][:4]]
+    cx0, cy0, cx1, cy1 = [float(v) for v in c["bbox"][:4]]
+    ha, hc = max(1.0, ay1 - ay0), max(1.0, cy1 - cy0)
+    if not (0.65 <= hc / ha <= 1.55) or cy0 <= ay0:
+        return False
+    if not (c.get("text") or "").strip()[:1].islower():
+        return False
+    if re.search(r"[.!?:;]$", (a.get("text") or "").strip()):
+        return False
+    gap = cy0 - ay1
+    if not (-0.45 * max(ha, hc) <= gap <= 0.8 * max(ha, hc)):
+        return False
+    wmin = max(1.0, min(ax1 - ax0, cx1 - cx0))
+    return abs((ax0 + ax1) / 2 - (cx0 + cx1) / 2) < 0.5 * wmin + 0.25 * max(ha, hc)
+
+
 def release_figure_labels(blocks, img):
     """fix45 S2 (do that wintest syn_figure, nhanh hybrid: \"Antigen\", \"B cell\",
     \"Plasma cell\" giu tieng Anh vi nam trong vung `figure`): NHAN CHU THAT
@@ -251,12 +341,27 @@ def release_figure_labels(blocks, img):
             continue
         if conf < LABEL_MIN_CONF or not _label_text_ok(b.get("text")):
             continue
-        if not _label_bg_safe(img, b["bbox"]):
+        _oth = [o["bbox"] for o in blocks if o is not b and o.get("bbox")]
+        if not (_label_bg_safe(img, b["bbox"]) or _label_bg_safe2(img, b["bbox"], _oth)):
             b["figure_label_unsafe"] = True
             continue
         b["layout_protected"] = None
         b["figure_label"] = True
         n += 1
+    # V168-NEXT-7 (b, G5 p4 'Phát triển' / 'u do polyoma': dong 1 mo -> dich 1 minh 'Development', dong 2 giu goc =
+    # nhan dich NUA VOI): 2 dong cua CUNG 1 nhan xep chong -> mo CA HAI hoac giu CA HAI (khong bao gio nua nhan).
+    fig = [b for b in blocks if b.get("bbox") and (b.get("figure_label") or b.get("layout_protected") == "figure")]
+    for a in fig:
+        for c in fig:
+            if a is c or not _stacked_pair(a, c):
+                continue
+            if bool(a.get("figure_label")) != bool(c.get("figure_label")):
+                for k in (a, c):
+                    if k.get("figure_label"):
+                        k["figure_label"] = False
+                        k["layout_protected"] = "figure"
+                        k["figure_label_unsafe"] = True
+                        n -= 1
     return n
 
 

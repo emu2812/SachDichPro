@@ -637,6 +637,106 @@ def real_user_data_dir(key):
 # ------------------------------------------------------------------ driver CDP
 
 
+def raise_window_win32(bounds, _api=None):
+    """V168-NEXT-4: dua cua so trinh duyet cua app len TREN CUNG tren Windows (khong dong, khong thu nho, khong doi
+    trang). Tim cua so cap cao lop Chrome_WidgetWin_1 dang hien co khung KHOP khung CDP (thu cac ty le DPI), roi:
+    SW_RESTORE neu dang thu nho, SetWindowPos TOPMOST -> NOTOPMOST (len tren cung ma Windows cho phep ca khi app
+    khong giu foreground), FlashWindowEx (thanh tac vu nhap nhay den khi user bam), thu SetForegroundWindow.
+    _api: doi tuong gia (test). Tra dict {found, hwnd, score, topmost, fg, flashed}."""
+    if _api is None:
+        _api = _Win32Api()
+    L, T = float(bounds.get("left", 0) or 0), float(bounds.get("top", 0) or 0)
+    W, H = float(bounds.get("width", 0) or 0), float(bounds.get("height", 0) or 0)
+    best, bs = None, None
+    for hwnd, cls, title, rect, visible in _api.windows():
+        if cls != "Chrome_WidgetWin_1" or not visible or not title:
+            continue
+        x0, y0, x1, y1 = rect
+        sc = None
+        for k in (1.0, 1.25, 1.5, 1.75, 2.0):
+            d = abs(x0 - L * k) + abs(y0 - T * k) + abs((x1 - x0) - W * k) + abs((y1 - y0) - H * k)
+            sc = d if sc is None else min(sc, d)
+        if W <= 0 or H <= 0:
+            sc = 0 if "Google" in title else 10 ** 6
+        if bs is None or sc < bs:
+            best, bs = (hwnd, title), sc
+    if best is None or (bs is not None and bs > 60):
+        return {"found": False, "score": bs}
+    hwnd = best[0]
+    out = {"found": True, "hwnd": int(hwnd), "score": round(bs, 1), "title": best[1][:80]}
+    if _api.is_iconic(hwnd):
+        _api.restore(hwnd)
+    out["topmost"] = bool(_api.topmost_toggle(hwnd))
+    out["flashed"] = bool(_api.flash(hwnd))
+    out["fg"] = bool(_api.foreground(hwnd))
+    return out
+
+
+class _Win32Api:
+    """Goi Win32 that qua ctypes (chi tren Windows)."""
+
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes
+        self.c, self.w = ctypes, wintypes
+        self.u = ctypes.WinDLL("user32", use_last_error=True)
+
+    def windows(self):
+        c, w, u = self.c, self.w, self.u
+        out = []
+        proto = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+
+        def cb(hwnd, _l):
+            try:
+                buf = c.create_unicode_buffer(256)
+                u.GetClassNameW(hwnd, buf, 256)
+                cls = buf.value
+                n = u.GetWindowTextLengthW(hwnd)
+                tb = c.create_unicode_buffer(n + 1)
+                u.GetWindowTextW(hwnd, tb, n + 1)
+                r = w.RECT()
+                u.GetWindowRect(hwnd, c.byref(r))
+                out.append((hwnd, cls, tb.value, (r.left, r.top, r.right, r.bottom), bool(u.IsWindowVisible(hwnd))))
+            except Exception:  # noqa: BLE001
+                pass
+            return True
+
+        u.EnumWindows(proto(cb), 0)
+        return out
+
+    def is_iconic(self, hwnd):
+        return bool(self.u.IsIconic(hwnd))
+
+    def window_pid(self, hwnd):
+        """V168-NEXT-6c: PID tien trinh so huu cua so."""
+        p = self.w.DWORD()
+        self.u.GetWindowThreadProcessId(hwnd, self.c.byref(p))
+        return int(p.value)
+
+    def restore(self, hwnd):
+        return self.u.ShowWindow(hwnd, 9)  # SW_RESTORE
+
+    def topmost_toggle(self, hwnd):
+        f = 0x0001 | 0x0002 | 0x0040  # SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW
+        a = self.u.SetWindowPos(hwnd, self.w.HWND(-1), 0, 0, 0, 0, f)   # HWND_TOPMOST
+        b = self.u.SetWindowPos(hwnd, self.w.HWND(-2), 0, 0, 0, 0, f)   # HWND_NOTOPMOST (khong ghim mai)
+        return a and b
+
+    def flash(self, hwnd):
+        c, w = self.c, self.w
+
+        class FLASHWINFO(c.Structure):
+            _fields_ = [("cbSize", w.UINT), ("hwnd", w.HWND), ("dwFlags", w.DWORD), ("uCount", w.UINT),
+                        ("dwTimeout", w.DWORD)]
+
+        fi = FLASHWINFO(c.sizeof(FLASHWINFO), hwnd, 0x3 | 0xC, 0, 0)  # FLASHW_ALL | FLASHW_TIMERNOFG
+        return self.u.FlashWindowEx(c.byref(fi)) is not None
+
+    def foreground(self, hwnd):
+        self.u.BringWindowToTop(hwnd)
+        return bool(self.u.SetForegroundWindow(hwnd))
+
+
 class _CdpPageDriver(WebViewDriver):
     """Phan chung: dieu khien 1 tab (target) RIENG qua phien flatten."""
 
@@ -806,11 +906,41 @@ class _CdpPageDriver(WebViewDriver):
             pass
 
     def show(self):
+        """V168-NEXT-4 (LIVE-1 do that 05/12: lan CAPTCHA dau, cua so Chrome cua app nam SAU cac cua so khac -
+        setWindowBounds normal + Page.bringToFront KHONG dua len tren tren Windows khi cua so dang 'normal'):
+        (1) CDP normal + bringToFront + Target.activateTarget; (2) Windows: tim cua so Chrome THAT theo dung khung
+        (Browser.getWindowBounds) roi dat TOPMOST -> NOTOPMOST (dua len tren cung, khong bi khoa foreground),
+        khoi phuc neu dang thu nho, nhap nhay thanh tac vu, thu SetForegroundWindow. Tra dict ket qua (de kiem)."""
+        res = {"cdp": False, "os": None}
         self._set_state("normal")
         try:
             self._send("Page.bringToFront", timeout=5.0)
+            res["cdp"] = True
         except Exception:
             pass
+        try:
+            if self.conn is not None and getattr(self, "target_id", None):
+                self.conn.send("Target.activateTarget", {"targetId": self.target_id}, timeout=5.0)
+        except Exception:
+            pass
+        try:
+            res["os"] = self._raise_os_window()
+        except Exception as e:  # noqa: BLE001 - khong lam duoc -> van con CDP + hop thoai cua app
+            res["os"] = {"error": type(e).__name__}
+        self.last_raise = res
+        return res
+
+    def _window_bounds(self):
+        if self.window_id is None or self.conn is None:
+            return None
+        b = self.conn.send("Browser.getWindowBounds", {"windowId": self.window_id}, timeout=5.0).get("bounds") or {}
+        return b
+
+    def _raise_os_window(self):
+        if sys.platform != "win32":
+            return None
+        b = self._window_bounds() or {}
+        return raise_window_win32(b)
 
     def hide(self):
         """fix45: KHONG thu nho/an cua so Google giua cac lan dich (user
@@ -1432,6 +1562,30 @@ class SystemBrowserClient:
                 self._lock.release()
         drv.show()
         return True
+
+    def page_state(self, timeout=3.0):
+        """1.6.8 muc 0 (LIVE-1 2026-12-05): cung giao dien GoogleBrowserWorker.
+        page_state. Truoc day THIEU o duong trinh duyet that (duong MAC DINH) ->
+        Translator.google_window_state luon None -> user tich xong van phai cho
+        het lich 600 s. Chi doc trang, khong tai, khong mo cua so. None = khong
+        hoi duoc (chua mo / dang dich giu khoa / trinh duyet da dong)."""
+        s = self._session
+        if s is None:
+            return None
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            try:
+                if not self.driver.is_alive():
+                    return None
+            except Exception:  # noqa: BLE001
+                return None
+            try:
+                return s.page_kind()
+            except Exception:  # noqa: BLE001
+                return "unknown"
+        finally:
+            self._lock.release()
 
     def is_open(self):
         drv = self.driver

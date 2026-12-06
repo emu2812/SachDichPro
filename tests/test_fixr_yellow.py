@@ -180,21 +180,30 @@ try:
         ys = yellow(txt, low)
         check(f"ocr_page[{lg}] R1 '1,2-1,5.106' vang", "1,2-1,5.106" in ys, low)
         check(f"ocr_page[{lg}] R2a '. Disease' vang", any(y.startswith(". Disease") or y == "Disease" for y in ys), ys)
-        check(f"ocr_page[{lg}] R3 '340' + '59' vang", "340" in ys and "59" in ys, ys)
+        # 1.6.8 N14: tu FIX-F10 o bo sot duoc DOC LAI rieng (chu that cua o, to vang) thay vi chi vang chu canh.
+        # Chap nhan 1 trong 2 (deu khong mat cho): (a) chu o doc lai CO trong trang + vang; (b) chu canh vang.
+        _miss = {"200-400mg/dl": "340", "0,7-1,2": "59", "5": "Preface", "42": "of the"}
+        _ok = {m: ((m in txt and m in ys) or (nb in ys)) for m, nb in _miss.items()}
+        check(f"ocr_page[{lg}] R3 moi o bo sot: doc lai + vang, hoac chu canh vang", all(_ok.values()), (_ok, ys))
         check(f"ocr_page[{lg}] R2b 'Preface' vang", "Preface" in ys, ys)
-        check(f"ocr_page[{lg}] canh bao o/so bi sot", any(("không đọc ra được" in str(w)) for w in res.get("warnings") or []),
+        check(f"ocr_page[{lg}] canh bao o/so bi sot (khong doc ra / da doc lai rieng)",
+              any(("không đọc ra được" in str(w)) or ("đã đọc lại riêng" in str(w)) for w in res.get("warnings") or []),
               res.get("warnings"))
         check(f"ocr_page[{lg}] '65.000' (o 85.000 doc nham) vang ca 2 cho", ys.count("65.000") == 3, ys)
-        check(f"ocr_page[{lg}] o '42' bo sot canh 'Value of the' -> vang CUM 'of the' (khong to moi 'the')",
-              "of the" in ys and ys.count("the") == 0, ys)
+        check(f"ocr_page[{lg}] o '42' bo sot canh 'Value of the' -> '42' doc lai + vang, hoac vang CUM 'of the'"
+              " (khong to moi 'the')", (("42" in txt and "42" in ys) or "of the" in ys) and ys.count("the") == 0, ys)
         check(f"ocr_page[{lg}] khong to dau cau le ('.', ',')", not any(y in (".", ",") for y in ys), ys)
-        check(f"ocr_page[{lg}] chu trang KHONG doi", "1,2-1,5.106" in txt and ". Disease C" in txt and "200-400" not in txt)
+        # chu doc duoc KHONG bi doi; chu o bo sot chi duoc THEM khi do bo doc doc lai (va phai vang - kiem o tren)
+        check(f"ocr_page[{lg}] chu trang KHONG doi", "1,2-1,5.106" in txt and ". Disease C" in txt
+              and ("200-400" not in txt or "200-400mg/dl" in ys))
         # Ky nhat (luat S va C): VLM doc giong het -> khong duoc go vang
         for rule in ("S", "C"):
             new, st = V.merge_into_result(res, txt, lg, 60, rule=rule)
             ys2 = yellow(new.get("text") or "", new.get("low_conf_words") or [])
             check(f"Ky nhat[{lg},{rule}] giu vang R1/R2b/R3",
-                  all(x in ys2 for x in ("1,2-1,5.106", "340", "59", "Preface")), (ys2, st.get("unflagged")))
+                  all(x in ys2 for x in ("1,2-1,5.106", "Preface"))
+                  and all((m in ys2) or (nb in ys2) for m, nb in (("200-400mg/dl", "340"), ("0,7-1,2", "59"))),
+                  (ys2, st.get("unflagged")))
             check(f"Ky nhat[{lg},{rule}] 0 thay chu", not st.get("replaced"), st.get("replaced"))
 finally:
     ocr_engine._ocr_columns, ocr_engine.recover_table_cells = _o_cols, _o_tab

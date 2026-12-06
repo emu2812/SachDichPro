@@ -20,7 +20,17 @@ Anh (PNG/JPG/...): da duoc xu ly o pipeline chinh cua GUI - OCR tung trang
 anh roi dich nhu trang sach scan (xem gui._process_image_file).
 """
 
+def _sd_note(where, err=None):  # 1.6.8 E3/G2: cho 'except: pass' ghi log ma E-INT-02 (khong im lang)
+    try:
+        from .silent_log import note
+
+        note(where, err)
+    except Exception:  # noqa: BLE001
+        return
+
+
 import hashlib
+import io
 import os
 import re
 
@@ -65,8 +75,8 @@ def _needs_translation(text, src=None, vi=None):
 
         if (vi if vi is not None else (src is not None and is_vi_source(src, text))):
             prot, _ = protect_vi_source(prot, {}, "__SX")
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as _sd_e:  # noqa: BLE001
+        _sd_note("office._needs_translation", _sd_e)
     prot = re.sub(r"__S[DX]\s*\d+\s*__", "", prot, flags=re.IGNORECASE)
     return bool(LETTER_RE.search(prot))
 
@@ -149,8 +159,8 @@ def _translate_para_text(para_text, translator, opts):
 
                 if is_online_rejection(_e):
                     sink["online_rejected"] = sink.get("online_rejected", 0) + 1
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as _sd_e:  # noqa: BLE001
+                _sd_note("office._translate_para_text", _sd_e)
             # FIXI-P2 (G3h H-3): so ky tu goc can dich -> do bao phu that cua file Office
             sink["src_chars"] = sink.get("src_chars", 0) + len(para_text)
         raise
@@ -185,16 +195,28 @@ def _translate_para_text(para_text, translator, opts):
             if _num_words_differ(para_text, out or "", opts.get("src_lang"), opts.get("dst_lang")):
                 sink["_last_flag"] = "review"
                 sink["num_word"] = sink.get("num_word", 0) + 1
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as _sd_e:  # noqa: BLE001
+            _sd_note("office._translate_para_text", _sd_e)
+        try:  # V168-NEXT-8 B2: tu GIU NGUYEN bi may dich lam mat 1-2 chu ('neuramini-dase' -> 'neuramin-dase') -> vang
+            from .offline_quality import copy_damage
+
+            _cd = copy_damage(para_text, out or "")
+            if _cd:
+                sink["_last_flag"] = "review"
+                sink["copy_lost"] = sink.get("copy_lost", 0) + len(_cd)
+                sink.setdefault("review_items", []).append(
+                    {"page": None, "block": "", "src": para_text, "dst": out or "",
+                     "symbols": "; ".join(f"{a} → {b}" for a, b in _cd)})
+        except Exception as _sd_e:  # noqa: BLE001
+            _sd_note("office._translate_para_text", _sd_e)
         try:  # FIXEYE-5 (nhom 10, G3 o02 hang 146 "Hóa hóa"): tu lap lien tiep trong ban GOC = co the go nham
             from .quality import source_dup_words
 
             if source_dup_words(para_text) and sink.get("_last_flag") is None:
                 sink["_last_flag"] = "review"
                 sink["src_dup"] = sink.get("src_dup", 0) + 1
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as _sd_e:  # noqa: BLE001
+            _sd_note("office._translate_para_text", _sd_e)
         if _tr_counter(translator, "num_reject_count") > nr0:
             sink["_last_flag"] = "review"
             sink["num_fallback"] = sink.get("num_fallback", 0) + 1
@@ -530,8 +552,8 @@ def _write_para_runs(para, new_text, runs=None):
         try:
             if r._r.tag == qn("w:r"):
                 _strip_plain_breaks(r._r)
-        except Exception:
-            pass
+        except Exception as _sd_e:
+            _sd_note("office._write_para_runs", _sd_e)
     # FIXP (USER 20:29): ban dich vao run co NHIEU CHU NHAT (dinh dang chiem da so cua doan)
     # - truoc day vao run DAU: 1 tu dam dau doan lam CA DOAN dich thanh chu dam.
     first = max(text_runs, key=lambda r: len((r.text or "").strip()))
@@ -699,7 +721,7 @@ def _docx_sym_para(para, translator, opts, report):
     """None = khong ap dung (duong cu). True/False = da xu ly (dich / giu goc + vang)."""
     from docx.text.run import Run
 
-    W_ = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"  # noqa: F841
+    W_ = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
     segs, cur, syms = [], [], []
     for ch in para._p:
         n = _ln(ch)
@@ -1543,8 +1565,8 @@ def _xlsx_flag_unit(unit, opts):
             c = unit.getparent()
             if c is not None and c.get("r"):
                 fl.add(("i", part, c.get("r")))
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as _sd_e:  # noqa: BLE001
+        _sd_note("office._xlsx_flag_unit", _sd_e)
 
 
 # Thu tu phan tu con cua <worksheet> (ECMA-376 CT_Worksheet): conditionalFormatting dung truoc cac the nay
@@ -1591,8 +1613,8 @@ def _xlsx_apply_flags(src_path, path, flags, report):
                         try:
                             if v is not None and int((v.text or "").strip()) in sst_idx and c.get("r"):
                                 rr.add(c.get("r"))
-                        except ValueError:
-                            pass
+                        except ValueError as _sd_e:
+                            _sd_note("office._xlsx_apply_flags", _sd_e)
                 if rr:
                     refs[n] = rr
             if not refs:
@@ -1647,8 +1669,8 @@ def _xlsx_apply_flags(src_path, path, flags, report):
     except Exception as e:  # noqa: BLE001 - khong to duoc -> giu file chua to (van dung), bao
         try:
             os.remove(tmp)
-        except OSError:
-            pass
+        except OSError as _sd_e:
+            _sd_note("office._xlsx_apply_flags", _sd_e)
         report.setdefault("warnings", []).append(
             f"Không tô vàng được các ô cần xem lại trong file Excel ({type(e).__name__}) - xem danh sách trong báo cáo")
         return 0
@@ -1680,8 +1702,8 @@ def _inplace_xml_pass(src_path, dst_path, parts_re, translator, opts, report, pr
                         changed = _xlsx_part_extras(root, info.filename, translator, opts, report) or changed
                     if changed:
                         data = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
-                except etree.XMLSyntaxError:
-                    pass  # phan XML hong: chep nguyen (khong dich phan do)
+                except etree.XMLSyntaxError as _sd_e:
+                    _sd_note("office._inplace_xml_pass", _sd_e)  # phan XML hong: chep nguyen (khong dich phan do)
             zout.writestr(info, data, compress_type=info.compress_type)
 
 
@@ -1923,6 +1945,603 @@ def _xlsx_part_extras(root, name, translator, opts, report):
 
 # DOCX/PPTX: python-docx / python-pptx KHONG dich SmartArt (word|ppt/diagrams), bieu do
 # DOCX (word/charts) va binh luan PPTX (ppt/comments) -> truoc day giu tieng goc IM LANG.
+_MEDIA_RX = re.compile(r"^(word|xl|ppt)/media/[^/]+\.(png|jpe?g|gif|bmp|tiff?)$", re.I)
+
+
+_PIC_SKIP_OK = ("khong_co_chu", "da_la_ngon_ngu_dich", "khong_doi")
+
+
+def _redraw_office_pictures(path, ext, translator, opts, report):
+    """N-A (1.6.8, PREP-6; user 2026-12-03 14:03 "Sửa luôn trên ảnh ấy"). MAC DINH BAT tu PICON 2026-12-04 (user 07:42
+    "Tôi đã bảo mọi chữ đều nhận diện đủ cơ mà", 07:46 "Cả PowerPoint nữa chứ"): chu TRONG ANH Word/Excel/PowerPoint
+    -> ve ban dich len chinh anh (picture_text.redraw; byte anh thay CUNG TEN phan media -> anh dung o nhom hinh,
+    bo cuc/trang cai, nen hinh, trang ghi chu PowerPoint deu duoc thay). Khong ve duoc an toan -> anh giu NGUYEN +
+    ban dich TO VANG: (docx) 1 doan chu thich ngay duoi anh; (pptx) 1 hop chu vang ngay duoi/tren anh CUNG trang
+    chieu, khong chong hinh khac - khong con cho -> ghi chu trang chieu (to vang) + canh bao; (xlsx) canh bao kem ban
+    dich. Bo dich loi -> anh giu nguyen + chu GOC to vang + canh bao (khong bao gio im lang).
+    Chu da la ngon ngu dich (vd nhan tieng Viet khi dich sang tieng Viet) -> giu nguyen, khong ve lai.
+    Kich thuoc / vi tri / neo anh khong doi; file nguon khong bi sua."""
+    import zipfile
+
+    from . import picture_text as PX
+    from .warn_i18n import wmsg
+
+    src, dst = opts.get("src_lang", "auto"), opts.get("dst_lang", "vi")
+    gl, sp = opts.get("glossary"), opts.get("specialty", "general")
+
+    def _tl(t):
+        return translator.translate_paragraph(t, src, dst, gl, sp)
+
+    def _nr(_s, _t):
+        return bool(getattr(translator, "last_needs_review", False) or getattr(translator, "last_was_offline", False))
+
+    try:
+        with zipfile.ZipFile(path) as z:
+            infos = z.infolist()
+            data = {i.filename: z.read(i.filename) for i in infos}
+    except Exception as e:  # noqa: BLE001
+        _sd_note("office._redraw_office_pictures", e)
+        return
+    changed, captions = {}, []
+    PX.drain_warnings()  # PICLENS: bo dem thong bao Lens chi cho file nay
+    for name in [i.filename for i in infos if _MEDIA_RX.match(i.filename)]:
+        new, info = PX.redraw(data[name], _tl, _nr, dst=dst, src=src, settings=opts)
+        if new is not None:
+            changed[name] = new
+            report["pictures_redrawn"] = int(report.get("pictures_redrawn", 0) or 0) + 1
+            report["flag_marks"] = int(report.get("flag_marks", 0) or 0) + int(info.get("yellow", 0))
+            report["pic_doubt_lines"] = int(report.get("pic_doubt_lines", 0) or 0) + int(info.get("yellow", 0))
+            _yo = info.get("yellow_outside") or []
+            if _yo:  # FIX-PC1 (a): cho vang nam giua net ve -> ghi NGOAI anh (chu thich vang), khong to len hinh
+                captions.append((name, " / ".join(str(t) for _s, t in _yo), "vang_ngoai_anh", False))
+                report["pic_doubt_lines"] = int(report.get("pic_doubt_lines", 0) or 0) + len(_yo)
+            continue
+        if info in _PIC_SKIP_OK:
+            continue
+        # fallback: giu anh; ban dich (hoac chu goc neu bo dich loi) -> chu thich VANG
+        lines, trs, failed = [], [], False
+        try:
+            from . import imageprep
+
+            _rgb = imageprep.load_image(io.BytesIO(data[name]))
+            lines = [L for L in PX.ocr_lines_checked(_rgb, src, opts)
+                     if not PX.is_dst_lang(L["text"], dst) and PX.is_text_like(L, _rgb)]  # FIX-PC1 (a): bo net ve
+        except Exception as e:  # noqa: BLE001
+            if type(e).__name__ == "LensWaitStopped":
+                raise
+            _sd_note("office._redraw_office_pictures", e)
+            lines = []
+        for L in lines:
+            try:
+                t = str(_tl(L["text"]) or "").strip()
+            except Exception as e:  # noqa: BLE001 - bo dich loi: van bao + to vang chu goc
+                _sd_note("office._redraw_office_pictures", e)
+                failed, t = True, ""
+            if t:
+                trs.append(t)
+        if trs and not failed:
+            captions.append((name, " / ".join(trs), info, False))
+        elif lines:
+            captions.append((name, " / ".join(L["text"] for L in lines), info, True))
+        if lines:  # chu goc con lai trong anh -> to vang dac (net chu giu nguyen), khong de lan
+            # FIX-PC1 (a): dong nam giua net ve -> KHONG to vang len hinh (chu thich vang ben ngoai da co ban dich)
+            _hin, _hout = PX.split_on_graphic(data[name], lines)
+            if _hout:
+                report["pic_yellow_outside"] = int(report.get("pic_yellow_outside", 0) or 0) + len(_hout)
+            hl = PX.highlight_lines(data[name], _hin) if _hin else None
+            if hl is not None:
+                changed[name] = hl
+                report["pic_kept_highlighted"] = int(report.get("pic_kept_highlighted", 0) or 0) + 1
+        elif str(info).startswith(("loi:", "loi_dich:")):
+            report.setdefault("picture_kept", []).append({"part": name, "why": info})
+    placed = {}
+    if captions and ext == ".docx":
+        try:
+            data["word/document.xml"] = _docx_add_picture_captions(data, captions, report)
+            changed["word/document.xml"] = data["word/document.xml"]
+        except Exception as e:  # noqa: BLE001
+            _sd_note("office._redraw_office_pictures", e)
+    if captions and ext == ".xlsx":
+        try:
+            _xlsx_add_picture_sheet(data, changed, captions, report)
+        except Exception as e:  # noqa: BLE001
+            _sd_note("office._redraw_office_pictures", e)
+    notes_todo = []
+    if captions and ext == ".pptx":
+        try:
+            placed, notes_todo = _pptx_add_picture_captions(data, changed, captions, report, dst)
+        except Exception as e:  # noqa: BLE001
+            _sd_note("office._redraw_office_pictures", e)
+            placed, notes_todo = {}, []
+    for name, tr, why, untrans in captions:
+        n = name.rsplit("/", 1)[-1]
+        where = placed.get(name) or {}
+        if why == "vang_ngoai_anh":  # FIX-PC1 (a): anh DA ve lai; cho can xem lai nam tren hinh -> vang ngoai anh
+            report["pic_yellow_outside"] = int(report.get("pic_yellow_outside", 0) or 0) + 1
+            report.setdefault("warnings", []).append(wmsg("pc_pic_yellow_out", n=n, t=tr[:120]))
+            continue
+        report.setdefault("picture_kept", []).append({"part": name, "why": why, "untranslated": bool(untrans)})
+        if untrans:
+            report["pic_untranslated"] = int(report.get("pic_untranslated", 0) or 0) + 1
+            report.setdefault("warnings", []).append(wmsg("pc_pic_untranslated", n=n, t=tr[:120]))
+        elif where.get("notes") and where.get("notes_also"):  # FIX-PC1: anh dung chung nhieu trang chieu - 1 ghi chu
+            report.setdefault("warnings", []).append(
+                wmsg("pc_pic_note_shared", n=n, f=where["notes"][0], s=", ".join(str(x) for x in where["notes_also"]),
+                     t=tr[:120]))
+        elif where.get("notes"):
+            report.setdefault("warnings", []).append(
+                wmsg("pc_pic_note", n=n, s=", ".join(str(x) for x in where["notes"]), t=tr[:120]))
+        elif ext == ".xlsx" and report.get("picture_sheet"):
+            report.setdefault("warnings", []).append(wmsg("pc_pic_xlsx", n=n, s=report["picture_sheet"], t=tr[:120]))
+        elif ext == ".pptx" and not where.get("box") and where.get("layout"):
+            report.setdefault("warnings", []).append(wmsg("pc_pic_layout", n=n, t=tr[:120]))
+        else:
+            report.setdefault("warnings", []).append(
+                f"Chữ trong ảnh {n} không vẽ lại được - giữ ảnh gốc, bản dịch: {tr[:120]}")
+    try:  # PICLENS: Lens loi (anh doc bang bo doc trong may) / Lens doc khac -> 1 thong bao cho ca file
+        _pend = int(PX.lens_stats().get("pending") or 0)
+        if _pend:  # che do Tu dong: anh doc bang may -> viec duoc ghi de doc lai bang Lens (online_policy.pending_blocks)
+            report["ocr_lens_pending_pics"] = int(report.get("ocr_lens_pending_pics") or 0) + _pend
+        for _w in PX.drain_warnings():
+            if _w not in report.setdefault("warnings", []):
+                report["warnings"].append(_w)
+    except Exception as e:  # noqa: BLE001
+        _sd_note("office._redraw_office_pictures", e)
+    if report.get("pictures_redrawn") and not report.get("_pic_summary"):
+        report["_pic_summary"] = True
+        report.setdefault("warnings", []).append(wmsg("p7_pic_redrawn", n=report["pictures_redrawn"],
+                                                      y=int(report.get("pic_doubt_lines", 0) or 0)))
+    if not changed and not notes_todo:
+        return
+    if changed:
+        tmp = path + ".pic"
+        try:
+            with zipfile.ZipFile(tmp, "w") as zo:
+                for i in infos:
+                    zo.writestr(i, changed.get(i.filename, data[i.filename]))
+                old_names = {i.filename for i in infos}
+                for n in changed:  # PICON xlsx: trang tinh moi (phan moi, khong co trong goc)
+                    if n not in old_names:
+                        zo.writestr(n, changed[n], compress_type=zipfile.ZIP_DEFLATED)
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+    if notes_todo:
+        try:
+            _pptx_add_notes(path, notes_todo)
+        except Exception as e:  # noqa: BLE001
+            _sd_note("office._redraw_office_pictures", e)
+
+
+_XL_PIC_SHEET = "SachDich - chữ trong ảnh"
+
+
+def _xlsx_add_picture_sheet(data, changed, captions, report):
+    """PICON: Excel - anh giu nguyen -> ban dich (hoac chu goc chua dich) ghi vao 1 TRANG TINH MOI o cuoi so, moi dong
+    TO VANG (o Excel khong co cho trong chac chan quanh anh: hop chu noi se CHE o du lieu -> khong dung). Chi THEM phan
+    moi + dong khai bao (workbook / rels / content types / styles); moi phan cu giu nguyen byte."""
+    from lxml import etree
+
+    S = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    PR = "http://schemas.openxmlformats.org/package/2006/relationships"
+    CT = "http://schemas.openxmlformats.org/package/2006/content-types"
+
+    def _res(pn, tgt):
+        if tgt.startswith("/"):
+            return tgt.lstrip("/")
+        d = pn.rsplit("/", 1)[0].split("/")
+        for seg in tgt.split("/"):
+            if seg == "..":
+                d.pop()
+            elif seg and seg != ".":
+                d.append(seg)
+        return "/".join(d)
+
+    def _rels(pn):
+        d, f = pn.rsplit("/", 1)
+        rp = f"{d}/_rels/{f}.rels"
+        return [] if rp not in data else [(r.get("Id"), r.get("Type") or "", _res(pn, r.get("Target") or ""))
+                                          for r in etree.fromstring(data[rp]) if r.get("TargetMode") != "External"]
+
+    wb = etree.fromstring(data["xl/workbook.xml"])
+    wrels = etree.fromstring(data["xl/_rels/workbook.xml.rels"])
+    sheets = wb.find(f"{{{S}}}sheets")
+    rid2t = {r.get("Id"): _res("xl/workbook.xml", r.get("Target") or "") for r in wrels}
+    where = {}  # media -> [ten trang tinh]
+    for sh in sheets:
+        sp = rid2t.get(sh.get(f"{{{R}}}id"))
+        if not sp or sp not in data:
+            continue
+        for _i, ty, dr in _rels(sp):
+            if ty.endswith("/drawing") and dr in data:
+                for _j, ty2, m in _rels(dr):
+                    if ty2.endswith("/image"):
+                        where.setdefault(m, []).append(sh.get("name") or "")
+    # style: o nen vang (them 1 fill + 1 xf, khong doi style cu)
+    st = etree.fromstring(data["xl/styles.xml"])
+    fills, xfs = st.find(f"{{{S}}}fills"), st.find(f"{{{S}}}cellXfs")
+    fl = etree.SubElement(fills, f"{{{S}}}fill")
+    pf = etree.SubElement(fl, f"{{{S}}}patternFill", patternType="solid")
+    etree.SubElement(pf, f"{{{S}}}fgColor", rgb="FFFFFF00")
+    etree.SubElement(pf, f"{{{S}}}bgColor", indexed="64")
+    fills.set("count", str(len(fills)))
+    xf = etree.SubElement(xfs, f"{{{S}}}xf", numFmtId="0", fontId="0", fillId=str(len(fills) - 1), borderId="0",
+                          xfId="0", applyFill="1")
+    al = etree.SubElement(xf, f"{{{S}}}alignment", wrapText="1", vertical="top")
+    _ = al
+    xfs.set("count", str(len(xfs)))
+    yid = len(xfs) - 1
+    k = 1
+    while f"xl/worksheets/sheet{k}.xml" in data:
+        k += 1
+    part = f"xl/worksheets/sheet{k}.xml"
+    rows = [("Ảnh", "Trang tính chứa ảnh", "Bản dịch chữ trong ảnh (ảnh giữ nguyên vì không vẽ lại được an toàn)")]
+    for name, tr, _why, untrans in captions:
+        rows.append((name.rsplit("/", 1)[-1], ", ".join(where.get(name, [])) or "?",
+                     ("[CHƯA DỊCH ĐƯỢC - chữ gốc] " if untrans else "") + tr))
+    ws = etree.Element(f"{{{S}}}worksheet", nsmap={None: S, "r": R})
+    cols = etree.SubElement(ws, f"{{{S}}}cols")
+    for i, w in ((1, 18), (2, 22), (3, 90)):
+        etree.SubElement(cols, f"{{{S}}}col", min=str(i), max=str(i), width=str(w), customWidth="1")
+    sd = etree.SubElement(ws, f"{{{S}}}sheetData")
+    for ri, row in enumerate(rows, 1):
+        r_ = etree.SubElement(sd, f"{{{S}}}row", r=str(ri))
+        for ci, val in enumerate(row):
+            c = etree.SubElement(r_, f"{{{S}}}c", r=f"{'ABC'[ci]}{ri}", t="inlineStr")
+            if ri > 1:
+                c.set("s", str(yid))
+            is_ = etree.SubElement(c, f"{{{S}}}is")
+            t_ = etree.SubElement(is_, f"{{{S}}}t")
+            t_.text = val
+            t_.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    ids = [int(r.get("Id")[3:]) for r in wrels if str(r.get("Id") or "").startswith("rId") and r.get("Id")[3:].isdigit()]
+    rid = f"rId{max(ids or [0]) + 1}"
+    etree.SubElement(wrels, f"{{{PR}}}Relationship", Id=rid, Target=f"worksheets/sheet{k}.xml",
+                     Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet")
+    sid = max([int(x.get("sheetId") or 0) for x in sheets] or [0]) + 1
+    names = {x.get("name") for x in sheets}
+    nm = _XL_PIC_SHEET[:31]
+    while nm in names:
+        nm = (nm[:28] + f" {sid}")[:31]
+    etree.SubElement(sheets, f"{{{S}}}sheet", name=nm, sheetId=str(sid)).set(f"{{{R}}}id", rid)
+    ct = etree.fromstring(data["[Content_Types].xml"])
+    etree.SubElement(ct, f"{{{CT}}}Override", PartName="/" + part,
+                     ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml")
+    for pn, el in (("xl/workbook.xml", wb), ("xl/_rels/workbook.xml.rels", wrels), ("xl/styles.xml", st),
+                   ("[Content_Types].xml", ct), (part, ws)):
+        changed[pn] = data[pn] = etree.tostring(el, xml_declaration=True, encoding="UTF-8", standalone=True)
+    report["picture_sheet"] = nm
+    report["picture_captions"] = int(report.get("picture_captions", 0) or 0) + len(captions)
+    report["flag_marks"] = int(report.get("flag_marks", 0) or 0) + len(captions)
+    return nm
+
+
+_EMU_PT = 12700
+
+
+def _pptx_xfrm_box(el, P, A):
+    """(x0,y0,x1,y1) EMU cua 1 hinh tren trang chieu (tinh qua cac nhom p:grpSp). Khong co xfrm -> None."""
+    def _xf(e):
+        for tag in (f"{{{P}}}spPr", f"{{{P}}}grpSpPr"):
+            sp = e.find(tag)
+            if sp is not None:
+                return sp.find(f"{{{A}}}xfrm")
+        return e.find(f"{{{P}}}xfrm")  # graphicFrame
+    x = _xf(el)
+    if x is None or x.find(f"{{{A}}}off") is None or x.find(f"{{{A}}}ext") is None:
+        return None
+    o, e_ = x.find(f"{{{A}}}off"), x.find(f"{{{A}}}ext")
+    x0, y0 = float(o.get("x", 0)), float(o.get("y", 0))
+    x1, y1 = x0 + float(e_.get("cx", 0)), y0 + float(e_.get("cy", 0))
+    g = el.getparent()
+    while g is not None and g.tag == f"{{{P}}}grpSp":
+        gx = _xf(g)
+        if gx is None:
+            return None
+        go, ge = gx.find(f"{{{A}}}off"), gx.find(f"{{{A}}}ext")
+        co, ce = gx.find(f"{{{A}}}chOff"), gx.find(f"{{{A}}}chExt")
+        if go is None or ge is None or co is None or ce is None:
+            return None
+        sx = float(ge.get("cx", 0)) / max(1.0, float(ce.get("cx", 1)))
+        sy = float(ge.get("cy", 0)) / max(1.0, float(ce.get("cy", 1)))
+        ox, oy, cx, cy = float(go.get("x", 0)), float(go.get("y", 0)), float(co.get("x", 0)), float(co.get("y", 0))
+        x0, x1 = ox + (x0 - cx) * sx, ox + (x1 - cx) * sx
+        y0, y1 = oy + (y0 - cy) * sy, oy + (y1 - cy) * sy
+        g = g.getparent()
+    return (x0, y0, x1, y1)
+
+
+def _pptx_ph_boxes(data, part, P, A, R):
+    """Khung cac o giu cho (placeholder) theo bo cuc/trang cai: {(type, idx): box}."""
+    from lxml import etree
+
+    out = {}
+
+    def _rels(pn):
+        d, f = pn.rsplit("/", 1)
+        rp = f"{d}/_rels/{f}.rels"
+        if rp not in data:
+            return []
+        return [(r.get("Type") or "", r.get("Target") or "") for r in etree.fromstring(data[rp])]
+
+    def _resolve(pn, tgt):
+        d = pn.rsplit("/", 1)[0].split("/")
+        for seg in tgt.split("/"):
+            if seg == "..":
+                d.pop()
+            elif seg and seg != ".":
+                d.append(seg)
+        return "/".join(d)
+
+    chain, cur = [], part
+    for _ in range(2):
+        nxt = next((_resolve(cur, t) for ty, t in _rels(cur) if ty.endswith(("/slideLayout", "/slideMaster"))), None)
+        if not nxt or nxt not in data:
+            break
+        chain.append(nxt)
+        cur = nxt
+    for pn in reversed(chain):  # trang cai truoc, bo cuc ghi de
+        root = etree.fromstring(data[pn])
+        for el in root.iter(f"{{{P}}}sp", f"{{{P}}}pic"):
+            ph = el.find(f".//{{{P}}}nvPr/{{{P}}}ph")
+            if ph is None:
+                continue
+            b = _pptx_xfrm_box(el, P, A)
+            if b is None:
+                continue
+            out[(ph.get("type") or "body", ph.get("idx") or "")] = b
+            out.setdefault(("type", ph.get("type") or "body"), b)
+    return out
+
+
+def _pptx_add_picture_captions(data, changed, captions, report, dst):
+    """PICON (user 2026-12-04 07:46 "Cả PowerPoint nữa chứ"): anh giu nguyen -> hop chu VANG chua ban dich ngay DUOI
+    (khong vua thi TREN) anh, cung trang chieu, trong khung trang, KHONG cham hinh nao khac (ke ca o giu cho ke
+    thua tu bo cuc). Khong con cho / khong biet vi tri anh -> ghi chu trang chieu (to vang). Anh o bo cuc/trang cai
+    -> canh bao (lap o nhieu trang). Tra ({ten_media: {'box':[so trang], 'notes':[so trang], 'layout':bool}}, notes)."""
+    import math
+
+    from lxml import etree
+
+    P = "http://schemas.openxmlformats.org/presentationml/2006/main"
+    A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+    R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    pres = etree.fromstring(data["ppt/presentation.xml"])
+    sz = pres.find(f"{{{P}}}sldSz")
+    SW, SH = (float(sz.get("cx")), float(sz.get("cy"))) if sz is not None else (12192000.0, 6858000.0)
+    # thu tu trang chieu (so trang cho nguoi dung)
+    prel = {r.get("Id"): r.get("Target") for r in etree.fromstring(data["ppt/_rels/presentation.xml.rels"])}
+    order = []
+    lst = pres.find(f"{{{P}}}sldIdLst")
+    for sid in (lst if lst is not None else []):
+        t = prel.get(sid.get(f"{{{R}}}id"))
+        if t:
+            order.append("ppt/" + t.lstrip("/").replace("ppt/", "", 1) if not t.startswith("/") else t.lstrip("/"))
+    by_media = {}
+    for name, tr, why, untrans in captions:
+        by_media[name] = (tr, untrans)
+    placed, notes_todo = {}, []
+    note_cand = {}  # FIX-PC1: media -> [(so trang chieu, phan)] can ghi chu
+    rel_rx = re.compile(r"^(ppt/(slides|slideLayouts|slideMasters|notesSlides)/)_rels/([^/]+)\.rels$")
+    for rp in sorted(n for n in data if rel_rx.match(n)):
+        m = rel_rx.match(rp)
+        part = m.group(1) + m.group(3)
+        if part not in data:
+            continue
+        kind = m.group(2)
+        rels = etree.fromstring(data[rp])
+        rids = {}
+        for r in rels:
+            tgt = r.get("Target") or ""
+            if r.get("TargetMode") == "External":
+                continue
+            d = part.rsplit("/", 1)[0].split("/")
+            for seg in tgt.split("/"):
+                if seg == "..":
+                    d.pop()
+                elif seg and seg != ".":
+                    d.append(seg)
+            full = tgt.lstrip("/") if tgt.startswith("/") else "/".join(d)
+            if full in by_media:
+                rids.setdefault(r.get("Id"), full)
+        if not rids:
+            continue
+        if kind != "slides":
+            for full in set(rids.values()):
+                placed.setdefault(full, {}).update(layout=True)
+            continue
+        slide_no = (order.index(part) + 1) if part in order else 0
+        root = etree.fromstring(changed.get(part, data[part]))
+        tree = root.find(f".//{{{P}}}spTree")
+        if tree is None:
+            continue
+        phb = None
+        ids = [int(x.get("id")) for x in root.iter(f"{{{P}}}cNvPr") if str(x.get("id") or "").isdigit()]
+        nid = max(ids or [1]) + 1
+        dirty = False
+        for blip in list(root.iter(f"{{{A}}}blip")):
+            full = rids.get(blip.get(f"{{{R}}}embed"))
+            if not full:
+                continue
+            tr, untrans = by_media[full]
+            shp = blip
+            while shp is not None and shp.tag not in (f"{{{P}}}pic", f"{{{P}}}sp", f"{{{P}}}bg"):
+                shp = shp.getparent()
+            rec = placed.setdefault(full, {})
+            box = _pptx_xfrm_box(shp, P, A) if shp is not None and shp.tag != f"{{{P}}}bg" else None
+            top = shp
+            while top is not None and top.getparent() is not tree:
+                top = top.getparent()
+            spot = None
+            if box is not None:
+                if phb is None:
+                    try:
+                        phb = _pptx_ph_boxes(data, part, P, A, R)
+                    except Exception as e:  # noqa: BLE001
+                        _sd_note("office._pptx_add_picture_captions", e)
+                        phb = {}
+                others = []
+                for ch in tree:
+                    if ch is top or not isinstance(ch.tag, str) or ch.tag.rsplit("}", 1)[-1] not in (
+                            "sp", "pic", "grpSp", "graphicFrame", "cxnSp", "contentPart"):
+                        continue
+                    b = _pptx_xfrm_box(ch, P, A)
+                    if b is None:
+                        ph = ch.find(f".//{{{P}}}nvPr/{{{P}}}ph")
+                        if ph is not None:
+                            b = phb.get((ph.get("type") or "body", ph.get("idx") or "")) or phb.get(
+                                ("type", ph.get("type") or "body"))
+                    if b is None:
+                        others = None  # 1 hinh khong biet vi tri -> khong chung minh duoc khong chong -> ghi chu
+                        break
+                    others.append(b)
+                if others is not None:
+                    x0, y0, x1, y1 = box
+                    w = max(x1 - x0, min(SW, 2286000.0))
+                    bx = min(max(0.0, x0), max(0.0, SW - w))
+                    gap = 45720.0
+                    for fs in (14, 12, 11, 10, 9, 8):
+                        cpl = max(1, int((w - 91440) / _EMU_PT / (0.6 * fs)))
+                        nl = sum(max(1, math.ceil(len(seg) / cpl)) for seg in tr.split(" / ")) + 1
+                        h = nl * 1.25 * fs * _EMU_PT + 91440
+                        for by in (y1 + gap, y0 - gap - h):
+                            cand = (bx, by, bx + w, by + h)
+                            if cand[1] < 0 or cand[3] > SH or cand[2] > SW + 1:
+                                continue
+                            if any(not (cand[2] <= o[0] or cand[0] >= o[2] or cand[3] <= o[1] or cand[1] >= o[3])
+                                   for o in others):
+                                continue
+                            spot = (cand, fs)
+                            break
+                        if spot:
+                            break
+            if spot is None:
+                # FIX-PC1 (PC 2026-12-04 u1.pptx: anh nen dung chung 6 trang chieu -> 6 ghi chu giong het): gom lai, chi
+                # 1 ghi chu o trang chieu DAU TIEN co anh (+ ke cac trang chieu khac) - ghi sau vong lap
+                note_cand.setdefault(full, []).append((slide_no, part))
+                continue
+            (bx0, by0, bx1, by1), fs = spot
+            sp_ = etree.SubElement(tree, f"{{{P}}}sp")
+            nv = etree.SubElement(sp_, f"{{{P}}}nvSpPr")
+            etree.SubElement(nv, f"{{{P}}}cNvPr", id=str(nid), name=f"SachDich - chu trong anh {nid}")
+            nid += 1
+            etree.SubElement(etree.SubElement(nv, f"{{{P}}}cNvSpPr"), f"{{{A}}}spLocks", noGrp="1")
+            nv.find(f"{{{P}}}cNvSpPr").set("txBox", "1")
+            etree.SubElement(nv, f"{{{P}}}nvPr")
+            spr = etree.SubElement(sp_, f"{{{P}}}spPr")
+            xf = etree.SubElement(spr, f"{{{A}}}xfrm")
+            etree.SubElement(xf, f"{{{A}}}off", x=str(int(bx0)), y=str(int(by0)))
+            etree.SubElement(xf, f"{{{A}}}ext", cx=str(int(bx1 - bx0)), cy=str(int(by1 - by0)))
+            etree.SubElement(etree.SubElement(spr, f"{{{A}}}prstGeom", prst="rect"), f"{{{A}}}avLst")
+            etree.SubElement(etree.SubElement(spr, f"{{{A}}}solidFill"), f"{{{A}}}srgbClr", val="FFFF00")
+            tb = etree.SubElement(sp_, f"{{{P}}}txBody")
+            bp = etree.SubElement(tb, f"{{{A}}}bodyPr", wrap="square", lIns="45720", tIns="22860", rIns="45720",
+                                  bIns="22860")
+            etree.SubElement(bp, f"{{{A}}}noAutofit")
+            etree.SubElement(tb, f"{{{A}}}lstStyle")
+            for seg in tr.split(" / "):
+                ap = etree.SubElement(tb, f"{{{A}}}p")
+                ar = etree.SubElement(ap, f"{{{A}}}r")
+                rpr = etree.SubElement(ar, f"{{{A}}}rPr", lang=("vi-VN" if str(dst).startswith("vi") and not untrans
+                                                                  else "en-US"), sz=str(fs * 100), dirty="0")
+                etree.SubElement(etree.SubElement(rpr, f"{{{A}}}solidFill"), f"{{{A}}}srgbClr", val="000000")
+                etree.SubElement(rpr, f"{{{A}}}latin", typeface="Arial")
+                etree.SubElement(rpr, f"{{{A}}}cs", typeface="Arial")
+                etree.SubElement(ar, f"{{{A}}}t").text = seg
+            rec.setdefault("box", []).append(slide_no)
+            report["picture_captions"] = int(report.get("picture_captions", 0) or 0) + 1
+            report["flag_marks"] = int(report.get("flag_marks", 0) or 0) + 1
+            dirty = True
+        if dirty:
+            changed[part] = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+            data[part] = changed[part]
+    from .warn_i18n import TEMPLATES as _WT
+
+    _nl = "vi" if str(dst or "").lower().startswith("vi") else ("fr" if str(dst or "").lower().startswith("fr") else "en")
+    for full, cands in note_cand.items():
+        cands = sorted(set(cands), key=lambda c: (c[0] <= 0, c[0], c[1]))
+        first_no, first_part = cands[0]
+        others = sorted({c[0] for c in cands[1:] if c[0] and c[0] != first_no})
+        tr, _u = by_media[full]
+        txt = tr if not others else tr + " " + _WT["pc_pic_note_also"][_nl].format(s=", ".join(str(x) for x in others))
+        notes_todo.append((first_part, txt))
+        rec = placed.setdefault(full, {})
+        rec["notes"] = [first_no]
+        if others:
+            rec["notes_also"] = others
+        report["flag_marks"] = int(report.get("flag_marks", 0) or 0) + 1
+    return placed, notes_todo
+
+
+def _pptx_add_notes(path, notes_todo):
+    """Ghi ban dich chu trong anh vao GHI CHU trang chieu (to vang) - khi quanh anh khong con cho trong."""
+    from lxml import etree
+    from pptx import Presentation
+
+    A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+    prs = Presentation(path)
+    by_part = {}
+    for sl in prs.slides:
+        by_part[str(sl.part.partname).lstrip("/")] = sl
+    for part, tr in notes_todo:
+        sl = by_part.get(part)
+        if sl is None:
+            continue
+        tf = sl.notes_slide.notes_text_frame
+        p = tf.add_paragraph() if tf.text.strip() else tf.paragraphs[0]
+        r = p.add_run()
+        r.text = "[SachDich] " + tr
+        rpr = r._r.get_or_add_rPr()
+        hl = etree.SubElement(rpr, f"{{{A}}}highlight")
+        etree.SubElement(hl, f"{{{A}}}srgbClr", val="FFFF00")
+    tmp = path + ".nt"
+    try:
+        prs.save(tmp)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def _docx_add_picture_captions(data, captions, report):
+    """Them 1 doan (to vang) ngay SAU doan chua anh, noi dung = ban dich chu trong anh."""
+    from lxml import etree
+
+    W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+    rels = etree.fromstring(data["word/_rels/document.xml.rels"])
+    rid_of = {}
+    for r in rels:
+        tgt = str(r.get("Target") or "")
+        full = tgt.lstrip("/") if tgt.startswith("/") else "word/" + tgt  # "media/image1.png" -> word/media/...
+        rid_of.setdefault(full, []).append(r.get("Id"))
+    root = etree.fromstring(data["word/document.xml"])
+    for name, tr, _why, *_u in captions:
+        for rid in rid_of.get(name, []):
+            for blip in root.iter(f"{{{A}}}blip"):
+                if blip.get(f"{{{R}}}embed") != rid:
+                    continue
+                p = blip
+                while p is not None and p.tag != f"{{{W}}}p":
+                    p = p.getparent()
+                if p is None:
+                    continue
+                np_ = etree.SubElement(etree.Element(f"{{{W}}}x"), f"{{{W}}}p")
+                r_ = etree.SubElement(np_, f"{{{W}}}r")
+                rpr = etree.SubElement(r_, f"{{{W}}}rPr")
+                etree.SubElement(rpr, f"{{{W}}}highlight").set(f"{{{W}}}val", "yellow")
+                t_ = etree.SubElement(r_, f"{{{W}}}t")
+                t_.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+                t_.text = tr
+                p.addnext(np_)
+                report["picture_captions"] = int(report.get("picture_captions", 0) or 0) + 1
+                report["flag_marks"] = int(report.get("flag_marks", 0) or 0) + 1
+    return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
 # Luot phu tren file da dich: chi sua chu trong cac phan nay, moi thu khac chep nguyen byte.
 # (Bieu do PPTX da dich tieu de qua python-pptx -> KHONG dich lai de tranh dich chong.)
 _EXTRA_TEXT_PARTS = {
@@ -2416,8 +3035,8 @@ def _office_record(src_path, ext, translator, opts):
         rep = fn(src_path, dry, translator, ropts, None)
         try:
             _translate_extra_parts(dry, ext, translator, ropts, rep if isinstance(rep, dict) else {"warnings": []}, None)
-        except Exception:  # noqa: BLE001 - phan phu: thieu thi dich tung doan
-            pass
+        except Exception as _sd_e:  # noqa: BLE001 - phan phu: thieu thi dich tung doan
+            _sd_note("office._office_record", _sd_e)
     except Exception:  # noqa: BLE001 - chi la toi uu
         rec = rec or []
     finally:
@@ -2524,8 +3143,8 @@ def _office_refetch(translator, opts, para_text):
         pf["tries"] = pf.get("tries", 0) + 1
         pre(rest, opts["src_lang"], opts["dst_lang"], opts.get("glossary", {}), opts.get("specialty", "general"))
         pf["stopped"] = bool(getattr(translator, "last_prefetch_stopped", False))
-    except Exception:  # noqa: BLE001 - chi la toi uu
-        pass
+    except Exception as _sd_e:  # noqa: BLE001 - chi la toi uu
+        _sd_note("office._office_refetch", _sd_e)
 
 
 def translate_office(src_path, dst_path, translator, opts, progress=None):
@@ -2552,6 +3171,12 @@ def translate_office(src_path, dst_path, translator, opts, progress=None):
     _tmp = f"{_base}.sdtmp{_ext}"
     sink = {}
     _hint0 = getattr(translator, "src_lang_hint", None)
+    try:  # PREP-6 E3: dem loi nho da xu ly an toan trong luot nay -> 1 dong canh bao cuoi luot
+        from . import silent_log as _sl
+
+        _sl.begin_job()
+    except Exception as _sd_e:  # noqa: BLE001
+        _sd_note("office.translate_office", _sd_e)
     try:
         _pf_state = {}
         _office_prefetch(src_path, ext, translator, opts, _pf_state)
@@ -2590,21 +3215,34 @@ def translate_office(src_path, dst_path, translator, opts, progress=None):
                 from .error_codes import log_event
 
                 log_event("WARN", "E-FIT-01", "office-kept-original", {"lost": _lost, "ext": ext})
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as _sd_e:  # noqa: BLE001
+                _sd_note("office.translate_office", _sd_e)
+        if opts.get("picture_text_redraw", True) and not _lost and not report.get("dnh_kept_file"):
+            # N-A (1.6.8, MAC DINH BAT tu PICON 2026-12-04): ve ban dich len anh - SAU chot do-no-harm
+            try:  # PICON: loi bat ky -> file dich van giu (anh nguyen goc), ghi lai, khong bao gio hong ca file
+                _redraw_office_pictures(_tmp, ext, translator, opts, report)
+            except Exception as _e_px:  # noqa: BLE001
+                if type(_e_px).__name__ == "LensWaitStopped":
+                    # PICLENS-2 (bat duoc boi test_piclens F5): che do Chi Lens, user bam Dung khi dang CHO Lens doc anh
+                    # -> dung dot nhu dung luc cho Google Dich (khong luu file voi anh chua dich + bao 'loi anh' sai)
+                    raise
+                _sd_note("office._redraw_office_pictures", _e_px)
+                from .warn_i18n import wmsg as _wm
+
+                report.setdefault("warnings", []).append(_wm("pc_pic_err"))
         os.replace(_tmp, dst_path)
         outdest.verify_written(dst_path)  # FIXJ-P2
     finally:
         try:
             if hasattr(translator, "src_lang_hint"):
                 translator.src_lang_hint = _hint0  # FIXT-4: tra goi y ngon ngu cu
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as _sd_e:  # noqa: BLE001
+            _sd_note("office.translate_office", _sd_e)
         if os.path.exists(_tmp):
             try:
                 os.remove(_tmp)
-            except OSError:
-                pass
+            except OSError as _sd_e:
+                _sd_note("office.translate_office", _sd_e)
     report["file"] = os.path.basename(src_path)
     # Do trung thuc (v1.6.6): doan dich OFFLINE -> ghi ro, GUI tu dich lai online.
     off = _offline_count(translator) - off0
@@ -2659,8 +3297,8 @@ def translate_office(src_path, dst_path, translator, opts, progress=None):
             if _mode not in ("offline_only", "unknown"):
                 _opts = {k: v for k, v in (opts or {}).items() if k != "_g_sink"}
                 PendingUpgrades().record(src_path, dst_path, _opts, report, mode=_mode)
-        except Exception:
-            pass
+        except Exception as _sd_e:
+            _sd_note("office.translate_office", _sd_e)
     # realfix G (P-F2/P-F3): doan "cần kiểm tra" ky hieu + doan lech so - noi ro.
     from . import i18n
 
@@ -2680,6 +3318,15 @@ def translate_office(src_path, dst_path, translator, opts, progress=None):
         report["warnings"].append(
             f"{report['num_kept_blocks']} đoạn giữ nguyên bản gốc vì số trong bản dịch không khớp bản gốc"
         )
+    try:  # PREP-6 E3: loi nho da xu ly an toan -> report["internal_errors"] + 1 dong canh bao
+        from . import silent_log as _sl
+
+        _ext = _sl.end_job()
+        if _ext:
+            report.setdefault("internal_errors", []).extend(_ext)
+            _sl.summary_warning(report)
+    except Exception as _sd_e:  # noqa: BLE001
+        _sd_note("office.translate_office", _sd_e)
     return report
 
 

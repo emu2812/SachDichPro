@@ -259,7 +259,7 @@ def a5_multipage_outline():
     check("A5 doan giu goc o trang 2", kept == [2], kept)
     check("A5 lien ket noi bo trang 1 con", any(lk.get("page") == 2 for lk in d[0].get_links()), d[0].get_links())
     check("A5 khong con canh bao 'Trang 2' noi ve ban dich da bo (chi con canh bao giu goc)",
-          [w for w in rep["warnings"] if w.startswith("Trang 2:")] and all(("GIỮ NGUYÊN BẢN GỐC" in w or "CHƯA DỊCH" in w)
+          [w for w in rep["warnings"] if w.startswith("Trang 2:")] and all(("GIỮ NGUYÊN BẢN GỐC" in w or "CHƯA DỊCH" in w or "diện tích chữ tô vàng" in w)
           and "__SD7__" not in w for w in rep["warnings"] if w.startswith("Trang 2:")), rep["warnings"])
 
 

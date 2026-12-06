@@ -68,6 +68,186 @@ TEMPLATES = {
         "en": "{n} place(s) on the page had ink the first reading missed - re-read separately and highlighted in yellow (or the word next to it) for you to check",
         "fr": "{n} endroit(s) de la page contenaient de l'encre manquée à la première lecture - relus séparément et surlignés en jaune (ou le mot voisin) pour vérification",
     },
+    "ocr_lens_fb_blocked": {
+        "vi": "Google Lens tạm không dùng được (Google tạm chặn hoặc đòi xác minh) - trang này đọc bằng bộ đọc trong máy (kém chính xác hơn, nhiều chữ vàng hơn); ứng dụng tự thử lại Google Lens ở trang sau",
+        "en": "Google Lens is temporarily unavailable (Google is temporarily blocking or asking for verification) - this page was read with the built-in reader (less accurate, more yellow words); the app will try Google Lens again on the next page",
+        "fr": "Google Lens est temporairement indisponible (Google bloque temporairement ou demande une vérification) - cette page a été lue avec le lecteur intégré (moins précis, plus de mots en jaune) ; l'application réessaiera Google Lens à la page suivante",
+    },
+    "ocr_lens_fb_timeout": {
+        "vi": "Google Lens tạm không dùng được (Google trả lời quá lâu) - trang này đọc bằng bộ đọc trong máy (kém chính xác hơn, nhiều chữ vàng hơn); ứng dụng tự thử lại Google Lens ở trang sau",
+        "en": "Google Lens is temporarily unavailable (Google took too long to answer) - this page was read with the built-in reader (less accurate, more yellow words); the app will try Google Lens again on the next page",
+        "fr": "Google Lens est temporairement indisponible (Google a mis trop de temps à répondre) - cette page a été lue avec le lecteur intégré (moins précis, plus de mots en jaune) ; l'application réessaiera Google Lens à la page suivante",
+    },
+    "ocr_lens_fb_network": {
+        "vi": "Google Lens tạm không dùng được (mất mạng) - trang này đọc bằng bộ đọc trong máy (kém chính xác hơn, nhiều chữ vàng hơn); ứng dụng tự thử lại Google Lens ở trang sau",
+        "en": "Google Lens is temporarily unavailable (no network connection) - this page was read with the built-in reader (less accurate, more yellow words); the app will try Google Lens again on the next page",
+        "fr": "Google Lens est temporairement indisponible (pas de connexion réseau) - cette page a été lue avec le lecteur intégré (moins précis, plus de mots en jaune) ; l'application réessaiera Google Lens à la page suivante",
+    },
+    "ocr_lens_fb_bad_reply": {
+        "vi": "Google Lens tạm không dùng được (Google trả về dữ liệu lạ) - trang này đọc bằng bộ đọc trong máy (kém chính xác hơn, nhiều chữ vàng hơn); ứng dụng tự thử lại Google Lens ở trang sau",
+        "en": "Google Lens is temporarily unavailable (Google returned unexpected data) - this page was read with the built-in reader (less accurate, more yellow words); the app will try Google Lens again on the next page",
+        "fr": "Google Lens est temporairement indisponible (Google a renvoyé des données inattendues) - cette page a été lue avec le lecteur intégré (moins précis, plus de mots en jaune) ; l'application réessaiera Google Lens à la page suivante",
+    },
+    "ocr_lens_fb_empty": {
+        "vi": "Google Lens tạm không dùng được (Google trả về trang trống) - trang này đọc bằng bộ đọc trong máy (kém chính xác hơn, nhiều chữ vàng hơn); ứng dụng tự thử lại Google Lens ở trang sau",
+        "en": "Google Lens is temporarily unavailable (Google returned an empty page) - this page was read with the built-in reader (less accurate, more yellow words); the app will try Google Lens again on the next page",
+        "fr": "Google Lens est temporairement indisponible (Google a renvoyé une page vide) - cette page a été lue avec le lecteur intégré (moins précis, plus de mots en jaune) ; l'application réessaiera Google Lens à la page suivante",
+    },
+    "ocr_lens_fb_missing": {
+        "vi": "Google Lens tạm không dùng được (bản cài thiếu thư viện Google Lens) - trang này đọc bằng bộ đọc trong máy (kém chính xác hơn, nhiều chữ vàng hơn); ứng dụng tự thử lại Google Lens ở trang sau",
+        "en": "Google Lens is temporarily unavailable (this installation is missing the Google Lens library) - this page was read with the built-in reader (less accurate, more yellow words); the app will try Google Lens again on the next page",
+        "fr": "Google Lens est temporairement indisponible (il manque la bibliothèque Google Lens dans cette installation) - cette page a été lue avec le lecteur intégré (moins précis, plus de mots en jaune) ; l'application réessaiera Google Lens à la page suivante",
+    },
+    "ocr_lens_fb_error": {
+        "vi": "Google Lens tạm không dùng được (lỗi không rõ) - trang này đọc bằng bộ đọc trong máy (kém chính xác hơn, nhiều chữ vàng hơn); ứng dụng tự thử lại Google Lens ở trang sau",
+        "en": "Google Lens is temporarily unavailable (unknown error) - this page was read with the built-in reader (less accurate, more yellow words); the app will try Google Lens again on the next page",
+        "fr": "Google Lens est temporairement indisponible (erreur inconnue) - cette page a été lue avec le lecteur intégré (moins précis, plus de mots en jaune) ; l'application réessaiera Google Lens à la page suivante",
+    },
+    "ocr_lens_paused": {
+        "vi": "Google Lens lỗi nhiều lần liền nên tạm nghỉ khoảng {m} phút - trang này đọc bằng bộ đọc trong máy (kém chính xác hơn, nhiều chữ vàng hơn); hết lúc nghỉ ứng dụng tự dùng lại Google Lens",
+        "en": "Google Lens failed several times in a row, so it is paused for about {m} minutes - this page was read with the built-in reader (less accurate, more yellow words); after the pause the app uses Google Lens again",
+        "fr": "Google Lens a échoué plusieurs fois de suite et est mis en pause environ {m} minutes - cette page a été lue avec le lecteur intégré (moins précis, plus de mots en jaune) ; après la pause l'application réutilise Google Lens",
+    },
+    "ocr_lens_why_blocked": {
+        "vi": 'Google tạm chặn hoặc đòi xác minh',
+        "en": 'Google is temporarily blocking or asking for verification',
+        "fr": 'Google bloque temporairement ou demande une vérification',
+    },
+    "ocr_lens_why_timeout": {
+        "vi": 'Google trả lời quá lâu',
+        "en": 'Google took too long to answer',
+        "fr": 'Google a mis trop de temps à répondre',
+    },
+    "ocr_lens_why_network": {
+        "vi": 'mất mạng',
+        "en": 'no network connection',
+        "fr": 'pas de connexion réseau',
+    },
+    "ocr_lens_why_bad_reply": {
+        "vi": 'Google trả về dữ liệu lạ',
+        "en": 'Google returned unexpected data',
+        "fr": 'Google a renvoyé des données inattendues',
+    },
+    "ocr_lens_why_empty": {
+        "vi": 'Google trả về trang trống',
+        "en": 'Google returned an empty page',
+        "fr": 'Google a renvoyé une page vide',
+    },
+    "ocr_lens_why_missing": {
+        "vi": 'bản cài thiếu thư viện Google Lens',
+        "en": 'this installation is missing the Google Lens library',
+        "fr": 'il manque la bibliothèque Google Lens dans cette installation',
+    },
+    "ocr_lens_why_error": {
+        "vi": 'lỗi không rõ',
+        "en": 'unknown error',
+        "fr": 'erreur inconnue',
+    },
+    "ocr_lens_why_paused": {
+        "vi": 'Google Lens lỗi nhiều lần liền, đang nghỉ một lúc',
+        "en": 'Google Lens failed several times in a row and is resting for a while',
+        "fr": 'Google Lens a échoué plusieurs fois de suite et fait une pause',
+    },
+    "ocr_lens_wait": {
+        "vi": 'Chế độ OCR «Chỉ Lens»: Google Lens chưa đọc được ({why}) - ĐANG CHỜ, tự đọc tiếp khi Google Lens dùng lại được (không dùng bộ đọc trong máy). Muốn đọc ngay bằng máy: đổi chế độ OCR trên thẻ chờ',
+        "en": 'OCR mode “Lens only”: Google Lens could not read yet ({why}) - WAITING, reading continues by itself as soon as Google Lens works again (the built-in reader is not used). To read now with the built-in reader, change the OCR mode on the waiting card',
+        "fr": 'Mode OCR « Lens uniquement » : Google Lens n’a pas encore pu lire ({why}) - EN ATTENTE, la lecture reprend d’elle-même dès que Google Lens fonctionne à nouveau (le lecteur intégré n’est pas utilisé). Pour lire tout de suite avec le lecteur intégré, changez le mode OCR sur la carte d’attente',
+    },
+    "ocr_lens_wait_perm": {
+        "vi": 'Chế độ OCR «Chỉ Lens»: Google Lens KHÔNG dùng được trong bản cài này ({why}) - lỗi này không tự hết, app ĐÃ TẠM DỪNG đọc trang (không tự thử lại). Chọn «Chỉ bộ đọc trong máy (offline)» hoặc «Tự động» rồi bấm «Tiếp tục» để đọc bằng bộ đọc trong máy; cài lại app để dùng lại Google Lens',
+        "en": 'OCR mode “Lens only”: Google Lens CANNOT be used in this installation ({why}) - this will not fix itself, the app has PAUSED reading (no automatic retries). Choose “Built-in reader only (offline)” or “Automatic” and press “Continue” to read with the built-in reader; reinstall the app to use Google Lens again',
+        "fr": 'Mode OCR « Lens uniquement » : Google Lens NE PEUT PAS être utilisé dans cette installation ({why}) - cela ne se réglera pas tout seul, l’application a MIS EN PAUSE la lecture (pas de nouvel essai automatique). Choisissez « Lecteur intégré uniquement (hors ligne) » ou « Automatique » puis appuyez sur « Continuer » pour lire avec le lecteur intégré ; réinstallez l’application pour réutiliser Google Lens',
+    },
+    "ocr_lens_wait_done": {
+        "vi": 'Google Lens dùng lại được - đã đọc tiếp bằng Google Lens',
+        "en": 'Google Lens works again - reading continued with Google Lens',
+        "fr": 'Google Lens fonctionne à nouveau - lecture poursuivie avec Google Lens',
+    },
+    "ocr_lens_wait_stopped": {
+        "vi": 'Đã dừng trong lúc chờ Google Lens - trang đang chờ chưa đọc; bấm «Tiếp tục dịch» để đọc tiếp',
+        "en": 'Stopped while waiting for Google Lens - the waiting page has not been read; press “Continue” to go on',
+        "fr": 'Arrêté pendant l’attente de Google Lens - la page en attente n’a pas été lue ; appuyez sur « Continuer » pour reprendre',
+    },
+    "ocr_lens_switched": {
+        "vi": 'Bạn đã đổi chế độ OCR trong lúc chờ Google Lens - trang này đọc bằng bộ đọc trong máy (kém chính xác hơn, nhiều chữ vàng hơn)',
+        "en": 'You changed the OCR mode while waiting for Google Lens - this page was read with the built-in reader (less accurate, more yellow words)',
+        "fr": 'Vous avez changé le mode OCR pendant l’attente de Google Lens - cette page a été lue avec le lecteur intégré (moins précis, plus de mots en jaune)',
+    },
+    "ocr_lens_auto_fb": {
+        "vi": 'Chế độ OCR «Tự động»: Google Lens tạm không dùng được ({why}) - trang này đọc bằng bộ đọc trong máy (kém chính xác hơn, nhiều chữ vàng hơn); khi Google Lens dùng lại được, ứng dụng tự đọc lại trang này bằng Google Lens và dịch lại chỗ thay đổi',
+        "en": 'OCR mode “Automatic”: Google Lens is temporarily unavailable ({why}) - this page was read with the built-in reader (less accurate, more yellow words); when Google Lens works again the app re-reads this page with Google Lens and re-translates what changed',
+        "fr": 'Mode OCR « Automatique » : Google Lens est temporairement indisponible ({why}) - cette page a été lue avec le lecteur intégré (moins précis, plus de mots en jaune) ; quand Google Lens fonctionnera à nouveau, l’application relira cette page avec Google Lens et retraduira ce qui a changé',
+    },
+    "ocr_lens_only_bad": {
+        "vi": 'Chế độ OCR «Chỉ Lens»: Google Lens không đọc được trang này ({why}, đã thử lại) - dùng bộ đọc trong máy và TÔ VÀNG toàn bộ {n} chữ của trang để bạn đối chiếu với ảnh gốc',
+        "en": 'OCR mode “Lens only”: Google Lens could not read this page ({why}, retried) - the built-in reader was used and ALL {n} words of the page are MARKED IN YELLOW for you to compare with the original image',
+        "fr": 'Mode OCR « Lens uniquement » : Google Lens n’a pas pu lire cette page ({why}, nouvel essai fait) - le lecteur intégré a été utilisé et les {n} mots de la page sont TOUS MARQUÉS EN JAUNE pour comparaison avec l’image d’origine',
+    },
+    "ocr_lens_script": {
+        "vi": 'Google Lens chưa được dùng cho chữ viết của trang này (chỉ chữ La-tinh đã được đo) - trang đọc bằng bộ đọc trong máy',
+        "en": 'Google Lens is not used for this page’s script yet (only Latin script has been measured) - the page was read with the built-in reader',
+        "fr": 'Google Lens n’est pas encore utilisé pour l’écriture de cette page (seule l’écriture latine a été mesurée) - la page a été lue avec le lecteur intégré',
+    },
+    "ocr_lens_pure": {
+        "vi": 'Trang này đọc bằng Google Lens: {f} chữ TÔ VÀNG vì bộ đọc trong máy đọc khác (chữ, số, liều, chữ Hy Lạp) - chữ giữ nguyên như Google Lens đọc, bạn đối chiếu với ảnh gốc',
+        "en": 'This page was read with Google Lens: {f} word(s) MARKED IN YELLOW because the built-in reader read it differently (word, number, dose, Greek letter) - the words are kept exactly as Google Lens read them; compare with the original image',
+        "fr": 'Cette page a été lue avec Google Lens : {f} mot(s) MARQUÉ(S) EN JAUNE car le lecteur intégré l’a lu différemment (mot, nombre, dose, lettre grecque) - les mots restent tels que Google Lens les a lus ; comparez avec l’image d’origine',
+    },
+    "ocr_lens_missed": {
+        "vi": '{n} dòng trên trang Google Lens không đọc được chữ nào - giữ nguyên ảnh gốc ở đó và TÔ VÀNG để bạn kiểm tra',
+        "en": '{n} line(s) on the page Google Lens could not read at all - the original image is kept there and MARKED IN YELLOW for you to check',
+        "fr": '{n} ligne(s) de la page n’ont pas du tout été lues par Google Lens - l’image d’origine y est gardée et MARQUÉE EN JAUNE pour vérification',
+    },
+    "ocr_lens_diff": {
+        "vi": "Trang này đọc bằng Google Lens: {n} chỗ Google Lens và bộ đọc trong máy đọc khác nhau, {l} dòng chỉ Google Lens đọc được - tất cả được TÔ VÀNG để bạn đối chiếu với ảnh gốc",
+        "en": "This page was read with Google Lens: {n} spot(s) where Google Lens and the built-in reader disagree and {l} line(s) only Google Lens could read - all are MARKED IN YELLOW for you to compare with the original image",
+        "fr": "Cette page a été lue avec Google Lens : {n} endroit(s) où Google Lens et le lecteur intégré diffèrent et {l} ligne(s) lue(s) seulement par Google Lens - tout est MARQUÉ EN JAUNE pour comparaison avec l'image d'origine",
+    },
+    "searchable_page": {
+        "vi": "Trang {p} (scan): ",
+        "en": "Page {p} (scan): ",
+        "fr": "Page {p} (scan) : ",
+    },
+    "searchable_has_text": {
+        "vi": "trang đã có lớp chữ sẵn - giữ nguyên, không thêm lớp chữ mới",
+        "en": "the page already has a text layer - kept as is, no new text layer added",
+        "fr": "la page a déjà une couche de texte - conservée telle quelle, aucune nouvelle couche ajoutée",
+    },
+    "searchable_ocr_fail": {
+        "vi": "đọc OCR trang này bị lỗi - trang giữ nguyên ảnh gốc, chưa tìm được chữ trên trang này",
+        "en": "OCR of this page failed - the page keeps its original image but its text is not searchable yet",
+        "fr": "l'OCR de cette page a échoué - la page garde son image d'origine mais son texte n'est pas encore cherchable",
+    },
+    "searchable_no_words": {
+        "vi": "không đọc được chữ nào - trang giữ nguyên ảnh gốc, chưa tìm được chữ",
+        "en": "no text could be read - the page keeps its original image, no searchable text",
+        "fr": "aucun texte lu - la page garde son image d'origine, pas de texte cherchable",
+    },
+    "searchable_yellow": {
+        "vi": "{n} chữ OCR chưa chắc (vẫn được chèn để tìm kiếm, cần đối chiếu ảnh): {s}",
+        "en": "{n} uncertain OCR word(s) (still added for search, check against the image): {s}",
+        "fr": "{n} mot(s) OCR incertain(s) (ajoutés pour la recherche, à vérifier sur l'image) : {s}",
+    },
+    "searchable_glyph_missing": {
+        "vi": "{n} chữ không có phông để chèn (không tìm được các chữ này): {s}",
+        "en": "{n} word(s) had no font to embed (these words are not searchable): {s}",
+        "fr": "{n} mot(s) sans police disponible (ces mots ne sont pas cherchables) : {s}",
+    },
+    "page_yellow_heavy": {
+        "vi": "Trang này có {p}% diện tích chữ tô vàng - nên đối chiếu kỹ trang này với bản gốc",
+        "en": "{p}% of this page's text area is highlighted in yellow - check the whole page carefully against the original",
+        "fr": "{p} % de la zone de texte de cette page est surlignée en jaune - vérifiez attentivement toute la page avec l'original",
+    },
+    "doc_font_shrink": {
+        "vi": "Cỡ chữ bản dịch: nhỏ nhất {mn} pt, phổ biến {md} pt (bản gốc {sm} pt) - {n} dòng phải thu nhỏ dưới một nửa cỡ gốc để vừa khung; chữ vẫn đủ, không phải lỗi",
+        "en": "Translated font size: smallest {mn} pt, typical {md} pt (original {sm} pt) - {n} line(s) had to shrink below half the original size to fit their frame; the text is complete, this is not an error",
+        "fr": "Taille du texte traduit : minimum {mn} pt, courante {md} pt (original {sm} pt) - {n} ligne(s) réduite(s) sous la moitié de la taille d'origine pour tenir dans leur cadre ; le texte est complet, ce n'est pas une erreur",
+    },
+    "page_tiny_text": {
+        "vi": "{n} dòng chữ dịch phải thu nhỏ dưới 2 pt để vừa khung (vd. {t}) - chữ vẫn đủ, phóng to để đọc",
+        "en": "{n} translated line(s) had to shrink below 2 pt to fit their frame (e.g. {t}) - the text is complete, zoom in to read",
+        "fr": "{n} ligne(s) traduite(s) réduite(s) sous 2 pt pour tenir dans leur cadre (ex. {t}) - le texte est complet, zoomez pour lire",
+    },
     "ocr_page_budget": {
         "vi": "Trang này đọc OCR quá {s} giây - đã dừng {n} lượt đọc lại/kiểm tra thêm để không bị treo; chữ đã đọc vẫn dịch, cả trang được ĐÁNH DẤU VÀNG để bạn đối chiếu với ảnh gốc",
         "en": "OCR of this page took over {s} seconds - {n} extra re-read/check pass(es) were stopped so it would not hang; the text already read is still translated, and the whole page is MARKED IN YELLOW for you to compare with the original image",
@@ -929,6 +1109,32 @@ TEMPLATES = {
         "en": "Bookmarks: could not write {n} item(s) into the translation - the translation is still delivered, only without bookmarks",
         "fr": "Signets : impossible d'écrire {n} élément(s) dans la traduction - la traduction est livrée, sans signets",
     },
+    # ---- PMT-8/PMT-9 (1.6.8): lop chu an/trung, ky tu goc khong giai ma duoc
+    "pmt8_hidden_layer": {
+        "vi": "Trang scan có sẵn lớp chữ OCR ẩn cũ - app không dùng lớp đó mà tự đọc lại trang",
+        "en": "Scanned page with an old hidden OCR text layer - the app ignored that layer and read the page itself",
+        "fr": "Page numérisée avec une ancienne couche OCR cachée - l'application l'a ignorée et a relu la page elle-même",
+    },
+    "pmt8_dup_dropped": {
+        "vi": "Bỏ {n} đoạn chữ ẩn/trắng trùng chữ và trùng chỗ với chữ thật (tránh dịch và vẽ 2 lần)",
+        "en": "Dropped {n} hidden/white text copies duplicating visible text at the same place (avoids translating and drawing twice)",
+        "fr": "{n} copies de texte cachées/blanches identiques au texte visible au même endroit supprimées (évite une double traduction)",
+    },
+    "pmt2_src_damaged": {
+        "vi": "Trang gốc hỏng một phần (PDF gốc bị lỗi: {why}) - có thể thiếu chữ so với bản in, trang này KHÔNG tính là đã dịch đủ; hãy so với bản gốc",
+        "en": "Source page partly damaged (broken source PDF: {why}) - text may be missing compared with the printed page; this page is NOT counted as fully translated; compare with the original",
+        "fr": "Page source partiellement endommagée (PDF source défectueux : {why}) - du texte peut manquer ; cette page n'est PAS comptée comme entièrement traduite ; comparez avec l'original",
+    },
+    "pmt9_undecodable": {
+        "vi": "{n} đoạn có ký tự gốc không giải mã được (phông thiếu bảng mã) - đã tô vàng, hãy so với bản gốc",
+        "en": "{n} passages contain source characters that cannot be decoded (font without encoding table) - highlighted yellow, compare with the original",
+        "fr": "{n} passages contiennent des caractères source indéchiffrables (police sans table d'encodage) - surlignés en jaune, comparez avec l'original",
+    },
+    "nc_reread": {
+        "vi": "{n} đoạn phông hỏng đã được đọc lại bằng OCR từ hình trang và dịch theo chữ đọc được - vẫn tô vàng, hãy so với bản gốc",
+        "en": "{n} passages with a broken font were re-read by OCR from the page image and translated from the text read - still highlighted yellow, compare with the original",
+        "fr": "{n} passages à police défectueuse ont été relus par OCR sur l'image de la page et traduits d'après le texte lu - toujours surlignés en jaune, comparez avec l'original",
+    },
 }
 # HARDEN (v1.6.7): mau G3-G6 o app/harden_msgs.py (file rieng, tranh dung file).
 from .harden_msgs import HARDEN_TEMPLATES as _HARDEN_T  # noqa: E402
@@ -1062,6 +1268,8 @@ ERROR_TITLES = {
     "E-APP-01": ("Unexpected error in the translation run", "Erreur inattendue pendant la traduction"),
     "E-APP-02": ("Unexpected error in a background task", "Erreur inattendue dans une tâche de fond"),
     "E-APP-03": ("Unexpected error in the user interface", "Erreur inattendue dans l'interface"),
+    "E-APP-04": ("The window stopped responding - stack saved for the error report",
+                 "La fenêtre ne répondait plus - pile enregistrée pour le rapport d'erreur"),
 }
 
 _LANGS = ("vi", "en", "fr")
@@ -1236,3 +1444,230 @@ def for_user(text, lang):
     if not isinstance(text, str):
         return text
     return strip_tech(render(text, lang if lang in _LANGS else "vi", user=True))
+
+
+# PREP-3 (1.6.8): KS-6 bieu mau XFA / AcroForm (khoi rieng o cuoi file - tranh dung cho sua cua agent khac)
+TEMPLATES.update({
+    "ks6_xfa": {
+        "vi": "PDF dạng biểu mẫu động (XFA) - nội dung thật nằm trong biểu mẫu, không nằm trong trang; các trang chỉ có câu giữ chỗ KHÔNG tính là đã dịch",
+        "en": "Dynamic form PDF (XFA) - the real content is inside the form, not on the pages; pages that only show a placeholder are NOT counted as translated",
+        "fr": "PDF à formulaire dynamique (XFA) - le contenu réel est dans le formulaire, pas sur les pages ; les pages qui n'affichent qu'un texte d'attente ne sont PAS comptées comme traduites",
+    },
+    "ks6_form_values": {
+        "vi": "{n} ô biểu mẫu (AcroForm) có chữ chưa dịch (giữ nguyên bản gốc, đã tô vàng): {s}",
+        "en": "{n} form field(s) (AcroForm) contain untranslated text (kept original, highlighted yellow): {s}",
+        "fr": "{n} champ(s) de formulaire (AcroForm) contiennent du texte non traduit (original conservé, surligné en jaune) : {s}",
+    },
+    "g2_internal_errors": {
+        "vi": "App gặp {n} lỗi nhỏ bên trong và đã xử lý an toàn (giữ cách làm cũ ở chỗ đó) - trang: {p}; chi tiết trong nhật ký",
+        "en": "The app hit {n} small internal error(s) and handled them safely (kept the old behaviour there) - pages: {p}; details in the log",
+        "fr": "L'application a rencontré {n} petite(s) erreur(s) interne(s), traitée(s) sans risque (ancien comportement conservé) - pages : {p} ; détails dans le journal",
+    },
+})
+# PREP-4 (1.6.8): KS-7 chu trong bang khong vao o nao (khoi rieng cuoi file)
+TEMPLATES.update({
+    "ks7_table_orphan": {
+        "vi": "chữ trong bảng không xếp được vào ô - giữ nguyên gốc, đã tô vàng: {t}",
+        "en": "text inside a table could not be placed in any cell - original kept, highlighted yellow: {t}",
+        "fr": "du texte du tableau n'a pu être placé dans aucune cellule - original conservé, surligné en jaune : {t}",
+    },
+    "inv07_dup": {
+        "vi": "{n} đoạn dịch bị vẽ lặp trên trang - đã tô vàng các chỗ lặp, hãy xem lại trang này",
+        "en": "{n} translated paragraph(s) drawn more than once on the page - repeats highlighted yellow, please check this page",
+        "fr": "{n} paragraphe(s) traduit(s) dessiné(s) plusieurs fois sur la page - répétitions surlignées en jaune, vérifiez cette page",
+    },
+})
+_COMPILED = None
+
+
+# PREP-6 (1.6.8): 10 canh bao toi nguoi dung chua co ban en/fr (co tu 1.6.7, test_warn_static bat) + loi OCR khong dau.
+TEMPLATES.update({
+    "p6_symbol_kept": {
+        "vi": "Giữ nguyên đoạn có ký hiệu Symbol '{t}...' (bản dịch không giữ đúng ký hiệu)",
+        "en": "Kept the paragraph with Symbol characters '{t}...' unchanged (the translation did not keep the symbols)",
+        "fr": "Paragraphe avec symboles Symbol '{t}...' conservé tel quel (la traduction ne gardait pas les symboles)",
+    },
+    "p6_xlsx_flag_fail": {
+        "vi": "Không tô vàng được các ô cần xem lại trong file Excel ({e}) - xem danh sách trong báo cáo",
+        "vi_user": "Không tô vàng được các ô cần xem lại trong file Excel - xem danh sách trong báo cáo",
+        "en": "Could not highlight the cells to review in the Excel file - see the list in the report",
+        "fr": "Impossible de surligner les cellules à vérifier dans le fichier Excel - voir la liste dans le rapport",
+    },
+    "p6_flag_fail_one": {
+        "vi": "không tô vàng được 1 chỗ cần xem lại ({w}) - hãy kiểm tra trang này bằng mắt",
+        "en": "could not highlight 1 spot to review ({w}) - please check this page by eye",
+        "fr": "impossible de surligner 1 endroit à vérifier ({w}) - vérifiez cette page à l'œil",
+    },
+    "p6_inv_lines": {
+        "vi": "{n} dòng chữ gốc còn nguyên chưa dịch - đã tô vàng để bạn xem lại",
+        "en": "{n} original lines are still untranslated - highlighted in yellow for you to review",
+        "fr": "{n} lignes d'origine restent non traduites - surlignées en jaune pour vérification",
+    },
+    "p6_stack_merge_fail": {
+        "vi": "gộp nhãn xếp chồng lỗi ({e}) - giữ nguyên các khối, kiểm tra lại trang này",
+        "vi_user": "gộp nhãn xếp chồng lỗi - giữ nguyên các khối, kiểm tra lại trang này",
+        "en": "merging stacked labels failed - blocks kept as they are, please check this page",
+        "fr": "échec de la fusion des étiquettes empilées - blocs conservés, vérifiez cette page",
+    },
+    "p6_toc_split_fail": {
+        "vi": "tách mảnh mục lục/index lỗi ({e}) - giữ nguyên các khối, kiểm tra lại trang này",
+        "vi_user": "tách mảnh mục lục/index lỗi - giữ nguyên các khối, kiểm tra lại trang này",
+        "en": "splitting table-of-contents/index pieces failed - blocks kept as they are, please check this page",
+        "fr": "échec du découpage sommaire/index - blocs conservés, vérifiez cette page",
+    },
+    "p6_scan_cell_nofit": {
+        "vi": "ô bảng {r} ({k} dòng) bản dịch không vừa ô ({c}) - giữ NGUYÊN CẢ Ô gốc, tô vàng để xem lại",
+        "en": "table cell {r} ({k} lines): the translation does not fit the cell ({c}) - the WHOLE original cell is kept, highlighted in yellow for review",
+        "fr": "cellule {r} ({k} lignes) : la traduction ne tient pas dans la cellule ({c}) - TOUTE la cellule d'origine est conservée, surlignée en jaune",
+    },
+    "p6_xcol_join_fail": {
+        "vi": "nối mảnh câu qua cột lỗi ({e}) - giữ nguyên các khối, kiểm tra lại trang này",
+        "vi_user": "nối mảnh câu qua cột lỗi - giữ nguyên các khối, kiểm tra lại trang này",
+        "en": "joining a sentence split across columns failed - blocks kept as they are, please check this page",
+        "fr": "échec de la jonction d'une phrase coupée entre colonnes - blocs conservés, vérifiez cette page",
+    },
+    "p6_kept_real_words": {
+        "vi": "đoạn giữ nguyên gốc (chưa dịch, có từ thật): {r} - {t}",
+        "en": "paragraph kept in the original (untranslated, contains real words): {r} - {t}",
+        "fr": "paragraphe conservé dans l'original (non traduit, contient de vrais mots) : {r} - {t}",
+    },
+    "p6_ocr_budget": {
+        "vi": "het ngan sach thoi gian OCR trang",
+        "vi_user": "Hết thời gian dành cho OCR trang này",
+        "en": "The OCR time budget for this page ran out",
+        "fr": "Le temps alloué à l'OCR de cette page est épuisé",
+    },
+})
+_COMPILED = None  # bien dich lai mau khi dung lan sau
+
+
+# PREP-6 (1.6.8) N-A: chu trong anh Word/Excel khong ve lai duoc (ve len anh mac dinh TAT)
+TEMPLATES.update({
+    "p6_pic_kept": {
+        "vi": "Chữ trong ảnh {n} không vẽ lại được - giữ ảnh gốc, bản dịch: {t}",
+        "en": "Text in picture {n} could not be redrawn - original picture kept, translation: {t}",
+        "fr": "Le texte de l'image {n} n'a pas pu être redessiné - image d'origine conservée, traduction : {t}",
+    },
+})
+_COMPILED = None
+
+
+# PICON (1.6.8, user 2026-12-04 07:42/07:46): chu trong anh LUON dich (Word/Excel/PowerPoint/PDF) - truong hop giu anh
+TEMPLATES.update({
+    "pc_pic_untranslated": {
+        "vi": "Chữ trong ảnh {n} chưa dịch được - giữ ảnh gốc, tô vàng; chữ gốc: {t}",
+        "en": "Text in picture {n} could not be translated - original picture kept, highlighted yellow; original text: {t}",
+        "fr": "Le texte de l'image {n} n'a pas pu être traduit - image d'origine conservée, surlignée en jaune ; texte d'origine : {t}",
+    },
+    "pc_pic_note": {
+        "vi": "Chữ trong ảnh {n} không vẽ lại được và không còn chỗ trống quanh ảnh trên trang chiếu {s} - giữ ảnh gốc, bản dịch ghi vào phần ghi chú của trang chiếu: {t}",
+        "en": "Text in picture {n} could not be redrawn and there is no free space around it on slide {s} - original picture kept, translation written into the slide notes: {t}",
+        "fr": "Le texte de l'image {n} n'a pas pu être redessiné et il n'y a pas de place libre autour sur la diapositive {s} - image d'origine conservée, traduction écrite dans les notes de la diapositive : {t}",
+    },
+    "pc_pic_note_shared": {
+        "vi": "Chữ trong ảnh {n} không vẽ lại được và không còn chỗ trống quanh ảnh - ảnh dùng chung cho nhiều trang chiếu: giữ ảnh gốc, bản dịch ghi MỘT lần vào phần ghi chú của trang chiếu {f} (ảnh cũng có ở trang chiếu {s}): {t}",
+        "en": "Text in picture {n} could not be redrawn and there is no free space around it - the picture is shared by several slides: original picture kept, translation written ONCE into the notes of slide {f} (the picture also appears on slide {s}): {t}",
+        "fr": "Le texte de l'image {n} n'a pas pu être redessiné et il n'y a pas de place libre autour - l'image est partagée par plusieurs diapositives : image d'origine conservée, traduction écrite UNE fois dans les notes de la diapositive {f} (l'image figure aussi sur la diapositive {s}) : {t}",
+    },
+    "pc_pic_yellow_out": {
+        "vi": "Ảnh {n}: đã vẽ bản dịch lên ảnh; chỗ cần xem lại nằm trên nét hình nên KHÔNG tô vàng lên hình - ghi bên ngoài ảnh (tô vàng): {t}",
+        "en": "Picture {n}: translation drawn on the picture; the spot to review lies on the drawing, so it is NOT highlighted on the picture - written outside the picture (yellow): {t}",
+        "fr": "Image {n} : traduction dessinée sur l'image ; le point à vérifier se trouve sur le dessin, il n'est donc PAS surligné sur l'image - écrit à l'extérieur de l'image (jaune) : {t}",
+    },
+    "pc_pic_note_also": {
+        "vi": "(ảnh này cũng có ở trang chiếu {s})",
+        "en": "(this picture also appears on slide {s})",
+        "fr": "(cette image figure aussi sur la diapositive {s})",
+    },
+    "pc_pic_layout": {
+        "vi": "Chữ trong ảnh {n} (ảnh nằm trên bố cục/trang cái PowerPoint, lặp ở nhiều trang chiếu) không vẽ lại được - giữ ảnh gốc, bản dịch: {t}",
+        "en": "Text in picture {n} (picture on a PowerPoint layout/master, repeated on many slides) could not be redrawn - original picture kept, translation: {t}",
+        "fr": "Le texte de l'image {n} (image d'une disposition/d'un masque PowerPoint, répétée sur plusieurs diapositives) n'a pas pu être redessiné - image d'origine conservée, traduction : {t}",
+    },
+    "pc_pic_err": {
+        "vi": "Không xử lý được chữ trong ảnh của file này - mọi ảnh giữ nguyên gốc, chữ trong ảnh CHƯA được dịch, cần xem lại bằng tay.",
+        "en": "Text inside the pictures of this file could not be processed - all pictures kept as original, text in pictures NOT translated, please review by hand.",
+        "fr": "Le texte des images de ce fichier n'a pas pu être traité - toutes les images conservées d'origine, texte des images NON traduit, à vérifier à la main.",
+    },
+    "pc_pic_xlsx": {
+        "vi": "Chữ trong ảnh {n} không vẽ lại được - giữ ảnh gốc, bản dịch ghi ở trang tính mới \"{s}\" (tô vàng): {t}",
+        "en": "Text in picture {n} could not be redrawn - original picture kept, translation written on the new sheet \"{s}\" (highlighted yellow): {t}",
+        "fr": "Le texte de l'image {n} n'a pas pu être redessiné - image d'origine conservée, traduction écrite sur la nouvelle feuille \"{s}\" (surlignée en jaune) : {t}",
+    },
+    "pc_pic_untranslated_pdf": {
+        "vi": "chữ trong hình chưa dịch được - giữ hình gốc, khung vàng; chữ gốc: {t}",
+        "en": "text inside a picture could not be translated - original picture kept, yellow frame; original text: {t}",
+        "fr": "le texte d'une image n'a pas pu être traduit - image d'origine conservée, cadre jaune ; texte d'origine : {t}",
+    },
+})
+_COMPILED = None
+
+
+# PREP-7 (1.6.8) N-B: chu trong hinh raster cua PDF so (ve len hinh mac dinh TAT)
+TEMPLATES.update({
+    "p7_pic_redrawn": {
+        "vi": "Đã vẽ bản dịch lên {n} hình (chữ trong hình); {y} dòng nghi ngờ tô vàng",
+        "en": "Translation drawn onto {n} picture(s) (text inside pictures); {y} doubtful line(s) highlighted yellow",
+        "fr": "Traduction dessinée sur {n} image(s) (texte dans les images) ; {y} ligne(s) douteuse(s) surlignée(s) en jaune",
+    },
+    "p7_pic_kept_pdf": {
+        "vi": "chữ trong hình không vẽ lại được an toàn - giữ hình gốc, khung vàng; bản dịch trong ghi chú: {t}",
+        "en": "text inside a picture could not be redrawn safely - original picture kept, yellow frame; translation in the note: {t}",
+        "fr": "le texte d'une image n'a pas pu être redessiné sans risque - image d'origine conservée, cadre jaune ; traduction dans la note : {t}",
+    },
+})
+_COMPILED = None
+
+# PICLENS (1.6.8, user 2026-12-04 08:47 "Đồng ý, cho Lens đọc cả hình trong file"): Google Lens doc chu TRONG ANH
+TEMPLATES.update({
+    "pc_pic_lens_fb_blocked": {
+        "vi": "Google Lens tạm không dùng được (Google tạm chặn hoặc đòi xác minh) khi đọc chữ trong {k} ảnh - các ảnh đó đọc bằng bộ đọc trong máy (kém chính xác hơn, nhiều chữ vàng hơn)",
+        "en": "Google Lens was temporarily unavailable (Google is temporarily blocking or asking for verification) while reading the text in {k} picture(s) - those pictures were read with the built-in reader (less accurate, more yellow words)",
+        "fr": "Google Lens était temporairement indisponible (Google bloque temporairement ou demande une vérification) pour lire le texte de {k} image(s) - ces images ont été lues avec le lecteur intégré (moins précis, plus de mots en jaune)",
+    },
+    "pc_pic_lens_fb_timeout": {
+        "vi": "Google Lens tạm không dùng được (Google trả lời quá lâu) khi đọc chữ trong {k} ảnh - các ảnh đó đọc bằng bộ đọc trong máy (kém chính xác hơn, nhiều chữ vàng hơn)",
+        "en": "Google Lens was temporarily unavailable (Google took too long to answer) while reading the text in {k} picture(s) - those pictures were read with the built-in reader (less accurate, more yellow words)",
+        "fr": "Google Lens était temporairement indisponible (Google a mis trop de temps à répondre) pour lire le texte de {k} image(s) - ces images ont été lues avec le lecteur intégré (moins précis, plus de mots en jaune)",
+    },
+    "pc_pic_lens_fb_network": {
+        "vi": "Google Lens tạm không dùng được (mất mạng) khi đọc chữ trong {k} ảnh - các ảnh đó đọc bằng bộ đọc trong máy (kém chính xác hơn, nhiều chữ vàng hơn)",
+        "en": "Google Lens was temporarily unavailable (no network connection) while reading the text in {k} picture(s) - those pictures were read with the built-in reader (less accurate, more yellow words)",
+        "fr": "Google Lens était temporairement indisponible (pas de connexion réseau) pour lire le texte de {k} image(s) - ces images ont été lues avec le lecteur intégré (moins précis, plus de mots en jaune)",
+    },
+    "pc_pic_lens_fb_bad_reply": {
+        "vi": "Google Lens tạm không dùng được (Google trả về dữ liệu lạ) khi đọc chữ trong {k} ảnh - các ảnh đó đọc bằng bộ đọc trong máy (kém chính xác hơn, nhiều chữ vàng hơn)",
+        "en": "Google Lens was temporarily unavailable (Google returned unexpected data) while reading the text in {k} picture(s) - those pictures were read with the built-in reader (less accurate, more yellow words)",
+        "fr": "Google Lens était temporairement indisponible (Google a renvoyé des données inattendues) pour lire le texte de {k} image(s) - ces images ont été lues avec le lecteur intégré (moins précis, plus de mots en jaune)",
+    },
+    "pc_pic_lens_fb_missing": {
+        "vi": "Google Lens tạm không dùng được (bản cài thiếu thư viện Google Lens) khi đọc chữ trong {k} ảnh - các ảnh đó đọc bằng bộ đọc trong máy (kém chính xác hơn, nhiều chữ vàng hơn)",
+        "en": "Google Lens was temporarily unavailable (this installation is missing the Google Lens library) while reading the text in {k} picture(s) - those pictures were read with the built-in reader (less accurate, more yellow words)",
+        "fr": "Google Lens était temporairement indisponible (il manque la bibliothèque Google Lens dans cette installation) pour lire le texte de {k} image(s) - ces images ont été lues avec le lecteur intégré (moins précis, plus de mots en jaune)",
+    },
+    "pc_pic_lens_fb_paused": {
+        "vi": "Google Lens tạm không dùng được (Google Lens lỗi nhiều lần liền nên đang tạm nghỉ) khi đọc chữ trong {k} ảnh - các ảnh đó đọc bằng bộ đọc trong máy (kém chính xác hơn, nhiều chữ vàng hơn)",
+        "en": "Google Lens was temporarily unavailable (Google Lens failed several times in a row and is paused) while reading the text in {k} picture(s) - those pictures were read with the built-in reader (less accurate, more yellow words)",
+        "fr": "Google Lens était temporairement indisponible (Google Lens a échoué plusieurs fois de suite et est en pause) pour lire le texte de {k} image(s) - ces images ont été lues avec le lecteur intégré (moins précis, plus de mots en jaune)",
+    },
+    "pc_pic_lens_fb_error": {
+        "vi": "Google Lens tạm không dùng được (lỗi không rõ) khi đọc chữ trong {k} ảnh - các ảnh đó đọc bằng bộ đọc trong máy (kém chính xác hơn, nhiều chữ vàng hơn)",
+        "en": "Google Lens was temporarily unavailable (unknown error) while reading the text in {k} picture(s) - those pictures were read with the built-in reader (less accurate, more yellow words)",
+        "fr": "Google Lens était temporairement indisponible (erreur inconnue) pour lire le texte de {k} image(s) - ces images ont été lues avec le lecteur intégré (moins précis, plus de mots en jaune)",
+    },
+    "pc_pic_lens_diff": {
+        "vi": "Chữ trong ảnh đọc bằng Google Lens: {n} chữ trong {k} ảnh được TÔ VÀNG vì bộ đọc trong máy đọc khác (chữ, số, liều, chữ Hy Lạp) - chữ giữ nguyên như Google Lens đọc, bạn đối chiếu với ảnh gốc",
+        "en": "Text in pictures was read with Google Lens: {n} word(s) in {k} picture(s) are MARKED IN YELLOW because the built-in reader read it differently (word, number, dose, Greek letter) - the words are kept exactly as Google Lens read them; compare with the original picture",
+        "fr": "Le texte des images a été lu avec Google Lens : {n} mot(s) dans {k} image(s) sont MARQUÉS EN JAUNE car le lecteur intégré l’a lu différemment (mot, nombre, dose, lettre grecque) - les mots restent tels que Google Lens les a lus ; comparez avec l’image d’origine",
+    },
+    "pc_pic_lens_missed": {
+        "vi": "Chữ trong ảnh đọc bằng Google Lens: {n} dòng chữ trong {k} ảnh Google Lens không đọc được - giữ nguyên chữ gốc trong ảnh và TÔ VÀNG để bạn kiểm tra (không dịch)",
+        "en": "Text in pictures was read with Google Lens: {n} line(s) of text in {k} picture(s) could not be read by Google Lens - the original text is kept in the picture and MARKED IN YELLOW for you to check (not translated)",
+        "fr": "Le texte des images a été lu avec Google Lens : {n} ligne(s) de texte dans {k} image(s) n’ont pas pu être lues par Google Lens - le texte d’origine est gardé dans l’image et MARQUÉ EN JAUNE pour vérification (non traduit)",
+    },
+    "pc_pic_lens_pending": {
+        "vi": "Chế độ OCR «Tự động»: chữ trong {k} ảnh đọc bằng bộ đọc trong máy vì Google Lens tạm không dùng được - khi Google Lens dùng lại được, ứng dụng tự đọc lại các ảnh này bằng Google Lens và dịch lại chỗ thay đổi",
+        "en": "OCR mode “Automatic”: text in {k} picture(s) was read with the built-in reader because Google Lens was temporarily unavailable - when Google Lens works again the app re-reads these pictures with Google Lens and re-translates what changed",
+        "fr": "Mode OCR « Automatique » : le texte de {k} image(s) a été lu avec le lecteur intégré car Google Lens était temporairement indisponible - quand Google Lens fonctionnera à nouveau, l’application relira ces images avec Google Lens et retraduira ce qui a changé",
+    },
+})

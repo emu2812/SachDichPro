@@ -345,7 +345,7 @@ def _scan_tiled(sp):
         return False
 
 
-def _dnh_extra_checks(sp, dp, pno, errors, prot_rects=None, all_found=False):
+def _dnh_extra_checks(sp, dp, pno, errors, prot_rects=None, all_found=False, redrawn=None):
     """FIXP: kiem tra them de chot 'do no harm' (khong raise):
     E-TOFU (ky tu ve bang o vuong .notdef MOI so voi goc), E-IMAGE-DAMAGED (anh
     khong phu ca trang bi doi pixel NGOAI khung chu goc = chu dich / nen trang de
@@ -391,6 +391,9 @@ def _dnh_extra_checks(sp, dp, pno, errors, prot_rects=None, all_found=False):
                    and abs(r.y1 - q.y1) < 0.5 for q in seen):
                 continue
             seen.append(r)
+            if any(abs(r.x0 - q[0]) < 1 and abs(r.y0 - q[1]) < 1 and abs(r.x1 - q[2]) < 1 and abs(r.y1 - q[3]) < 1
+                   for q in redrawn or ()):
+                continue  # N-B (1.6.8 PREP-7): hinh app CO Y ve ban dich len (picture_text_redraw) - khong phai hong
             if masks is None:
                 masks = _src_text_masks(sp)
             n, where = _changed_px(sp, dp, r, masks, where=True)
@@ -422,7 +425,7 @@ def _dnh_extra_checks(sp, dp, pno, errors, prot_rects=None, all_found=False):
         pass
 
 
-def audit_page(sp, dp, pno, patches_by_page=None, stats=None, prot_rects=None, all_overlaps=False):
+def audit_page(sp, dp, pno, patches_by_page=None, stats=None, prot_rects=None, all_overlaps=False, redrawn=None):
     """Kiem tra 1 trang dich dp so voi trang goc sp (pno 0-based). Tra ve
     (errors, warnings) - dung chung cho audit_layout_pdf (ca file) va chot
     giu-nguyen-ban-goc tung trang (FIXP, pdf_translate._dnh_page_gate).
@@ -697,11 +700,11 @@ def audit_page(sp, dp, pno, patches_by_page=None, stats=None, prot_rects=None, a
                     "rects": [tuple(bbox)],
                 }
             )
-    _dnh_extra_checks(sp, dp, pno, errors, prot_rects, all_found=all_overlaps)
+    _dnh_extra_checks(sp, dp, pno, errors, prot_rects, all_found=all_overlaps, redrawn=redrawn)
     return errors, warnings
 
 
-def audit_layout_pdf(src_path, dst_path, patches_by_page=None):
+def audit_layout_pdf(src_path, dst_path, patches_by_page=None, redrawn_by_page=None):
     """Kiem tra file dich (dst) so voi file goc (src).
     Khong raise - tra ve bao cao de nguoi goi quyet dinh (gate fail
     thi van luu file nhung bao ro, theo triet ly 'partial' cua VI)."""
@@ -731,7 +734,8 @@ def audit_layout_pdf(src_path, dst_path, patches_by_page=None):
                 }
             )
         for pno in range(min(len(src), len(dst))):
-            _e, _w = audit_page(src[pno], dst[pno], pno, patches_by_page, stats)
+            _e, _w = audit_page(src[pno], dst[pno], pno, patches_by_page, stats,
+                                redrawn=(redrawn_by_page or {}).get(str(pno + 1)))
             errors.extend(_e)
             warnings.extend(_w)
         return {"ok": not errors, "errors": errors, "warnings": warnings, "stats": stats}

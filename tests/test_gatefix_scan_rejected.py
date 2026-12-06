@@ -130,7 +130,7 @@ try:
 except Exception as e1:  # noqa: BLE001
     check("G7 is_online_rejection doc qua chuoi __cause__", T.is_online_rejection(e1))
 
-# ---- H: cong PC that G1 (Google that, sach A tr.177 chu thich hinh 5.19 + 2 doan; sach B
+# ---- H: cong PC that G1 (Google that, Roitt tr.177 chu thich hinh 5.19 + 2 doan; Chapel
 # tr.130): 4 khoi giu goc CA KHOI vi E-PLACE-01 GIA: (a) "peptides" -> Google "các peptide"
 # = them 1 lan nhac gia tri bao ve "peptide" (khong mat gi); (b) tu ghep ngat dong
 # "peptide- containing" -> noi gach "peptidecontaining" lam mat lan nhac goc.

@@ -15,6 +15,9 @@ Fixture TỰ DỰNG bằng fitz (không dùng trang sách của user). Gọi tra
 THẬT với cài đặt mặc định + bộ dịch giả giữ nguyên số (đổi nguyên âm thường thành có dấu).
 Chạy: python tests/test_fixs_blocks.py  -> "PASSED n/m"
 """
+import os as _os_g, sys as _sys_g  # V168-NEXT-2: chan mo cua so ngoai
+_sys_g.path.insert(0, _os_g.path.dirname(_os_g.path.abspath(__file__)))
+import _no_open  # noqa: E402,F401
 import os
 import re
 import sys

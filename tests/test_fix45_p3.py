@@ -172,7 +172,9 @@ lines = [
 ]
 g = ocr_prose_groups(lines)
 check("P1 gop 2 doan dung ranh gioi (dong ngan = het doan)", g == [[0, 1, 2], [3, 4]], g)
-check("P2 noi gach cuoi dong", _join_prose(["treat-", "ment is"]) == "treatment is")
+# PMT-10 (1.6.8): scan chi noi khi chinh trang/doan co dang lien (luat b), khong doan chu
+check("P2 noi gach cuoi dong", _join_prose(["treatment first;", "treat-", "ment is"]) == "treatment first; treatment is")
+check("P2b khong bang chung -> giu gach", _join_prose(["treat-", "ment is"]) == "treat-ment is")
 f = make_font(resolve_font("vi", False))
 out = _wrap_into_lines(f, "một hai ba bốn năm sáu bảy tám", [100, 100, 100], 10)
 check("P3 rai chu vao dung so dong", out is not None and len(out) == 3 and " ".join(x for x in out if x).split() == "một hai ba bốn năm sáu bảy tám".split(), out)
