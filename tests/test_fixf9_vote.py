@@ -13,6 +13,9 @@ trong 58.7-73.8 nen chon 70. (ROOTCAUSE-2 dem GT: 9 R2W / 38 W2R / 79 thay
 doi - nhan cua ho khat khe hon; bang nay dung nhan doc lap, xem REPORT.md.)
 Chay: OMP_THREAD_LIMIT=1 python tests/test_fixf9_vote.py (exit 0 = pass)
 """
+import os as _os_g, sys as _sys_g  # V168-NEXT-2: chan mo cua so ngoai
+_sys_g.path.insert(0, _os_g.path.dirname(_os_g.path.abspath(__file__)))
+import _no_open  # noqa: E402,F401
 import os
 import sys
 

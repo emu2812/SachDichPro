@@ -40,6 +40,11 @@ import sys
 
 os.environ["SACHDICH_NO_BROWSER"] = "1"
 
+# V168-NEXT-2: test KHONG BAO GIO mo cua so/chuong trinh ngoai (FineReader, Chrome...)
+if os.path.dirname(os.path.abspath(__file__)) not in sys.path:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _no_open  # noqa: E402,F401
+
 HITS = []
 _state = {"allow": False}
 

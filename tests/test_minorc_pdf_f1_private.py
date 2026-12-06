@@ -1,6 +1,6 @@
 """MINORFIX-C F1 (PRIVATE - sach cua user, chi chay khi co private_golden/minorc_f1/, KHONG dua len repo cong khai).
 
-Cau tra loi THAT cua Google (PC user 2026-11-30, run A3_try5/A3_try6/A4/B5, sach A tr.545 doan alemtuzumab)
+Cau tra loi THAT cua Google (PC user 2026-11-30, run A3_try5/A3_try6/A4/B5, Roitt tr.545 doan alemtuzumab)
 da bi kiem tra (d) loai nham E-PLACE-01. Moi ban ghi: doan goc (text xuat bo cuc CU, "alemtu- zumab"),
 ban gui, ban Google tra ve, slot. Ham THAT:
  - Translator._validate_translation(ban that) -> khong loai; ban that bo 1 lan "alemtuzumab" -> VAN loai;

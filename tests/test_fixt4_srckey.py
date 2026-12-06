@@ -1,4 +1,4 @@
-"""FIXT-4 (real Google 2026-11-30, sach A med5 xuat file): o bang / nhan hinh ngan
+"""FIXT-4 (real Google 2026-11-30, Roitt med5 xuat file): o bang / nhan hinh ngan
 gui RIENG 1 request moi o (20/32 request xuat file).
 Nguyen nhan (phat lai cau tra loi that): lo lay truoc (prefetch_google) chon ngon ngu
 goc cho khoi ngan khac translate_raw (\"auto\"/langdetect doan bua vs goi y trang) ->
@@ -63,7 +63,7 @@ def mk_tr():
     return tr
 
 
-# nhan ngan THAT tu bang/hinh sach A (langdetect doan nhieu ngon ngu khac nhau)
+# nhan ngan THAT tu bang/hinh Roitt (langdetect doan nhieu ngon ngu khac nhau)
 LABELS = ["Antigen specificity", "Discrimination between different antigens", "Principal molecular forms",
           "Serum, tissues", "Cellular manipulation", "Primary location", "Human subclasses",
           "Target cell", "Cytotoxic granules", "Mitochondrion", "Immunological control strategies",

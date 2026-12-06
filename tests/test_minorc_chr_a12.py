@@ -8,6 +8,9 @@ recording fake WinDLL. Part 2 (Windows only, real kernel32): pid_alive /
 _pid_terminate on real processes.
 Run: python tests/test_minorc_chr_a12.py
 """
+import os as _os_g, sys as _sys_g  # V168-NEXT-2: chan mo cua so ngoai
+_sys_g.path.insert(0, _os_g.path.dirname(_os_g.path.abspath(__file__)))
+import _no_open  # noqa: E402,F401
 import ast  # noqa: I001
 import ctypes
 import os

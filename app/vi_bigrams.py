@@ -1,4 +1,4 @@
-"""FIXEYE-4 (FULLREAD 01/12/2026, G2 = 10 trang scan sach C / sach D cua nguoi
+"""FIXEYE-4 (FULLREAD 01/12/2026, G2 = 10 trang scan sach Mien dich hoc / Truyen nhiem cua nguoi
 dung): 54/65 loi OCR doc SAI DAU van ra TU CO THAT ("bồ thể" thay "bổ thể", "Chồng A" thay "Chống
 A", "hộ ABO" thay "hệ ABO", "Nông độ", "hiểu giá", "làn đầu"...) -> tu dien am tiet khong bat duoc,
 Google dich ra nghia khac ("body", "Husband", "households", "Shallow", "high price", "first lane").

@@ -1,0 +1,78 @@
+# Sách Dịch Pro v1.6.8 — Giới hạn đã biết
+
+Nguyên tắc của app: chỗ nào app không chắc thì **tô vàng**, hoặc **giữ nguyên bản gốc đúng chỗ đó** và nói rõ lý do. Các con số dưới đây đều đo thật trên sách của người dùng, trên máy Windows thật. Mỗi mục ghi rõ đo bằng gì.
+
+App dùng hai dịch vụ của Google: **Google Lens** để đọc chữ trên trang scan và trong hình, **Google Dịch** để dịch. Đây là dịch vụ bên ngoài, app không sửa được cách chúng đọc hay dịch. App chỉ làm được hai việc: không tự gây thêm lỗi, và tô vàng những lỗi của Google mà máy dò ra được.
+
+## 1. Google Lens (đọc chữ trang scan và chữ trong hình)
+
+1. **Lens rất chính xác nhưng không hoàn hảo.** Đo trên 14 trang scan sách tiếng Việt có đáp án:
+   - 0,54% chữ đọc sai (32/5.916 chữ);
+   - không mất dòng nào;
+   - thiếu 13 con số.
+
+   Trên cùng bộ đo, bộ đọc trên máy (Tesseract) sai 4,69%.
+2. **Lens đọc sai dấu tiếng Việt thành một chữ có thật** (ví dụ "phổi" thành "phối"). App không tô vàng được những chữ này vì chúng là chữ đúng chính tả. Muốn bắt được thì phải đoán chữ theo ngữ cảnh, và bạn đã quyết định không dùng cách đoán chữ (01/12). Trong 167 hình đã đo, còn 67 chữ sai kiểu này không được tô vàng.
+3. **Lens không cho biết độ chắc chắn của từng chữ.** Vì vậy app chỉ tô vàng theo các luật dò được, ví dụ:
+   - ký hiệu Hy Lạp bị đọc thành chữ Latin ("α2" thành "a2", "γ" thành "y");
+   - số, liều, đơn vị lạ;
+   - chữ lẫn nhiều hệ chữ.
+4. **Chữ Lens bỏ sót trên trang scan:** app tìm chỗ còn vết mực in mà không có chữ dịch, giữ nguyên chữ gốc ở đó trong khung vàng "không đọc được", rồi cho Lens đọc lại riêng vùng đó. Đo: Lens đọc lại được 2 trong 3 chỗ sót thật ("8." và ",2"). Chỗ đọc lại được vẫn để vàng để bạn đối chiếu. Chỗ Lens vẫn không đọc được (ví dụ chữ "O" một mình trong ô bảng) giữ nguyên chữ gốc và tô vàng.
+5. **Chữ trong hình mà Lens bỏ sót có thể còn nguyên chữ gốc mà không tô vàng.** Đo trên 167 hình: Lens bỏ sót 6,5% số chữ trong hình (bộ đọc trên máy bỏ sót 26,7%). Phần lớn chỗ sót là ký hiệu hoặc đơn vị, vẫn giữ đúng điểm ảnh gốc. Còn khoảng 10 chữ thật trong 5/167 hình (~0,2%) để nguyên chữ gốc mà không có khung vàng. App đã thử dò những chỗ này bằng vết mực nhưng báo nhầm quá nhiều vào nét vẽ của hình, nên không dùng (bạn chấp nhận giới hạn này ngày 06/12).
+6. **Chữ trong hình không phải lúc nào cũng vẽ lại được ngay trên hình.** Chỗ nào xoá chữ gốc sẽ làm hỏng nét vẽ thì app giữ hình gốc, tô vàng các nhãn, rồi đặt bản dịch ngay cạnh hình. Cụ thể:
+   - Word: ngay dưới hình;
+   - PowerPoint: hộp chữ vàng dưới hình, hoặc ghi chú trang chiếu nếu không đủ chỗ;
+   - Excel: một trang tính riêng.
+
+   Lượt chạy thật: 1 trong 6 hình được vẽ lại ngay trên hình, 5 hình còn lại dùng cách dự phòng này.
+7. Chưa kiểm được việc Lens có thu nhỏ ảnh trang trước khi đọc hay không.
+
+## 2. Google Dịch
+
+8. **Google đôi khi chọn nghĩa thường thay cho thuật ngữ chuyên ngành.** Ví dụ:
+   - Route → "Tuyến đường" (đúng là "Đường dùng");
+   - Ward → "phường" (đúng là "khoa/phòng bệnh");
+   - Primary/Secondary → "Chính/Trung học";
+   - Oral → "Bằng miệng".
+
+   App không tự đoán để sửa. **Cách khắc phục:** thêm thuật ngữ đó vào **Cài đặt › Từ điển riêng** (xem mục 9 của Hướng dẫn nhanh trong README). Từ lần dịch sau, app luôn dùng đúng từ của bạn.
+9. **Google đôi khi làm rơi một chữ cái** ("endonuclease" thành "endnuclease", "neuramini-dase" thành "neuramin-dase", "late-oncet" thành "late-once"). Nếu từ đó cũng có trong bản gốc (tên riêng, thuật ngữ giữ nguyên), app phát hiện được và tô vàng cả khối kèm ghi chú "từ giữ nguyên bị máy dịch làm mất chữ". Chỗ rơi chữ trong từ đã được dịch sang tiếng Việt thì không dò được.
+10. **Google có thể viết số bằng chữ** hoặc đổi cách viết số ("80 000" thành "80.000"). App kiểm từng số, liều, đơn vị. Câu nào lệch số thì giữ nguyên câu gốc và tô vàng, kể cả khi đó là báo nhầm.
+11. **Google viết câu theo cách của Google.** Câu dịch có thể đúng ý mà chưa thật sát chữ. App không kiểm soát được phần này (bạn chấp nhận ngày 01/12). Số, liều, đơn vị và tên thuốc thì luôn phải khớp.
+12. **Google đôi khi bắt xác minh "Tôi không phải người máy".** App không bao giờ tự bấm thay bạn. Khi Google hỏi, app tạm dừng, đưa cửa sổ Google lên trên cùng và chờ bạn tích. Tích xong, app tự dịch tiếp.
+13. **Chưa tìm ra nguyên nhân gốc của một lỗi treo hiếm gặp:** khi gửi lại y hệt một đoạn cho Google ngay sau lần trước, đã có lần phải chờ tới 600 giây. Trường hợp hay gặp nhất là đoạn chỉ gồm số/liều (ví dụ nhãn hình chỉ có số); trường hợp này đã được chặn: app không gửi những đoạn đó cho Google nữa mà giữ nguyên. Lượt chạy thật sau khi sửa: 71 yêu cầu Google + 6 yêu cầu Lens, 0 lỗi, không treo. Nguyên nhân gốc vẫn chưa được chứng minh.
+14. Giữ chữ đậm/nghiêng khi gửi câu cho Google vẫn tắt, vì lượt thử thật làm dính chữ ("truyền tín hiệuc").
+
+## 3. Bố cục và chữ vàng
+
+15. **Tỷ lệ chữ vàng** (phần diện tích chữ nằm dưới tô vàng, đo trên 8 trang kiểm của bản này):
+
+    | Trang | Tỷ lệ vàng | Lý do chính |
+    |---|---|---|
+    | G4 tr.3 | 4,9% | ít |
+    | G2 tr.3 | 21,9% | chỗ Lens nghi sai |
+    | G2 tr.5 | 22,8% | chỗ Lens nghi sai |
+    | G1 tr.2 | 24% | chỗ Lens nghi sai |
+    | G5 tr.3 | 28,2% | chỗ Lens nghi sai |
+    | G5 tr.2 | 63,1% | nhãn ngắn, câu vắt cột |
+    | G5 tr.4 | 71,1% | khối "For example…" giữ vàng theo quyết định |
+    | G4 tr.2 | 82,3% | xem dưới bảng |
+
+    Ở G4 tr.2, chú thích hình 9.8 dài bị tô vàng cả khối vì Google làm rơi chữ "endonuclease"; hai câu vắt qua cột cũng được đặt chung một chỗ và tô vàng.
+
+    Tô vàng thừa (báo nhầm) không làm mất chữ. Chúng chỉ làm bạn phải xem thêm.
+16. **Câu vắt qua trang:** app dịch cả câu ở trang trước, trang sau chỉ dịch phần còn lại. Nếu phần còn lại không tách được, trang sau dịch cả khối hoặc giữ gốc kèm tô vàng. Khi đó đầu câu có thể hiện hai lần, nhưng có đánh dấu và không mất chữ.
+17. **Chữ nhỏ trong ô chật:** app thu nhỏ chữ cho vừa ô (bạn chọn giữ cách này). Chữ nhỏ không phải lỗi, miễn là đủ chữ.
+18. **Trang "Tài liệu tham khảo"** giữ nguyên toàn trang, vì dịch tên tác giả hay tên bài báo sẽ làm sai chúng.
+
+## 4. Chế độ đọc chữ và mạng
+
+19. **Ở chế độ mặc định "Chỉ Lens", app vẫn cần bộ đọc trên máy (Tesseract)** để xoay trang và tách cột trước khi gửi Lens. Bộ cài đã kèm sẵn Tesseract.
+20. Ở "Chỉ Lens", nếu mất mạng thì app chờ mạng rồi đọc tiếp. Muốn đọc không cần mạng thì chọn "Chỉ máy (offline)"; độ chính xác thấp hơn Lens (xem mục 1).
+21. Bản này tập trung vào dịch online. Chất lượng dịch offline giữ như bản 1.6.7.
+
+## 5. Lưu ý khi dùng (rủi ro)
+
+22. **Thuật ngữ:** Google không phải từ điển y khoa. Với sách y khoa, luôn soát chữ vàng, nhất là liều thuốc, và dùng Từ điển riêng cho thuật ngữ hay gặp.
+23. **Bản quyền sách:** app gửi ảnh trang và câu chữ trong sách lên Google Lens và Google Dịch để đọc và dịch. Bản dịch chỉ nên dùng cho mục đích cá nhân hoặc học tập, theo quyền của bạn với cuốn sách gốc. Ở chế độ "Chỉ dịch offline" kết hợp "Chỉ máy", app không gửi gì lên mạng.
+24. App chưa ký số (chứng chỉ ký số mất phí hằng năm), nên lần đầu mở, Windows SmartScreen sẽ cảnh báo. Bấm **Thông tin thêm → Vẫn chạy**. Cách tự kiểm mã SHA-256 có trên trang Release.

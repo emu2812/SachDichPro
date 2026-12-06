@@ -7,6 +7,9 @@ deu co gia tri literal trong ban dich (moi gia tri dem 1 lan) thi chap nhan.
 Khong ap dung khi ban dich nhan doi token hoac con token la / thieu gia tri.
 Chay: OMP_THREAD_LIMIT=1 python tests/test_fixf9_formula.py (exit 0 = pass)
 """
+import os as _os_g, sys as _sys_g  # V168-NEXT-2: chan mo cua so ngoai
+_sys_g.path.insert(0, _os_g.path.dirname(_os_g.path.abspath(__file__)))
+import _no_open  # noqa: E402,F401
 import os
 import sys
 

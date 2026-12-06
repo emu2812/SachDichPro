@@ -50,3 +50,20 @@ fonttools==4.68.0  # MIT
 # easyocr>=1.7                  # engine OCR 2: tot chu viet tay, 80+ ngon ngu
 # paddleocr>=2.8                # engine OCR 3: manh nhat tieng Trung/Nhat/Han
 # (argostranslate KHONG can nua: dich offline da tich hop san - ctranslate2 o tren)
+# 1.6.8 B1: Google Lens (bo doc trang scan; khong dang nhap, khong khoa) - MIT
+chrome_lens_py==4.1.0
+httpx==0.29.0
+httpcore==1.0.9
+h11==0.16.0
+h2==4.4.1
+hpack==4.2.0
+hyperframe==6.1.0
+anyio==4.16.0
+filetype==1.2.0
+socksio==1.0.0
+rich==15.0.0
+markdown-it-py==4.3.0
+mdurl==0.1.2
+Pygments==2.21.0
+# 1.6.8: bieu tuong khay he thong (Windows) - LGPLv3, nap dong; six/Pillow da co
+pystray==0.19.5

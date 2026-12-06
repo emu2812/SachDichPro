@@ -1,6 +1,6 @@
 """MINORFIX-C F1: E-PLACE-01 gia khi ban goc ngat dong bang gach noi ("rituxi- mab").
 
-Loi that (PC user 2026-11-30, run A4 + B5, sach A tr.545): khoi PDF xuat bo cuc giu "alemtu- zumab"
+Loi that (PC user 2026-11-30, run A4 + B5, Roitt tr.545): khoi PDF xuat bo cuc giu "alemtu- zumab"
 (ngat dong) + "alemtuzumab" (lan 2, duoc bao ve bang placeholder). Google noi lai -> ban dich co 2
 lan "alemtuzumab", ban goc dem duoc 1 -> kiem tra (d) loai E-PLACE-01 -> ca doan giu goc.
 Test cong khai (cau tu viet, cung co che). Goi HAM THAT: translator._protected_count_ok,
@@ -90,6 +90,11 @@ def fake(q):
     # Google that noi lai tu bi ngat dong ("rituxi- mab" -> "rituximab"), giu placeholder
     toks = re.findall(r"__SD\d+__", q)
     tpl = VI_PAGE if "dose" in q else VI_OK
+    # PREP-6 (G3): app (ca 1.6.7) che CA 2 lan nhac (ke ca lan "rituxi- mab") -> Google that giu MOI placeholder
+    # theo thu tu; fake cu chi giu placeholder dau -> E-PLACE-01 do fake, khong phai do app.
+    if len(toks) >= 2:
+        tpl = tpl.replace("bằng rituximab", "bằng " + toks[0], 1)
+        return tpl.format(d=toks[-1])
     return tpl.format(d=toks[0] if toks else "rituximab")
 
 

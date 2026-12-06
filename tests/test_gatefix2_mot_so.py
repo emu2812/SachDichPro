@@ -3,6 +3,9 @@
 -> cau bi loai + giu goc (G2b: 12/16 cau bi loai la bao dong gia).
 Test goi ham THAT app.quality.check_numbers voi cau goc/ban dich THAT cua Google.
 Chay: python tests/test_gatefix2_mot_so.py  (in PASS/FAIL, exit 1 neu fail)."""
+import os as _os_g, sys as _sys_g  # V168-NEXT-2: chan mo cua so ngoai
+_sys_g.path.insert(0, _os_g.path.dirname(_os_g.path.abspath(__file__)))
+import _no_open  # noqa: E402,F401
 import os
 import sys
 

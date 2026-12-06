@@ -90,7 +90,7 @@ def pdf_page_paragraphs(path, page_no):
     get_text('text') chi co '\\n' giua cac dong, khong co dong trong giua doan ->
     translate_text coi CA TRANG (3.5-5k ky tu) la 1 doan -> 1 request Google + kiem
     tra so/gia tri bao ve tat-ca-hoac-khong -> 1 gia tri lech la bo ca trang
-    (3/5 trang sach A that). Thu tu khoi = thu tu cua get_text('text') (cung thu tu
+    (3/5 trang Roitt that). Thu tu khoi = thu tu cua get_text('text') (cung thu tu
     tao), noi dung moi khoi giu nguyen dong (khong noi dong, khong doi chu).
     Tra '' khi khong co lop chu. Khong co PyMuPDF -> lui ve pdf_page_text."""
     if _missing(fitz):
@@ -154,6 +154,24 @@ def pdf_page_scan_coverage(path, page_no):
         finally:
             doc.close()
     return 0.0
+
+
+def pdf_page_visible_chars(path, page_no):
+    """PMT-8b (1.6.8): so ky tu chu NHIN THAY cua trang neu trang co chu an (lop OCR cu);
+    None neu trang khong co chu an hoac khong doc duoc (giu hanh vi cu)."""
+    if _missing(fitz):
+        return None
+    try:
+        from .ocr_engine import page_text_visibility
+
+        doc = fitz.open(path)
+        try:
+            tot, hid = page_text_visibility(doc[page_no])
+        finally:
+            doc.close()
+    except Exception:  # noqa: BLE001
+        return None
+    return (tot - hid) if hid else None
 
 
 def pdf_page_has_scan_image(path, page_no, min_coverage=0.5):
