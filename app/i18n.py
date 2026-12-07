@@ -212,6 +212,11 @@ STRINGS = {
             "Nếu không muốn xác minh lúc này: bấm “Dịch offline ngay” để dịch tiếp "
             "ngay trên máy (chất lượng thấp hơn), hoặc “Để sau” để bỏ qua bước xác minh lần này."
         ),
+        "browser_wait_body_online": (
+            "Google đang chặn máy này. Cửa sổ Google đã tự mở — hãy hoàn tất "
+            "xác minh (CAPTCHA) trong cửa sổ đó, ứng dụng sẽ tự dịch tiếp. "
+            "Nếu không muốn xác minh lúc này: bấm “Để sau” để bỏ qua bước xác minh lần này."
+        ),
         "browser_wait_later": "Để sau",
         "browser_wait_default": "Không bấm gì thì ứng dụng vẫn chờ Google — chất lượng tốt nhất.",
         "bw_dl_need": "Chưa có bộ dịch offline {what} ({mb}). Bấm nút Tải bên dưới — trong lúc tải vẫn chờ Google, không mất đoạn nào.",
@@ -226,6 +231,9 @@ STRINGS = {
         "update_blocked_title": "Kiểm tra bản mới",
         "update_blocked_body": "Không kiểm tra được bản mới tự động — tải bản mới tại trang GitHub của bạn (cần đăng nhập).\n\nMở trang GitHub ngay?",
         "update_pill_downloading": "Đang tải {tag}…",
+        "update_pill_retry": "⚠ Chưa tải được {tag} — bấm để thử lại",
+        "update_dl_failed_title": "Chưa tải được bản mới",
+        "update_dl_failed_body": "Chưa tải được bản mới {tag}.\n\nLý do: {e}\n\nBản đang dùng ({ver}) vẫn giữ nguyên, không có gì bị thay đổi. Bấm nút \"Chưa tải được… — bấm để thử lại\" ở góc trên để tải lại.",
         "update_confirm_install_title": "Cài đặt bản mới?",
         "update_confirm_install_body": (
             "Đóng ứng dụng và cài đặt {tag} ngay bây giờ? Bản cũ được giữ lại để "
@@ -858,7 +866,7 @@ STRINGS = {
         "notify_body_done": "Đã dịch xong {n} file.",
         "notify_saved_one": "Bản dịch: {name}",
         "notify_saved_many": "Đã lưu {n} bản dịch.",
-        "notify_saved_images": "{k} ảnh: bản dịch không tự lưu thành file — xem trong tab «Đọc sách» hoặc dùng «Xuất thêm».",
+        "notify_saved_images": "{k} ảnh chưa lưu được file bản dịch — xem bản dịch trong tab «Đọc sách» hoặc dùng «Xuất thêm».",
         "notify_body_partial": "Xong {x}/{t} file — {p} file còn phần chưa dịch, {e} file lỗi. Mở ứng dụng để xem.",
         "notify_body_captcha": "Đợt dịch đang chờ: hãy tích ô xác minh trong cửa sổ Google Dịch. Xác minh xong ứng dụng tự dịch tiếp.",
         "notify_body_consent": "Đợt dịch đang chờ: hãy bấm đồng ý (cookie) trong cửa sổ Google Dịch. Xong ứng dụng tự dịch tiếp.",
@@ -1040,6 +1048,11 @@ STRINGS = {
         "open_after_folder": "Mở thư mục chứa bản dịch (chọn sẵn file)",
         "open_after_none": "Không tự mở (chỉ báo)",
         "lbl_word_flow": "Xuất thêm Word giữ bố cục:",
+        "chk_office_pdf": "File Word/Excel/PowerPoint: lưu thêm 1 bản PDF (dùng Office có trên máy)",
+        "log_office_pdf_done": "Đã lưu thêm bản PDF: {path}",
+        "log_office_pdf_no_office": "Máy chưa cài Microsoft Office nên không lưu thêm được bản PDF cho file Word/Excel/PowerPoint — bản dịch cùng định dạng vẫn đã lưu đủ.",
+        "log_office_pdf_failed": "Không lưu thêm được bản PDF cho {name} (Office báo lỗi hoặc quá lâu) — bản dịch {name} vẫn đã lưu đủ.",
+        "log_image_same_done": "Đã cập nhật ảnh dịch: {path}",
         "word_flow_off": "Không (chỉ PDF)",
         "word_flow_translation": "Có - chỉ bản dịch",
         "word_flow_bilingual": "Có - song ngữ (bản dịch + câu gốc)",
@@ -1356,6 +1369,12 @@ STRINGS = {
             "click “Translate offline now” to keep translating on this computer (lower quality), "
             "or “Later” to skip the verification this time."
         ),
+        "browser_wait_body_online": (
+            "Google is blocking this computer. The Google window opened on its own — "
+            "please complete the verification (CAPTCHA) there and the app will "
+            "continue translating automatically. If you do not want to verify now, "
+            "click “Later” to skip the verification this time."
+        ),
         "browser_wait_later": "Later",
         "browser_wait_default": "If you do nothing, the app keeps waiting for Google — best quality.",
         "bw_dl_need": "The offline pack {what} ({mb}) is not installed yet. Click Download below — Google is still awaited while it downloads, nothing is lost.",
@@ -1370,6 +1389,9 @@ STRINGS = {
         "update_blocked_title": "Check for updates",
         "update_blocked_body": "Could not check for a new version automatically — download it from your GitHub page (sign-in required).\n\nOpen the GitHub page now?",
         "update_pill_downloading": "Downloading {tag}…",
+        "update_pill_retry": "⚠ {tag} not downloaded — click to retry",
+        "update_dl_failed_title": "Update not downloaded",
+        "update_dl_failed_body": "Could not download {tag}.\n\nReason: {e}\n\nYour current version ({ver}) is unchanged. Click the button at the top to try again.",
         "update_confirm_install_title": "Install the new version?",
         "update_confirm_install_body": (
             "Close the app and install {tag} right now? The old version is kept "
@@ -2005,7 +2027,7 @@ STRINGS = {
         "notify_body_done": "{n} file(s) translated.",
         "notify_saved_one": "Translation: {name}",
         "notify_saved_many": "{n} translations saved.",
-        "notify_saved_images": "{k} image(s): the translation is not saved as a file automatically — see the “Read book” tab or use “Also export”.",
+        "notify_saved_images": "{k} image(s): the translated file could not be saved — see the “Read book” tab or use “Also export”.",
         "notify_body_partial": "{x}/{t} file(s) done — {p} with untranslated parts, {e} with errors. Open the app to see them.",
         "notify_body_captcha": "The job is waiting: tick the verification box in the Google Translate window. The app continues by itself afterwards.",
         "notify_body_consent": "The job is waiting: accept the cookie page in the Google Translate window. The app continues by itself afterwards.",
@@ -2187,6 +2209,11 @@ STRINGS = {
         "open_after_folder": "Open its folder (file selected)",
         "open_after_none": "Don't open (just notify)",
         "lbl_word_flow": "Also export layout-keeping Word:",
+        "chk_office_pdf": "Word/Excel/PowerPoint files: also save a PDF copy (uses the installed Office)",
+        "log_office_pdf_done": "Also saved a PDF: {path}",
+        "log_office_pdf_no_office": "Microsoft Office is not installed, so no extra PDF was saved for Word/Excel/PowerPoint files — the same-format translation was saved.",
+        "log_office_pdf_failed": "Could not save the extra PDF for {name} (Office error or timeout) — the translation {name} was saved.",
+        "log_image_same_done": "Also saved the translated image: {path}",
         "word_flow_off": "No (PDF only)",
         "word_flow_translation": "Yes - translation only",
         "word_flow_bilingual": "Yes - bilingual (translation + original)",
@@ -2508,6 +2535,13 @@ STRINGS = {
             "sur cet ordinateur (qualité moindre), ou sur «\u00a0Plus\u00a0tard\u00a0» pour "
             "passer la vérification cette fois."
         ),
+        "browser_wait_body_online": (
+            "Google bloque cet ordinateur. La fenêtre Google s’est ouverte toute seule — "
+            "veuillez terminer la vérification (CAPTCHA) dans cette fenêtre, "
+            "l’application continuera ensuite toute seule. Si vous ne voulez pas "
+            "vérifier maintenant, cliquez sur «\u00a0Plus\u00a0tard\u00a0» pour "
+            "passer la vérification cette fois."
+        ),
         "browser_wait_later": "Plus tard",
         "browser_wait_default": "Sans action de votre part, l’application continue d’attendre Google — meilleure qualité.",
         "bw_dl_need": "Le module hors ligne {what} ({mb}) n’est pas encore installé. Cliquez sur Télécharger ci-dessous — l’attente de Google continue pendant le téléchargement, rien n’est perdu.",
@@ -2522,6 +2556,9 @@ STRINGS = {
         "update_blocked_title": "Vérifier les mises à jour",
         "update_blocked_body": "Impossible de vérifier automatiquement une nouvelle version — téléchargez-la sur votre page GitHub (connexion requise).\n\nOuvrir la page GitHub maintenant ?",
         "update_pill_downloading": "Téléchargement de {tag}…",
+        "update_pill_retry": "⚠ {tag} non téléchargée — cliquer pour réessayer",
+        "update_dl_failed_title": "Mise à jour non téléchargée",
+        "update_dl_failed_body": "Impossible de télécharger {tag}.\n\nRaison : {e}\n\nVotre version actuelle ({ver}) n'a pas changé. Cliquez sur le bouton en haut pour réessayer.",
         "update_confirm_install_title": "Installer la nouvelle version ?",
         "update_confirm_install_body": (
             "Fermer l’application et installer {tag} maintenant ? L’ancienne version "
@@ -3166,7 +3203,7 @@ STRINGS = {
         "notify_body_done": "{n} fichier(s) traduit(s).",
         "notify_saved_one": "Traduction : {name}",
         "notify_saved_many": "{n} traductions enregistrées.",
-        "notify_saved_images": "{k} image(s) : la traduction n’est pas enregistrée automatiquement dans un fichier — voir l’onglet « Lire le livre » ou utiliser « Exporter aussi ».",
+        "notify_saved_images": "{k} image(s) : le fichier traduit n’a pas pu être enregistrée — voir l’onglet « Lire le livre » ou utiliser « Exporter aussi ».",
         "notify_body_partial": "{x}/{t} fichier(s) terminé(s) — {p} avec des parties non traduites, {e} en erreur. Ouvrez l'application pour voir.",
         "notify_body_captcha": "La traduction attend : cochez la case de vérification dans la fenêtre Google Traduction. Elle reprend ensuite toute seule.",
         "notify_body_consent": "La traduction attend : acceptez la page des cookies dans la fenêtre Google Traduction. Elle reprend ensuite toute seule.",
@@ -3348,6 +3385,11 @@ STRINGS = {
         "open_after_folder": "Ouvrir son dossier (fichier sélectionné)",
         "open_after_none": "Ne rien ouvrir (simple message)",
         "lbl_word_flow": "Exporter aussi un Word fidèle à la mise en page :",
+        "chk_office_pdf": "Fichiers Word/Excel/PowerPoint : enregistrer aussi une copie PDF (avec l’Office installé)",
+        "log_office_pdf_done": "PDF supplémentaire enregistré : {path}",
+        "log_office_pdf_no_office": "Microsoft Office n’est pas installé : pas de PDF supplémentaire pour les fichiers Word/Excel/PowerPoint — la traduction au même format est enregistrée.",
+        "log_office_pdf_failed": "Impossible d’enregistrer le PDF supplémentaire de {name} (erreur Office ou délai dépassé) — la traduction {name} est enregistrée.",
+        "log_image_same_done": "Image traduite enregistrée aussi : {path}",
         "word_flow_off": "Non (PDF seulement)",
         "word_flow_translation": "Oui - traduction seule",
         "word_flow_bilingual": "Oui - bilingue (traduction + original)",

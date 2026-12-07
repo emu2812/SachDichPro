@@ -10400,7 +10400,11 @@ def _overlay_ocr_blocks(
                 _deferred_li.append(li)
             report["translated_blocks"] += 1
             _outcome[li] = "translated"
-            _trans_of[li] = trans
+            # 1.6.8.1 (kiem "dich giong goc"): ban dich cua doan = phan cua dong + CAC DONG THEM ben duoi
+            # (_para_extra) - truoc day bo mat phan dong them -> doan chua dich tran sang dong thu 3
+            # khong bi to vang (G5 tr.4 qua duong anh: "...do virus MuLV." nam o dong them).
+            _xt = " ".join(str(_e[0] or "").strip() for _e in (b.get("_para_extra") or ()) if str(_e[0] or "").strip())
+            _trans_of[li] = (str(trans or "").rstrip() + " " + _xt).strip() if _xt else trans
             continue
         # fix45 p3: o bang da tach (app/scan_rules) - ban dich duoc dung cho
         # trong ben phai trong CUNG o (khong lan sang o ke ben / duong ke doc).
@@ -13028,6 +13032,10 @@ def translate_pdf_layout(src_path, dst_path, translator, opts, tesseract_cmd=Non
     the do code cu tao ra (vd: /tmp/real_book_vi.pdf tu truoc khi co
     fallback A-17) - bo qua no se giao file cu, sai. GUI batch muon
     bo qua thi truyen overwrite=False (checkbox 'Ghi de')."""
+    from . import image_pdf as _img_pdf  # 1.6.8.1 (R0): file ANH -> PDF giu bo cuc qua duong PDF scan
+
+    if _img_pdf.is_image(src_path):
+        return _img_pdf.translate_image_layout(src_path, dst_path, translator, opts, tesseract_cmd, progress)
     _C2_SRC_HINT[0] = None  # FIX-PC1: goi y ngon ngu goc chi trong CUNG tai lieu
     explicit_dst = dst_path is not None
     try:  # PREP-6b: ngon ngu ghi chu vang trong file = ngon ngu giao dien
@@ -13185,7 +13193,9 @@ def translate_pdf_layout(src_path, dst_path, translator, opts, tesseract_cmd=Non
             _build_dual_pdf(src_path, dst_path, opts, report, force=True)
             _pw_protect_dual(report, src_path)
             # N3: con doan offline -> ghi viec cho nang cap (het -> xoa).
-            if not getattr(translator, "_upgrading_offline", False) and hasattr(translator, "online_policy"):
+            # 1.6.8.1: file ANH -> image_pdf tu ghi viec (src = ANH GOC, co anh da giao), khong ghi o day.
+            if (not getattr(translator, "_upgrading_offline", False) and hasattr(translator, "online_policy")
+                    and not (opts or {}).get("_image_job")):
                 try:
                     from .config import translate_mode_of
                     from .online_policy import PendingUpgrades

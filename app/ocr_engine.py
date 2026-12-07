@@ -285,7 +285,10 @@ def scan_ocr_dpi(page, base_dpi=300):
         sq_in = 0.0
     if sq_in > 0 and sq_in * dpi * dpi > OCR_NATIVE_MAX_PIXELS:
         dpi = math.sqrt(OCR_NATIVE_MAX_PIXELS / sq_in)
-    return max(base, int(dpi))
+        return max(base, int(dpi))
+    # 1.6.8.1: kich thuoc trang PDF luu bang so thuc 32 bit -> anh 668 dpi do ra 667.97 -> int() = 667 (anh doc
+    # nho hon anh goc 6x9 diem; file ANH boc thanh PDF luon roi vao truong hop nay). Sat so nguyen (< 0.05) -> lam tron.
+    return max(base, int(dpi + 0.05))
 
 
 def scan_ocr_dpi_path(path, page_no, base_dpi=300):

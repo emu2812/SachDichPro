@@ -450,7 +450,7 @@ def file_status_key_for_pages(pages):
 
 
 # Dinh dang file "Them thu muc" chap nhan (B-02): PDF, Office, anh.
-FOLDER_EXTS = (".pdf", ".docx", ".xlsx", ".pptx", ".png", ".jpg", ".jpeg", ".bmp", ".tiff", ".webp")
+FOLDER_EXTS = (".pdf", ".docx", ".xlsx", ".pptx", ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp", ".gif")
 
 
 def scan_folder_files(folder):
@@ -4352,8 +4352,11 @@ class App(_BASE_TK):
             body += " " + self.t("notify_saved_many", n=len(outs))
         # FIXI-P2 (G3h quan sat "Đã dịch xong 3 file. Đã lưu 2 bản dịch."): file ANH khong
         # tu ghi thanh file (thiet ke) -> noi ro ban dich anh o dau, khong de user tuong mat 1 file.
+        _wrote = {os.path.normcase(os.path.abspath(o)) for o in outs}
         _imgs = [f for f in (getattr(self, "_job_files", None) or [])
                  if str(f).lower().endswith(self._IMAGE_EXTS)
+                 and not (self._output_paths.get(f)
+                          and os.path.normcase(os.path.abspath(self._output_paths[f])) in _wrote)
                  and any(p.get("source") == f and str(p.get("trans") or "").strip() for p in self.pages)]
         if _imgs:
             body += " " + self.t("notify_saved_images", k=len(_imgs))
@@ -5350,6 +5353,13 @@ class App(_BASE_TK):
         self.word_flow_combo.set(self.t("word_flow_" + word_flow_mode(self.settings)))
         row += 1
         _hint(f, row, "hint_word_flow")
+        row += 1
+        # 1.6.8.1 (R0): file Word/Excel/PowerPoint -> them ban PDF bang Office tren may
+        self.office_pdf_var = tk.BooleanVar(value=bool(self.settings.get("office_pdf", False)))
+        _fr_op, _lb_op, _cb_op = self._mk_check(f, self.t("chk_office_pdf"), self.office_pdf_var)
+        _fr_op.grid(row=row, column=0, columnspan=4, sticky="we", padx=6, pady=(4, 2))
+        _wrap_self(_lb_op)
+        self.chk_office_pdf = _cb_op
 
     def _fill_open_with_combo(self, cur):
         ch = self._open_with_choices
@@ -5391,6 +5401,9 @@ class App(_BASE_TK):
             for k in save_open.OPEN_AFTER:
                 if c.get() == self.t("open_after_" + k):
                     self.settings["open_after"] = k
+        _opv = getattr(self, "office_pdf_var", None)
+        if _opv is not None:
+            self.settings["office_pdf"] = bool(_opv.get())
         wc = getattr(self, "word_flow_combo", None)
         if wc is not None:
             for k in WORD_FLOW_MODES:
@@ -5541,6 +5554,21 @@ class App(_BASE_TK):
                     self.log("⚠ " + msg)
                     continue
                 pdfs.append(f)
+        # 1.6.8.1 (R0): file ANH -> luon tu ghi ban dich PDF giu bo cuc (+ anh dich cung dinh dang)
+        # qua duong PDF scan (khong phu thuoc o "giu bo cuc" vi anh khong co dinh dang ra nao khac).
+        for f in getattr(self, "_job_files", None) or list(self.files):
+            if not str(f).lower().endswith(self._IMAGE_EXTS) or f in done or f in pdfs:
+                continue
+            if self.file_statuses.get(f) in (FILE_STATUS_OCR_ERROR, FILE_STATUS_TRANSLATE_ERROR):
+                continue
+            if not any(p.get("source") == f and str(p.get("trans") or "").strip() for p in self.pages):
+                continue
+            if not os.path.exists(f):
+                msg = self.t("save_src_gone", name=os.path.basename(f))
+                self.set_status(msg)
+                self.log("⚠ " + msg)
+                continue
+            pdfs.append(f)
         if (pdfs and save_open.save_mode_of(self.settings) == "ask" and not self._job_ask_dir
                 and not getattr(self, "_job_is_resume", False)):
             # user doi sang "Hoi moi lan" GIUA dot -> hoi bay gio (file chua xuat).
@@ -5549,8 +5577,11 @@ class App(_BASE_TK):
             )
             self._job_ask_dir = d or None
         targets = []
+        from . import image_pdf as _ipx
+
         for f in pdfs:
-            dst, _note = self._plan_output(f, ext=".pdf")
+            # R0 (user 2026-12-07 11:09): anh -> ANH cung dinh dang (PDF chi khi khong lam duoc anh)
+            dst, _note = self._plan_output(f, ext=_ipx.preferred_ext(f) if _ipx.is_image(f) else ".pdf")
             if dst is None:
                 continue
             targets.append((f, dst))
@@ -6532,7 +6563,7 @@ class App(_BASE_TK):
                 ("Word", "*.docx"),
                 ("Excel", "*.xlsx"),
                 ("PowerPoint", "*.pptx"),
-                (self.t("ft_image"), "*.png *.jpg *.jpeg *.bmp *.tiff *.webp"),
+                (self.t("ft_image"), "*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp *.gif"),
             ],
         )
         if files:
@@ -7631,7 +7662,7 @@ class App(_BASE_TK):
         files = filedialog.askopenfilenames(
             title=self.t("dlg_images"),
             initialdir=self._src_initialdir(),
-            filetypes=[(self.t("ft_image"), "*.png *.jpg *.jpeg *.bmp *.tiff *.webp")],
+            filetypes=[(self.t("ft_image"), "*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp *.gif")],
         )
         if files:
             self._remember_src_dir(files)
@@ -8481,9 +8512,11 @@ class App(_BASE_TK):
         """FIXM: trang cua file ``src`` da dich o che do (3) (co ``offline_only_mode``) ->
         opts["_mode3_pages"] (so trang, 0-based): xuat PDF giu bo cuc / muc luc dung lai ban
         offline cho cac trang do (khoi da dich o (3) giu nguyen sau khi doi che do)."""
-        pg = sorted({int(p["page_in_file"]) for p in self.pages
+        pg = sorted({int(p["page_in_file"]) if isinstance(p.get("page_in_file"), int) else 0
+                     for p in self.pages
                      if p.get("source") == src and p.get("offline_only_mode")
-                     and isinstance(p.get("page_in_file"), int)})
+                     and (isinstance(p.get("page_in_file"), int)
+                          or str(src).lower().endswith(self._IMAGE_EXTS))})  # 1.6.8.1: anh = trang 0 cua PDF boc
         return dict(opts, _mode3_pages=pg) if pg else opts
 
     def _range_record_done(self):
@@ -10109,8 +10142,13 @@ class App(_BASE_TK):
                         {"status": "staged", "tag": payload, "url": "", "size": 0}
                     )
                 elif kind == "update_error":
+                    _was_dl = bool(getattr(self, "_update_downloading", False))
                     self._update_downloading = False
                     self.log(self.t("update_error", e=payload))
+                    if _was_dl:
+                        # v1.6.8.1: tai/kiem SHA hong -> pill KHONG duoc dung mai o
+                        # "Dang tai..."; ve lai nut thu lai + bao ro (ban cu giu nguyen).
+                        self._on_update_download_failed(payload)
                     if getattr(self, "_update_manual_pending", False):
                         self._report_manual_update({"status": "error"})
                 elif kind == "done":
@@ -10338,6 +10376,7 @@ class App(_BASE_TK):
 
     def _run_job_inner(self, files, opts, restored):
         self._job_ran = True  # SAVE: "done" nay den tu 1 dot dich THAT -> duoc tu ghi ban dich
+        self._office_pdf_noticed = False  # 1.6.8.1: "khong co Office" chi bao 1 lan / dot
         # RANGE: goi truc tiep (khong qua _start_job, vd test/script) -> khoang lay tu opts.
         if not isinstance(getattr(self, "_job_npages", None), dict) or getattr(self, "_job_opts", None) is not opts:
             self._job_npages = {}
@@ -10771,6 +10810,7 @@ class App(_BASE_TK):
                 }
             )
             self.job_queue.put(("log", self.t("log_office_done", path=dst)))
+            self._office_extra_pdf(path, dst)
         except Exception as e:
             self.job_queue.put(
                 ("log", self.t("log_office_error", name=os.path.basename(path), e=_safe_err(e)))
@@ -10795,6 +10835,45 @@ class App(_BASE_TK):
                 }
             )
 
+    def _office_extra_pdf(self, src, dst):
+        """1.6.8.1 (R0): file Office da dich -> xuat THEM <ten>-vi.pdf bang Office tren may (Cai dat
+        "Xuất thêm PDF", mac dinh BAT). Khong co Office / loi -> bo qua PDF + bao 1 dong (1 lan / dot
+        cho truong hop khong co Office); dot dich KHONG bao gio loi vi buoc nay."""
+        if not self.settings.get("office_pdf", False) or not os.path.exists(dst):
+            return None
+        try:
+            from . import office_pdf as _opdf
+            from . import save_open
+
+            if not _opdf.supported_ext(dst):
+                return None
+            if not _opdf.office_installed(dst):
+                if not getattr(self, "_office_pdf_noticed", False):
+                    self._office_pdf_noticed = True
+                    self.job_queue.put(("log", "ⓘ " + self.t("log_office_pdf_no_office")))
+                return None
+            pdf, _n = self._plan_output(src, ext=".pdf", from_thread=True)
+            if pdf is None:
+                return None
+            self.job_queue.put(("stage", ("saving", os.path.basename(pdf), None)))
+            try:
+                st, info = _opdf.export_pdf(dst, pdf)
+            finally:
+                save_open.release(pdf)
+            if st == "ok":
+                self.job_queue.put(("log", self.t("log_office_pdf_done", path=info)))
+                try:
+                    from .online_policy import PendingUpgrades
+
+                    PendingUpgrades().attach_extra_pdf(dst, info)
+                except Exception:  # noqa: BLE001
+                    pass
+                return info
+            self.job_queue.put(("log", "⚠ " + self.t("log_office_pdf_failed", name=os.path.basename(dst))))
+        except Exception:  # noqa: BLE001 - buoc phu: khong bao gio lam hong dot dich
+            self.job_queue.put(("log", "⚠ " + self.t("log_office_pdf_failed", name=os.path.basename(dst))))
+        return None
+
     def _process_image_file(self, path, opts):
         src = opts["src_lang"]
         page = {
@@ -10816,7 +10895,10 @@ class App(_BASE_TK):
         try:
             img = load_image(path)
             self._vlm_page_label(os.path.basename(path))
-            res = ocr_page(img, src, opts, self.tesseract_cmd)
+            from .ocr_lens import page_key as _lens_key  # 1.6.8.1: luc xuat PDF anh dung lai, khong gui Lens lan 2
+
+            with _lens_key((path, 0)):
+                res = ocr_page(img, src, opts, self.tesseract_cmd)
             page["orig"] = res["text"]
             page["ocr_conf"] = res["avg_conf"]
             page["warnings"] = list(res["warnings"])
@@ -11199,7 +11281,7 @@ class App(_BASE_TK):
                 self.t("info_layout_off_body"),
             )
             return
-        pdfs = [f for f in self.files if f.lower().endswith(".pdf")]
+        pdfs = [f for f in self.files if f.lower().endswith(".pdf") or f.lower().endswith(self._IMAGE_EXTS)]
         if not pdfs:
             messagebox.showwarning(
                 self.t("warn_no_pdf_title"),
@@ -11211,17 +11293,24 @@ class App(_BASE_TK):
         _ldir, _snote = save_open.resolve_dir(pdfs[0], self.settings, self._job_ask_dir)
         self._report_save_note(_snote)
         _ldir = _ldir or config.EXPORTS_DIR
+        from . import image_pdf as _ipx
+
+        def _oext(p):  # R0 (user 2026-12-07 11:09): anh -> anh cung dinh dang; khong lam duoc -> PDF
+            return _ipx.preferred_ext(p) if _ipx.is_image(p) else ".pdf"
+
         if len(pdfs) == 1:
             stem = os.path.splitext(os.path.basename(pdfs[0]))[0]
+            _ext = _oext(pdfs[0])
             _init = save_open.unique_path(
-                os.path.join(_ldir, config.win_safe_filename(f"{stem}-vi-layout.pdf")), reserve=False
+                os.path.join(_ldir, config.win_safe_filename(f"{stem}-vi-layout{_ext}")), reserve=False
             )
+            _ft = [("PDF", "*.pdf")] if _ext == ".pdf" else [(_ext[1:].upper(), "*" + _ext), ("PDF", "*.pdf")]
             path = filedialog.asksaveasfilename(
                 title=self.t("dlg_save_layout_pdf"),
                 initialdir=_ldir,  # SAVE
                 initialfile=os.path.basename(_init),  # realfix D2 (C/D8) + SAVE: khong trung
-                filetypes=[("PDF", "*.pdf")],
-                defaultextension=".pdf",
+                filetypes=_ft,
+                defaultextension=_ext,
             )
             targets = [(pdfs[0], path)] if path else []
         else:
@@ -11229,7 +11318,7 @@ class App(_BASE_TK):
             if not d:
                 return
             targets = [
-                (p, os.path.join(d, config.win_safe_filename(os.path.splitext(os.path.basename(p))[0] + "-vi-layout.pdf")))
+                (p, os.path.join(d, config.win_safe_filename(os.path.splitext(os.path.basename(p))[0] + "-vi-layout" + _oext(p))))
                 for p in pdfs
             ]
         if not targets:
@@ -11353,6 +11442,11 @@ class App(_BASE_TK):
                             _hist.append((src, dst, "error"))
                         continue
                     summaries.append(self._layout_report_text(rep, format_layout_report))  # B5 + AE
+                    if rep.get("image_output"):  # 1.6.8.1: anh dich cung dinh dang (canh PDF)
+                        self.job_queue.put(("log", self.t("log_image_same_done", path=rep["image_output"])))
+                        summaries.append(self.t("log_image_same_done", path=rep["image_output"]))
+                        if manual:
+                            _hist.append((src, rep["image_output"], "ok"))
                     if _wmode != "off" and str(src).lower().endswith(".pdf"):
                         # V168-NEXT-2: file Word giu bo cuc canh PDF dich (loi -> bao ro, PDF van giao)
                         _wpath, _wnote, _wrep = build_word_flow(rep, _wmode, getattr(self, "_lang", "vi"))
@@ -12068,6 +12162,35 @@ class App(_BASE_TK):
                 except Exception:
                     pass
 
+    def _on_update_download_failed(self, err):
+        """v1.6.8.1: tai ban moi that bai (mang, sai kich thuoc, sai SHA-256...).
+        Trang thai van la "available" -> bam pill la tai lai; pill doi chu
+        "bam de thu lai"; hop canh bao noi ro ban dang dung khong bi doi."""
+        state = dict(self._update_state or {})
+        tag = state.get("tag") or ""
+        if state.get("status") not in ("available", "staged"):
+            state["status"] = "available"
+        self._update_state = state
+        pill = getattr(self, "_update_pill", None)
+        if pill is not None:
+            try:
+                pill.configure(
+                    text=self.t("update_pill_retry", tag=tag),
+                    bg="#FEE2E2",
+                    fg="#991B1B",
+                )
+                pill.pack(side="right", padx=(0, 8))
+                self.after_idle(self._fit_header)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            messagebox.showwarning(
+                self.t("update_dl_failed_title"),
+                self.t("update_dl_failed_body", tag=tag, ver=config.VERSION, e=str(err or "")),
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
     def _download_update_bg(self):
         """Tai + staging ban moi o luong nen (A-26)."""
         try:
@@ -12611,6 +12734,8 @@ class App(_BASE_TK):
         _consent = self._google_step_is_consent()
         _tk = "browser_wait_title_consent" if _consent else "browser_wait_title"
         _bk = "browser_wait_body_consent" if _consent else "browser_wait_body"
+        if not _consent and self._online_only():  # v1.6.8.1: chi online -> khong nhac nut "Dich offline ngay" (nut khong hien)
+            _bk = "browser_wait_body_online"
         self._attn_notify("consent" if _consent else "captcha")  # T5
         win = tk.Toplevel(self)
         self._browser_wait_dialog = win
