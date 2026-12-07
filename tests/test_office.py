@@ -567,7 +567,15 @@ check(
     _charts[1].category_axis.axis_title.text_frame.text == VI2
     and _charts[1].value_axis.axis_title.text_frame.text == VI2,
 )
-check("r3-pptx: khong warning", rep_rp["warnings"] == [], str(rep_rp["warnings"]))
+# v1.6.8.1: ban dich gia "[VI] ..." dai hon khung tieu de -> buoc tu kiem (R4) duoc phep thu nho chu + ghi chu Can soat;
+# ngoai ghi chu tu kiem do thi KHONG duoc co canh bao nao.
+_fitn = list(rep_rp.get("fit_notes") or [])
+# v1.6.8.1: nhan bieu do da dich -> 1 dong Can soat ve bang du lieu nhung (co y, 1 dong cho ca file)
+_chn = [w for w in rep_rp["warnings"] if "Sửa dữ liệu" in w]
+check("r3-pptx: nhan bieu do -> dung 1 dong ghi chu bang du lieu nhung", len(_chn) == 1, _chn)
+_fitn += _chn
+check("r3-pptx: khong warning (ngoai ghi chu tu kiem R4)", [w for w in rep_rp["warnings"] if w not in _fitn] == [],
+      str(rep_rp["warnings"]))
 
 print()
 print(f"PASSED {len(passed)}/{len(passed) + len(failed)}")

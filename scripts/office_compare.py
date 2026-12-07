@@ -27,6 +27,26 @@ from lxml import etree
 XS = "{http://www.w3.org/XML/1998/namespace}space"
 # Phan tu chua chu: noi dung chu ben trong duoc phep doi (ban dich)
 TEXT_HOLDERS = frozenset(("p", "si", "is", "text"))
+_C = "{http://schemas.openxmlformats.org/drawingml/2006/chart}"
+
+
+def _chart_label_v(el):
+    """Giong app.office._is_chart_label_v: c:v (c:pt / c:strCache) duoi c:cat hoac c:tx."""
+    try:
+        pt = el.getparent()
+        sc = pt.getparent() if pt is not None else None
+        if el.tag != _C + "v" or pt is None or sc is None or pt.tag != _C + "pt" or sc.tag != _C + "strCache":
+            return False
+        a = sc.getparent()
+        while a is not None:
+            if a.tag in (_C + "cat", _C + "tx"):
+                return True
+            if a.tag in (_C + "val", _C + "xVal", _C + "yVal", _C + "ser", _C + "plotArea"):
+                return False
+            a = a.getparent()
+    except Exception:  # noqa: BLE001
+        return False
+    return False
 # Phan tu BEN TRONG doan van khong phai chu - phai con du (dem theo loai)
 ANCHORS = frozenset((
     "footnoteReference", "endnoteReference", "commentReference", "commentRangeStart", "commentRangeEnd",
@@ -128,6 +148,8 @@ def _skel(root):
             out.append((depth, el.tag, attrs, "TEXT", inner(el)))
             return
         txt = (el.text or "").strip() if ln != "t" else ""
+        if _chart_label_v(el):
+            txt = ""  # 1.6.8.1: nhan danh muc / ten chuoi bieu do (c:strCache) = vung chu duoc dich
         if ln in HF_TAGS:
             txt = _hf_sig(el.text or "")
         out.append((depth, el.tag, attrs, txt))
@@ -201,9 +223,32 @@ def analyse(path):
     return info
 
 
-def compare(src, dst):
-    a, b = analyse(src), analyse(dst)
-    res = {"src": src, "dst": dst, "counts": [], "lost_parts": [], "extra_parts": [], "media_changed": [],
+def _fit_normalised(src, dst):
+    """v1.6.8.1 (QUY_TAC_DICH R4/R5): dung app.office_fit.fit_normalised_copy - chi bo qua DUNG thay doi cua tu kiem."""
+    import os
+
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        from app.office_fit import fit_normalised_copy
+    except Exception:  # noqa: BLE001
+        return dst, 0
+    return fit_normalised_copy(src, dst)
+
+
+def compare(src, dst, allow_fit=True):
+    """allow_fit (mac dinh): bo qua DUNG cac thay doi cua buoc tu kiem v1.6.8.1 (res['fit_changes'] ghi so cho)."""
+    import os
+
+    dst_cmp, n_fit = _fit_normalised(src, dst) if allow_fit else (dst, 0)
+    try:
+        a, b = analyse(src), analyse(dst_cmp)
+    finally:
+        if dst_cmp != dst:
+            try:
+                os.remove(dst_cmp)
+            except OSError:
+                pass
+    res = {"src": src, "dst": dst, "fit_changes": n_fit, "counts": [], "lost_parts": [], "extra_parts": [], "media_changed": [],
            "geo_changed": False, "skeleton_diff": [], "cells": {"formula": [], "value": [], "style": [], "type": [],
                                                                  "missing": []}}
     for k in sorted(set(a["counts"]) | set(b["counts"])):

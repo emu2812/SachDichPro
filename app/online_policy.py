@@ -727,6 +727,7 @@ class PendingUpgrades:
                 for k, v in dict(opts or {}).items()
                 if isinstance(v, (str, int, float, bool, type(None))) or k == "glossary"
             }
+            prev_job = data.get(key)
             data[key] = {
                 "src": os.path.abspath(src_path),
                 "dst": os.path.abspath(dst_path),
@@ -747,12 +748,39 @@ class PendingUpgrades:
             if mode:
                 # FIXC: "unknown" = chua biet user chon gi -> coi nhu (3) (khong tu nang cap).
                 data[key]["mode"] = "offline_only" if str(mode) == "unknown" else str(mode)
+            # 1.6.8.1: giu ban PDF xuat them cua file Office qua cac lan ghi lai viec (dau van tay
+            # chi lam moi khi app VUA xuat lai PDF do - khong bao gio hop thuc hoa ban user da sua).
+            _prev = prev_job if isinstance(prev_job, dict) else {}
+            _xp = (report or {}).get("extra_pdf") or _prev.get("extra_pdf")
+            if _xp:
+                data[key]["extra_pdf"] = _xp
+                data[key]["extra_pdf_fp"] = (report or {}).get("extra_pdf_fp") or _prev.get("extra_pdf_fp")
+            # 1.6.8.1: anh dich cung dinh dang (file ANH -> <ten>-vi.png...) - nang cap online ve lai DUNG file do.
+            _xi = (report or {}).get("image_output") or _prev.get("extra_img")
+            if _xi:
+                data[key]["extra_img"] = os.path.abspath(_xi)
+                data[key]["extra_img_fp"] = (file_fingerprint(_xi) if (report or {}).get("image_output")
+                                             else _prev.get("extra_img_fp"))
             _dual = _dual_path_for(dst_path)
             if _dual and os.path.exists(_dual):
                 data[key]["dual"] = os.path.abspath(_dual)
                 data[key]["dual_fp"] = file_fingerprint(_dual)
             self._save(data)
             return data[key]
+
+    def attach_extra_pdf(self, dst_path, pdf_path):
+        """1.6.8.1: file Office co ban PDF xuat them (office_pdf) -> nho de nang cap online
+        xuat lai DUNG file PDF do (chi khi user chua sua/xoa). Khong co viec -> bo qua."""
+        key = _job_key(dst_path)
+        with self._lock:
+            data = self._load()
+            job = data.get(key)
+            if not isinstance(job, dict) or not pdf_path or not os.path.exists(pdf_path):
+                return False
+            job["extra_pdf"] = os.path.abspath(pdf_path)
+            job["extra_pdf_fp"] = file_fingerprint(pdf_path)
+            self._save(data)
+            return True
 
     def list(self, include_offline_only=False):
         """Viec CHO NANG CAP bang Google. FIXB (G3b MAJOR-6): mac dinh BO viec
@@ -860,6 +888,9 @@ def upgrade_job(translator, job, tesseract_cmd=None, translate_fn=None):
     opts["overwrite"] = True
     want_dual = bool(opts.get("bilingual"))
     opts["bilingual"] = False  # ban song ngu lam lai SAU khi thay file that
+    # 1.6.8.1: file ANH -> KHONG ve anh cung dinh dang canh file tam (se thanh rac "<ten>.nang-cap-online.png");
+    # ve lai DUNG anh da giao SAU khi thay file that (ben duoi).
+    opts["image_same_format"] = False
     pol = translator.online_policy
     saved_choice = pol.session_choice
     saved_upgrading = getattr(translator, "_upgrading_offline", False)
@@ -933,6 +964,33 @@ def upgrade_job(translator, job, tesseract_cmd=None, translate_fn=None):
             pass
         rep = dict(rep or {}, upgrade_skip="publish_failed")
         return 0, rep
+    _xp = job.get("extra_pdf")
+    if _xp and os.path.splitext(dst)[1].lower() in (".docx", ".xlsx", ".pptx") \
+            and dst_state(job, _xp, "extra_pdf_fp") == "same":
+        # 1.6.8.1: ban PDF xuat them cua file Office -> xuat lai cho khop ban vua nang cap
+        # (user da sua/xoa PDF -> khong dong vao). Loi -> PDF cu giu nguyen, ghi vao bao cao.
+        try:
+            from . import office_pdf as _opdf
+
+            _st, _info = _opdf.export_pdf(dst, _xp, overwrite=True)
+            if isinstance(rep, dict):
+                rep["extra_pdf_status"] = _st
+                if _st == "ok":
+                    rep["extra_pdf"] = os.path.abspath(_xp)
+                    rep["extra_pdf_fp"] = file_fingerprint(_xp)
+        except Exception:  # noqa: BLE001
+            pass
+    _xi = job.get("extra_img")
+    if _xi and dst_state(job, _xi, "extra_img_fp") == "same":
+        # 1.6.8.1: anh dich cung dinh dang cua file ANH -> ve lai tu PDF vua nang cap (user da sua/xoa -> khong dong).
+        try:
+            from . import image_pdf as _ip
+
+            _o = _ip.render_same_format(dst, job["src"], out=_xi)
+            if isinstance(rep, dict) and _o:
+                rep["image_output"] = _o
+        except Exception:  # noqa: BLE001 - anh cu giu nguyen
+            pass
     if want_dual:
         dual = job.get("dual") or _dual_path_for(dst)
         # Ban song ngu: chi lam lai khi user chua sua/xoa (khong tao lai).

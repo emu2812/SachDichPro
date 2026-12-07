@@ -1,4 +1,4 @@
-# 📖 Sách Dịch Pro v1.6.8 — Dịch sách mọi ngôn ngữ, OCR cực chuẩn, miễn phí 100%
+# 📖 Sách Dịch Pro v1.6.8.1 — Dịch sách mọi ngôn ngữ, OCR cực chuẩn, miễn phí 100%
 
 Phần mềm Windows dịch sách (PDF, ảnh scan) và tài liệu Office (Word, Excel,
 PowerPoint) sang tiếng Việt và 90+ ngôn ngữ khác, đọc kỹ từng chữ, từng chi
@@ -8,6 +8,7 @@ trí cũ, bảng/công thức/hình ảnh ở nguyên chỗ.
 
 ## Lịch sử phiên bản
 
+- **v1.6.8.1** — Bản vá nhỏ cho file Word/Excel: giữ thụt lề đầu dòng bằng dấu cách; điểm kiểu "1,5đ" được giữ nguyên và tô vàng để xem lại (đ có thể là điểm hoặc đồng, app không đoán); hộp chờ xác minh Google ở chế độ "Chỉ online" không còn nhắc nút "Dịch offline ngay". Mới: sau khi ghi file Excel/PowerPoint/Word, app tự kiểm — bản dịch dài hơn ô/khung thì tự "Thu nhỏ cho vừa ô" / tăng chiều cao dòng / thu nhỏ chữ trong khung (dưới 50% thì tô vàng), font thiếu chữ có dấu tiếng Việt thì đổi sang font đủ dấu và tô vàng; mọi chỗ tự sửa đều ghi vào "Cần soát". Mới (R0 "xuất chính dạng mà up lên, không được mới sang PDF"): **file ảnh** (png/jpg/jpeg/bmp/tif/tiff/webp) dịch xong ra **ảnh cùng định dạng** `<tên>-vi.png/.jpg…`, bản dịch vẽ lên ảnh như trang PDF scan (Lens đọc, chỗ nghi ngờ tô vàng); ảnh GIF/nhiều khung hoặc khi không ghi được ảnh thì ra `<tên>-vi.pdf` và báo lý do; **file Word/Excel/PowerPoint** vẫn ra cùng định dạng, có thể bật thêm bản PDF do Office trên máy xuất (Cài đặt → "lưu thêm 1 bản PDF", mặc định tắt). Cập nhật: tải bản mới lỗi (sai mã kiểm tra) thì nút báo "Chưa tải được … — bấm để thử lại" thay vì kẹt ở "Đang tải…". Nhãn biểu đồ (danh mục, tên chuỗi) trong Word/Excel/PowerPoint giờ cũng được dịch; nhãn không dịch được ghi vào "Cần soát". Trang PDF/ảnh: đoạn dịch tràn dòng mà còn nguyên tiếng gốc nay luôn được tô vàng. Quy tắc dịch của app ghi ở `docs/QUY_TAC_DICH_vi.md`.
 - **v1.6.8** — Tập trung vào chất lượng dịch online (Google Dịch + Google Lens).
   - **Google Lens là bộ đọc chữ mặc định cho trang scan** (chế độ "Chỉ Lens").
     Còn 2 chế độ khác: "Chỉ máy (offline)" và "Tự động" (Lens khi có mạng,

@@ -65,6 +65,15 @@ def _needs_translation(text, src=None, vi=None):
     that nao khong."""
     if not _has_letters(text):
         return False
+    try:  # v1.6.8.1: diem "(1.5 đ)" - kiem TRUOC bao ve so y khoa (bao ve "1.5" truoc thi mau diem khong con khop
+        # -> o bi gui Google, tra ve nguyen "đ" ma khong to vang). Goc tieng Viet + chi con diem -> khong dich (giu + vang).
+        from .vi_protect import _SCORE_RE, is_vi_source
+
+        if _SCORE_RE.search(text) and (vi if vi is not None else (src is not None and is_vi_source(src, text))):
+            if not _has_letters(_SCORE_RE.sub(" ", text)):
+                return False
+    except Exception as _sd_e:  # noqa: BLE001
+        _sd_note("office._needs_translation", _sd_e)
     from .logistics import protect_logistics_text
     from .medical import protect_medical_text
 
@@ -98,6 +107,13 @@ def _translate_para_text(para_text, translator, opts):
     _set_flag(opts, None)
     _vi = _office_is_vi(opts, translator, para_text)
     if not _needs_translation(para_text, opts.get("src_lang"), vi=_vi):
+        try:  # v1.6.8.1 (o02): diem "1,5đ" giu goc co chu (đ = diem hay dong?) -> KHONG doan, to vang de xem lai
+            from .vi_protect import _SCORE_RE
+
+            if _vi and not str(opts.get("dst_lang") or "").startswith("vi") and _SCORE_RE.search(para_text or ""):
+                _set_flag(opts, "lone")
+        except Exception as _sd_e:  # noqa: BLE001
+            _sd_note("office._translate_para_text", _sd_e)
         return None
     _lone = False
     try:  # FIXEYE F4 (o Word/Excel that cua nguoi dung, Viet -> Anh)
@@ -392,7 +408,8 @@ def _keep_edge_breaks(src, trans):
         return trans
     lead = re.match(r"^\s*", src).group(0)
     trail = re.search(r"\s*$", src).group(0)
-    if any(c in lead for c in "\n\t") and not trans.startswith(lead):
+    if lead and not trans.startswith(lead):
+        # v1.6.8.1 (o02): thut le bang DAU CACH dau doan ("     + IgE:") cung giu lai (truoc day chi giu \n/\t)
         trans = lead + trans.lstrip()
     if any(c in trail for c in "\n\t") and not trans.endswith(trail):
         trans = trans.rstrip() + trail
@@ -1017,6 +1034,8 @@ def translate_docx(src_path, dst_path, translator, opts, progress=None):
                 continue
             if trans is None:
                 any_skip = True
+                if _last_flag(opts) == "lone":
+                    _flag_docx_runs(runs, opts, report)  # v1.6.8.1: giu goc vi khong doan duoc ("1,5đ") -> to vang
                 continue
             try:
                 _write_para_runs(para, _fix(text, trans), runs=runs)
@@ -1277,7 +1296,7 @@ def _office_objects(path):
     return out
 
 
-def _office_lost(src, dst):
+def _office_lost_raw(src, dst):
     """Danh sach doi tuong bi MAT (dst it hon src). [] = du. Khong doc duoc -> ['?']."""
     a, b = _office_objects(src), _office_objects(dst)
     if a is None:
@@ -1285,6 +1304,34 @@ def _office_lost(src, dst):
     if b is None:
         return ["?"]
     return sorted(k for k, v in a.items() if b.get(k, 0) < v)
+
+
+def _fit_aware(fn, src, dst):
+    """v1.6.8.1: so sanh bo qua DUNG cac thay doi cho phep cua buoc tu kiem (office_fit.fit_revert: thu nho cho vua o,
+    tang chieu cao dong, normAutofit PowerPoint, kieu/font moi co du dau). Moi thay doi khac van bi bao nhu truoc."""
+    try:
+        from .office_fit import fit_normalised_copy
+    except Exception:  # noqa: BLE001
+        return fn(src, dst)
+    d2, n = fit_normalised_copy(src, dst)
+    try:
+        return fn(src, d2)
+    finally:
+        if d2 != dst:
+            try:
+                os.remove(d2)
+            except OSError:
+                pass
+
+
+def _office_lost(src, dst):
+    """Danh sach doi tuong bi MAT (dst it hon src). [] = du. Khong doc duoc -> ['?']. (bo qua thay doi cua tu kiem)"""
+    return _fit_aware(_office_lost_raw, src, dst)
+
+
+def _office_skeleton_diff(src, dst):
+    """Phan XML khac goc ngoai vung chu ([] = giu du); bo qua DUNG thay doi cho phep cua tu kiem v1.6.8.1."""
+    return _fit_aware(_office_skeleton_diff_raw, src, dst)
 
 
 _XLSX_TEXT_PARTS = re.compile(
@@ -1485,6 +1532,8 @@ def _xml_unit_translate(unit, rtag, ttag, translator, opts, report, progress=Non
         return False
     if trans is None:
         report["skipped"] += 1
+        if _last_flag(opts) == "lone":
+            _xlsx_flag_unit(unit, opts)  # v1.6.8.1: giu goc vi khong doan duoc ("1,5đ") -> to vang
         return False
     if _last_flag(opts):
         _xlsx_flag_unit(unit, opts)  # FIXEYE F2/F4: o can xem lai -> to vang
@@ -1532,6 +1581,73 @@ def _xml_units(root, name):
         units += [(el, None, None) for el in root.iter() if isinstance(el.tag, str) and el.tag.endswith("}text")]
         return units
     return []
+
+
+def _is_chart_label_v(el):
+    """c:v cua c:pt trong c:strCache nam duoi c:cat (nhan danh muc) hoac c:tx (ten chuoi) cua bieu do."""
+    try:
+        if el.tag != _NS_C + "v":
+            return False
+        pt = el.getparent()
+        sc = pt.getparent() if pt is not None else None
+        if pt is None or sc is None or pt.tag != _NS_C + "pt" or sc.tag != _NS_C + "strCache":
+            return False
+        a = sc.getparent()
+        while a is not None:
+            if a.tag in (_NS_C + "cat", _NS_C + "tx"):
+                return True
+            if a.tag in (_NS_C + "val", _NS_C + "xVal", _NS_C + "yVal", _NS_C + "ser", _NS_C + "plotArea"):
+                return False
+            a = a.getparent()
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
+def _chart_label_pass(root, part, translator, opts, report):
+    """1.6.8.1 (\"dich du / giu goc phai vang\"): nhan danh muc ("Week 1") va ten chuoi cua bieu do nam trong
+    bo nho dem chu (c:strCache) - truoc day giu tieng goc IM LANG. Dich tai cho (cung bo dich, kiem so);
+    khong dich duoc -> giu goc + ghi vao Can soat (khong to vang duoc ben trong bieu do).
+    Bieu do Word/PowerPoint co bang du lieu NHUNG (Sua du lieu) van tieng goc -> ghi chu Can soat."""
+    changed, done, kept = False, 0, []
+    for v in [e for e in root.iter(_NS_C + "v") if _is_chart_label_v(e)]:
+        txt = v.text or ""
+        if not txt.strip() or not _has_letters(txt):
+            continue
+        try:
+            tr = _translate_para_text(txt, translator, opts)
+        except Exception:  # noqa: BLE001
+            tr = None
+            kept.append(txt.strip())
+            continue
+        if tr is None:
+            if _last_flag(opts) == "lone":
+                kept.append(txt.strip())
+            continue
+        if _last_flag(opts):
+            kept.append(txt.strip())
+        if tr != txt:
+            v.text = tr
+            changed = True
+            done += 1
+    try:
+        from .warn_i18n import wmsg
+
+        if kept:
+            report.setdefault("warnings", []).append(wmsg("chart_label_kept", n=len(kept), t=", ".join(kept[:6])))
+        report["chart_labels_translated"] = int(report.get("chart_labels_translated", 0) or 0) + done
+        if done and not part.lower().startswith("xl/"):
+            # 1 dong cho ca file (nhieu bieu do -> cong don so nhan)
+            report["chart_labels_embedded"] = int(report.get("chart_labels_embedded", 0) or 0) + done
+            _w = report.setdefault("warnings", [])
+            _old = report.get("_chart_note")
+            if _old in _w:
+                _w.remove(_old)
+            report["_chart_note"] = wmsg("chart_label_embedded", n=report["chart_labels_embedded"])
+            _w.append(report["_chart_note"])
+    except Exception as _e:  # noqa: BLE001
+        _sd_note("office._chart_label_pass", _e)
+    return changed
 
 
 def _chart_title_warn(unit):
@@ -1695,9 +1811,14 @@ def _inplace_xml_pass(src_path, dst_path, parts_re, translator, opts, report, pr
                 try:
                     root = etree.fromstring(data, parser=etree.XMLParser(resolve_entities=False, huge_tree=True))
                     changed = False
-                    for unit, rtag, ttag in _xml_units(root, info.filename):
-                        warn = _chart_title_warn(unit) if "/charts/" in info.filename.lower() else None
+                    _is_chart = "/charts/" in info.filename.lower()
+                    # PowerPoint: tieu de bieu do da dich qua python-pptx -> chi dich NHAN (khong dich chong)
+                    _units = [] if (_is_chart and info.filename.lower().startswith("ppt/")) else _xml_units(root, info.filename)
+                    for unit, rtag, ttag in _units:
+                        warn = _chart_title_warn(unit) if _is_chart else None
                         changed = _xml_unit_translate(unit, rtag, ttag, translator, opts, report, progress, warn) or changed
+                    if _is_chart and (opts or {}).get("chart_labels", True):
+                        changed = _chart_label_pass(root, info.filename, translator, opts, report) or changed
                     if info.filename.lower().startswith("xl/"):
                         changed = _xlsx_part_extras(root, info.filename, translator, opts, report) or changed
                     if changed:
@@ -1868,6 +1989,8 @@ def _cmp_text(el):
     ln = el.tag.rsplit("}", 1)[-1] if isinstance(el.tag, str) else ""
     if ln == "t":
         return ""
+    if _is_chart_label_v(el):
+        return ""  # 1.6.8.1: nhan danh muc / ten chuoi cua bieu do (bo nho dem chu) = vung chu duoc dich
     if ln in _HF_TAGS:
         return _hf_sig(el.text or "")
     return (el.text or "").strip()
@@ -2543,10 +2666,10 @@ def _docx_add_picture_captions(data, captions, report):
 
 
 # Luot phu tren file da dich: chi sua chu trong cac phan nay, moi thu khac chep nguyen byte.
-# (Bieu do PPTX da dich tieu de qua python-pptx -> KHONG dich lai de tranh dich chong.)
+# (Bieu do PPTX da dich tieu de qua python-pptx -> o day CHI dich nhan danh muc/ten chuoi (_chart_label_pass).)
 _EXTRA_TEXT_PARTS = {
     ".docx": re.compile(r"^word/(diagrams/(data|drawing)[^/]*\.xml|charts/chart[^/]*\.xml)$", re.I),
-    ".pptx": re.compile(r"^ppt/(diagrams/(data|drawing)[^/]*\.xml|comments/[^/]+\.xml)$", re.I),
+    ".pptx": re.compile(r"^ppt/(diagrams/(data|drawing)[^/]*\.xml|comments/[^/]+\.xml|charts/chart[^/]*\.xml)$", re.I),
 }
 
 
@@ -2610,7 +2733,7 @@ def _hlink_run_empty(h):
     return not "".join(t.text or "" for t in r if isinstance(t.tag, str) and t.tag.rsplit("}", 1)[-1] == "t").strip()
 
 
-def _office_skeleton_diff(src, dst):
+def _office_skeleton_diff_raw(src, dst):
     """So 'khung' goi Office: ten moi phan; phan nhi phan giong byte; phan XML giong
     goc NGOAI vung chu (the, thuoc tinh, so luong, thu tu, gia tri so/vi tri...).
     Tra ve danh sach phan khac (rong = giu du). Khong doc duoc dst -> ['?']."""
@@ -3206,6 +3329,15 @@ def translate_office(src_path, dst_path, translator, opts, progress=None):
             if _kept_units is not None:
                 _report_office_units(_kept_units, report)
                 _lost = []
+        if not _lost and not report.get("dnh_kept_file") and opts.get("fit_selfcheck", True):
+            # v1.6.8.1 (docs/QUY_TAC_DICH_vi.md R4/R5/R7): tu kiem SAU chot do-no-harm - ban dich dai hon khong bi
+            # che/cat/tran (Excel, PowerPoint), chu ghi vao co du trong font; sua duoc thi sua + vang + Can soat.
+            try:
+                from .office_fit import selfcheck as _fit_selfcheck
+
+                _fit_selfcheck(src_path, _tmp, ext, report, opts, sink)
+            except Exception as _sd_e:  # noqa: BLE001
+                _sd_note("office.translate_office", _sd_e)
         if _lost:
             _keep_original_office(src_path, _tmp, _lost, report)
         elif ext == ".xlsx" and sink.get("xlsx_flags") and not report.get("dnh_kept_file"):

@@ -43,7 +43,9 @@ import office_compare as OC  # noqa: E402  (cong cu do dung chung voi cong may t
 
 PASSED, FAILS, TABLE = 0, [], []
 D = tempfile.mkdtemp(prefix="offobj_")
-OPTS = {"src_lang": "en", "dst_lang": "vi", "overwrite": True}
+# v1.6.8.1: suite nay kiem DUONG GHI BAN DICH (dem tung the XML tho). Buoc tu kiem R4/R5 (them kieu o / normAutofit /
+# to vang o thu nho < 50%) duoc kiem rieng, hai chieu, ca tren chinh cac fixture nay: tests/test_v1681_fit.py (R1-R3).
+OPTS = {"src_lang": "en", "dst_lang": "vi", "overwrite": True, "fit_selfcheck": False}
 VI_RAW = re.compile(r"[ăđơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ]", re.I)  # khong gom â/ê/ô (tieng Phap co)
 PFX = "Bản dịch: "
 

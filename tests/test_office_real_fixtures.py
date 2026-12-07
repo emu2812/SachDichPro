@@ -98,7 +98,9 @@ class Boom(BaseException):
 
 
 def opts():
-    return dict(config.DEFAULT_SETTINGS, src_lang="en", dst_lang="vi")
+    # v1.6.8.1: suite nay kiem DUONG GHI BAN DICH (so tung the XML). Buoc tu kiem R4/R5 duoc kiem rieng, hai chieu, ca tren
+    # chinh cac fixture nay: tests/test_v1681_fit.py (R1-R3).
+    return dict(config.DEFAULT_SETTINGS, src_lang="en", dst_lang="vi", fit_selfcheck=False)
 
 
 def sha(p):

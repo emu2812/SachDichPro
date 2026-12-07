@@ -66,6 +66,7 @@ class page_key:
             import os
 
             path, pno = key
+            path = _ALIAS.get(os.path.normcase(os.path.abspath(path)), path)  # 1.6.8.1: PDF boc anh -> anh goc
             st = os.stat(path)
             self.key = (os.path.abspath(path), int(pno), st.st_size, int(st.st_mtime))
         except Exception:  # noqa: BLE001
@@ -78,6 +79,31 @@ class page_key:
 
     def __exit__(self, *a):
         _TL.key = self.prev
+        return False
+
+
+_ALIAS = {}  # 1.6.8.1: duong PDF boc anh (image_pdf) -> anh goc (cung khoa Lens, khong gui lan 2)
+
+
+class alias:
+    """with ocr_lens.alias(pdf_boc, anh_goc): ... - trang cua PDF boc dung khoa Lens cua anh goc."""
+
+    def __init__(self, wrapper, original):
+        import os
+
+        self.k = os.path.normcase(os.path.abspath(wrapper))
+        self.v = original
+
+    def __enter__(self):
+        self.prev = _ALIAS.get(self.k)
+        _ALIAS[self.k] = self.v
+        return self
+
+    def __exit__(self, *a):
+        if self.prev is None:
+            _ALIAS.pop(self.k, None)
+        else:
+            _ALIAS[self.k] = self.prev
         return False
 
 

@@ -16,7 +16,7 @@ import re
 import sys
 
 APP_NAME = "SachDich Pro"
-VERSION = "1.6.8"
+VERSION = "1.6.8.1"
 
 
 # ---------------------------------------------------------------- duong dan
@@ -433,6 +433,8 @@ DEFAULT_SETTINGS = {
     # 1.6.8 0b (PREP-9): xuat Word giu bo cuc kieu chay (app/word_flow.py). V168-NEXT-2: gan vao giao dien -
     # "off" (MAC DINH: chi PDF) | "translation" | "bilingual"; ban cu luu False/True -> gui.word_flow_mode doi
     "word_flow_export": "off",
+    "office_pdf": False,  # R0 CUOI (user 2026-12-07 11:09): mac dinh CHI cung dinh dang; bat tay trong Cai dat
+    # (1.6.8.1 R0: tuy chon them ban PDF bang Office tren may - giu lam lua chon, khong bat san)
     "keep_numbers": True,
     # 1.6.8 B1 (user 2026-12-02 19:52 dong y gui anh trang len Google Lens; 20:10 chon Lens): doc trang
     # scan bang Google Lens (khong dang nhap, khong khoa), chu khac bo doc trong may -> TO VANG. Mac dinh

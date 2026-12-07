@@ -92,7 +92,7 @@ if ($iv.Major -ne 6 -or $iv.Minor -lt 3) { throw "Can Inno Setup 6.3+ (6.x), dan
 
 # Version: MOT nguon duy nhat app/config.py VERSION.
 $cfg = Get-Content "app\config.py" -Raw -Encoding utf8
-$vm = [regex]::Match($cfg, '(?m)^VERSION\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"')
+$vm = [regex]::Match($cfg, '(?m)^VERSION\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?)"')
 if (-not $vm.Success) { throw "Khong doc duoc VERSION trong app\config.py" }
 $appVersion = $vm.Groups[1].Value
 Write-Host "Phien ban app: $appVersion"

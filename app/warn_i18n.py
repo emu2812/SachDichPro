@@ -1584,6 +1584,66 @@ TEMPLATES.update({
         "en": "Text in picture {n} (picture on a PowerPoint layout/master, repeated on many slides) could not be redrawn - original picture kept, translation: {t}",
         "fr": "Le texte de l'image {n} (image d'une disposition/d'un masque PowerPoint, répétée sur plusieurs diapositives) n'a pas pu être redessiné - image d'origine conservée, traduction : {t}",
     },
+    "fit_xlsx_shrink": {
+        "vi": "Excel: {n} ô có bản dịch dài hơn ô (bị ô bên cạnh che) — đã bật \"Thu nhỏ cho vừa ô\"",
+        "en": "Excel: {n} cell(s) with a translation longer than the cell (hidden by the next cell) — \"Shrink to fit\" turned on",
+        "fr": "Excel : {n} cellule(s) dont la traduction dépasse la cellule (masquée par la cellule voisine) — « Ajuster » activé",
+    },
+    "fit_xlsx_row": {
+        "vi": "Excel: {n} dòng cao cố định không đủ chỗ cho bản dịch — đã tăng chiều cao dòng",
+        "en": "Excel: {n} fixed-height row(s) too short for the translation — row height increased",
+        "fr": "Excel : {n} ligne(s) de hauteur fixe trop courte(s) pour la traduction — hauteur augmentée",
+    },
+    "fit_xlsx_flag": {
+        "vi": "Excel: {n} ô thu nhỏ dưới 50% — tô vàng để soát",
+        "en": "Excel: {n} cell(s) shrunk below 50% — highlighted yellow for review",
+        "fr": "Excel : {n} cellule(s) réduite(s) sous 50 % — surlignée(s) en jaune à vérifier",
+    },
+    "fit_pptx_shrink": {
+        "vi": "PowerPoint: {n} khung chữ có bản dịch dài hơn khung — đã tự thu nhỏ chữ cho vừa khung",
+        "en": "PowerPoint: {n} text box(es) with a translation longer than the box — text shrunk to fit",
+        "fr": "PowerPoint : {n} zone(s) de texte dont la traduction dépasse la zone — texte réduit pour tenir",
+    },
+    "fit_pptx_flag": {
+        "vi": "PowerPoint: {n} khung chữ thu nhỏ tới 50% vẫn có thể chưa vừa — tô vàng để soát",
+        "en": "PowerPoint: {n} text box(es) may still not fit at 50% — highlighted yellow for review",
+        "fr": "PowerPoint : {n} zone(s) de texte peut-être encore trop longue(s) à 50 % — surlignée(s) en jaune à vérifier",
+    },
+    "fit_font_fb": {
+        "vi": "Font \"{f}\" thiếu chữ có dấu — {n} chỗ đã đổi sang \"{b}\" (tô vàng để soát)",
+        "en": "Font \"{f}\" lacks accented letters — {n} place(s) switched to \"{b}\" (highlighted yellow for review)",
+        "fr": "La police \"{f}\" n'a pas les lettres accentuées — {n} endroit(s) passé(s) en \"{b}\" (surligné en jaune à vérifier)",
+    },
+    "fit_font_nofb": {
+        "vi": "Font \"{f}\" thiếu chữ có dấu, không tìm được font thay — {n} chỗ tô vàng để soát",
+        "en": "Font \"{f}\" lacks accented letters and no replacement font was found — {n} place(s) highlighted yellow for review",
+        "fr": "La police \"{f}\" n'a pas les lettres accentuées et aucune police de remplacement n'a été trouvée — {n} endroit(s) surligné(s) en jaune à vérifier",
+    },
+    "chart_label_kept": {
+        "vi": "Biểu đồ: {n} nhãn giữ nguyên tiếng gốc (không dịch được / cần xem lại): {t} — hãy sửa tay trong biểu đồ",
+        "en": "Chart: {n} label(s) kept in the original language (not translated / to review): {t} — please edit them in the chart",
+        "fr": "Graphique : {n} étiquette(s) conservée(s) dans la langue d'origine (non traduites / à vérifier) : {t} — à corriger dans le graphique",
+    },
+    "chart_label_embedded": {
+        "vi": "Biểu đồ: đã dịch {n} nhãn trên biểu đồ; bảng số liệu nhúng của biểu đồ (Sửa dữ liệu) vẫn tiếng gốc — nếu bấm Sửa dữ liệu, nhãn sẽ trở về tiếng gốc",
+        "en": "Chart: {n} label(s) translated on the chart; the chart's embedded data sheet (Edit Data) is still in the original language — editing the data brings the original labels back",
+        "fr": "Graphique : {n} étiquette(s) traduite(s) sur le graphique ; la feuille de données intégrée (Modifier les données) reste dans la langue d'origine — la modifier rétablit les étiquettes d'origine",
+    },
+    "img_fallback_pdf": {
+        "vi": "Không vẽ được bản dịch ra ảnh cùng định dạng ({e}) — đã lưu bản dịch dạng PDF thay thế (giữ bố cục)",
+        "en": "Could not draw the translation onto an image of the same format — saved the translation as a PDF instead (layout kept)",
+        "fr": "Impossible de dessiner la traduction sur une image du même format — traduction enregistrée en PDF à la place (mise en page conservée)",
+    },
+    "img_same_fmt_err": {
+        "vi": "Không lưu thêm được ảnh dịch cùng định dạng ({e}) — bản dịch PDF vẫn đã lưu đủ",
+        "en": "Could not also save the translated image in its own format — the PDF translation was saved",
+        "fr": "Impossible d'enregistrer aussi l'image traduite dans son format — la traduction PDF est enregistrée",
+    },
+    "fit_err": {
+        "vi": "Không tự kiểm được độ vừa ô / font của file ({e}) — hãy soát bằng mắt",
+        "en": "Could not self-check cell fit / fonts of this file — please review by eye",
+        "fr": "Impossible de vérifier l'ajustement des cellules / les polices de ce fichier — à vérifier à l'œil",
+    },
     "pc_pic_err": {
         "vi": "Không xử lý được chữ trong ảnh của file này - mọi ảnh giữ nguyên gốc, chữ trong ảnh CHƯA được dịch, cần xem lại bằng tay.",
         "en": "Text inside the pictures of this file could not be processed - all pictures kept as original, text in pictures NOT translated, please review by hand.",

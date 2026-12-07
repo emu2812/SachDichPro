@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sachdich-pro"
-version = "1.6.8"
+version = "1.6.8.1"
 description = "Dich sach moi ngon ngu, OCR cuc chuan, giu nguyen bo cuc - Mien phi 100%"
 requires-python = ">=3.10"
 dependencies = [
