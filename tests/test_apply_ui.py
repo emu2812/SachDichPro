@@ -1141,7 +1141,7 @@ try:
         # Trang thai "Da bo qua" qua _export_layout (status skipped).
         _drain_q()
         _seen_skip = []
-        def _fake_skip(src, dst, translator, opts, tess_cmd=None):
+        def _fake_skip(src, dst, translator, opts, tess_cmd=None, **_kw):  # G-24: progress=
             _seen_skip.append(src)
             return {
                 "src": os.path.basename(src),
@@ -1356,10 +1356,13 @@ try:
                 _mob2.call_count == 0,
                 str(_mob2.call_count),
             )
+            # 1.6.8.2 §11: thong bao KHONG con la hop modal (showinfo chan giao file) ->
+            # dong trang thai + thong bao, cung cau chu.
+            _ln = getattr(_app, "_last_auto_notice", None)
             check(
-                "E27: hien thong bao 'Google vẫn đang chặn'",
-                _msi.called and "Google vẫn đang chặn" in str(_msi.call_args),
-                str(_msi.call_args)[:120],
+                "E27: hien thong bao 'Google vẫn đang chặn' (khong hop chan)",
+                (not _msi.called) and _ln is not None and "Google vẫn đang chặn" in str(_ln),
+                "showinfo=%s notice=%s" % (_msi.called, str(_ln)[:100]),
             )
             check(
                 "E27: co da-xac-minh duoc reset ve False",

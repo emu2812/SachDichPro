@@ -2,10 +2,10 @@
   G1 _after_job_outputs: anh (png/tif/gif) da dich -> vao danh sach xuat, ten "<ten>-vi.<duoi goc>" (GIF -> .pdf)
   G2 anh loi OCR / chua dich duoc -> KHONG xuat file rong
   G3 xuat TAY ("Xuất PDF giữ bố cục") chap nhan anh
-  G4 Cai dat co o "lưu thêm 1 bản PDF" (mac dinh TAT - R0 user 11:09), bat duoc
+  G4 Office mac dinh "Như gốc" (R0); cai dat cu office_pdf=True -> "Như gốc + PDF" (1.6.8.2)
   G5 khong co Office -> bao 1 dong / dot (2 file -> 1 dong), khong loi dot
   G6 co Office (export_pdf gia) -> goi dung (file dich Office -> <ten>-vi.pdf), ghi log "Đã lưu thêm bản PDF"
-  G7 Cai dat TAT -> khong goi Office
+  G7 "Như gốc" -> khong goi Office
   G8 Office bao loi -> 1 dong canh bao, khong loi dot
   G9 thong bao cuoi dot: anh DA co PDF -> khong con cau "chưa lưu được"
   G10 Them thu muc nhan ca .tif / .gif
@@ -104,16 +104,11 @@ try:
     check("G3 xuat tay chap nhan anh", bool(CAP) and CAP[0][0][0] == files["a.png"], CAP)
     check("G3b hop Luu de xuat dung duoi anh (.png), PDF chi la lua chon them", bool(DLG) and DLG[0].get("defaultextension") == ".png"
           and str(DLG[0].get("initialfile", "")).endswith(".png") and CAP and CAP[0][0][1].endswith(".png"), (DLG, CAP))
-    # G4 cai dat
-    v = getattr(app, "office_pdf_var", None)
-    check("G4a Cai dat co o 'lưu thêm 1 bản PDF', mac dinh TAT (R0 user 11:09)", v is not None and v.get() is False
-          and "PDF" in app.t("chk_office_pdf"), v)
-    if v is not None:
-        v.set(True)
-        app._save_settings_saveopen()
-        check("G4b bat duoc (luu BAT)", app.settings.get("office_pdf") is True, app.settings.get("office_pdf"))
-        v.set(False)
-        app._save_settings_saveopen()
+    # G4 cai dat (1.6.8.2: o tick "lưu thêm 1 bản PDF" thay bang "Xuất ra:" Office = Như gốc / PDF / Như gốc + PDF)
+    from app import gui as _G
+    check("G4a Office mac dinh 'Như gốc' (R0 user 11:09)", _G.out_format_of({}, "office") == "same",
+          _G.out_format_of({}, "office"))
+    check("G4b cai dat cu office_pdf=True -> 'Như gốc + PDF'", _G.out_format_of({"office_pdf": True}, "office") == "same_pdf")
     from app import office_pdf as OP
 
     docs = []
@@ -122,7 +117,7 @@ try:
         open(p, "wb").write(b"PK")
         docs.append(p)
     OP.office_installed = lambda p: False
-    app.settings["office_pdf"] = True  # nguoi dung tu BAT (mac dinh tat)
+    _G.set_out_format(app.settings, "same_pdf", "office")  # nguoi dung chon Như gốc + PDF
     app._office_pdf_noticed = False
     LOGS.clear()
     for dp in docs:
@@ -138,7 +133,7 @@ try:
 
     OP.office_installed = lambda p: True
     OP.export_pdf = _fake_export
-    app.settings["office_pdf"] = True  # nguoi dung tu BAT (mac dinh tat)
+    _G.set_out_format(app.settings, "same_pdf", "office")  # nguoi dung chon Như gốc + PDF
     LOGS.clear()
     r = app._office_extra_pdf(os.path.join(D, "o1.docx"), docs[0])
     drain()
@@ -146,10 +141,10 @@ try:
           and os.path.basename(CALL[0][1]) == "o1-vi.pdf", CALL)
     check("G6b log 'Đã lưu thêm bản PDF'", any("Đã lưu thêm bản PDF" in x for x in LOGS), LOGS)
     CALL.clear()
-    app.settings["office_pdf"] = False
+    _G.set_out_format(app.settings, "same", "office")
     app._office_extra_pdf(os.path.join(D, "o1.docx"), docs[0])
     check("G7 Cai dat TAT -> khong goi Office", not CALL, CALL)
-    app.settings["office_pdf"] = True
+    _G.set_out_format(app.settings, "same_pdf", "office")
     OP.export_pdf = lambda src, dst, **k: ("failed", "timeout")
     LOGS.clear()
     app._office_extra_pdf(os.path.join(D, "o2.xlsx"), docs[1])

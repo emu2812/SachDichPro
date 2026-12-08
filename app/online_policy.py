@@ -761,6 +761,11 @@ class PendingUpgrades:
                 data[key]["extra_img"] = os.path.abspath(_xi)
                 data[key]["extra_img_fp"] = (file_fingerprint(_xi) if (report or {}).get("image_output")
                                              else _prev.get("extra_img_fp"))
+            # 1.6.8.2: Word giu bo cuc + PDF gop anh cua file nay (gan boi GUI) -> nang cap lam lai ca cac file do.
+            for _ek in ("extra_words", "extra_merged"):
+                _ev = (report or {}).get(_ek) or _prev.get(_ek)
+                if _ev:
+                    data[key][_ek] = _ev
             _dual = _dual_path_for(dst_path)
             if _dual and os.path.exists(_dual):
                 data[key]["dual"] = os.path.abspath(_dual)
@@ -779,6 +784,30 @@ class PendingUpgrades:
                 return False
             job["extra_pdf"] = os.path.abspath(pdf_path)
             job["extra_pdf_fp"] = file_fingerprint(pdf_path)
+            self._save(data)
+            return True
+
+    def attach_extras(self, dst_path, words=None, merged=None):
+        """1.6.8.2: gan cac file da giao KHAC cua cung ban dich (Word ban dich / song ngu; PDF gop anh) vao viec nang cap
+        cua dst_path -> nang cap online lam lai ca cac file do (chi khi user chua sua/xoa). Khong co viec -> False."""
+        key = _job_key(dst_path)
+        with self._lock:
+            data = self._load()
+            job = data.get(key)
+            if not isinstance(job, dict):
+                return False
+            if words:
+                old = {os.path.normcase(w.get("path", "")): w for w in job.get("extra_words") or []}
+                for w in words:
+                    p = w.get("path")
+                    if p and os.path.exists(p):
+                        old[os.path.normcase(os.path.abspath(p))] = {"path": os.path.abspath(p), "mode": w.get("mode"),
+                                                                     "lang": w.get("lang", "vi"),
+                                                                     "fp": file_fingerprint(p)}
+                job["extra_words"] = list(old.values())
+            if merged and merged.get("path") and os.path.exists(merged["path"]):
+                job["extra_merged"] = {"path": os.path.abspath(merged["path"]), "title": merged.get("title", ""),
+                                       "fp": file_fingerprint(merged["path"])}
             self._save(data)
             return True
 
@@ -991,6 +1020,7 @@ def upgrade_job(translator, job, tesseract_cmd=None, translate_fn=None):
                 rep["image_output"] = _o
         except Exception:  # noqa: BLE001 - anh cu giu nguyen
             pass
+    _remake_extras(job, dst, rep)
     if want_dual:
         dual = job.get("dual") or _dual_path_for(dst)
         # Ban song ngu: chi lam lai khi user chua sua/xoa (khong tao lai).
@@ -1000,6 +1030,113 @@ def upgrade_job(translator, job, tesseract_cmd=None, translate_fn=None):
             except Exception:
                 pass
     return before - after, rep
+
+
+def _fp_same(entry, path):
+    fp = (entry or {}).get("fp")
+    if not path or not os.path.exists(path) or not (isinstance(fp, dict) and fp.get("sha256")):
+        return False
+    now = file_fingerprint(path)
+    return bool(now and not now.get("locked") and now.get("sha256") == fp["sha256"])
+
+
+def merged_replace_pages(merged, title, new_pdf, out):
+    """Thay cac trang cua muc luc `title` trong PDF gop bang trang cua new_pdf (giu thu tu + muc luc). True neu da thay."""
+    import fitz
+
+    if not title:  # 1 anh -> PDF giao la ban chep nguyen cua PDF anh do
+        import shutil
+
+        shutil.copyfile(new_pdf, out + ".tmp")
+        os.replace(out + ".tmp", out)
+        return True
+    with fitz.open(merged) as m, fitz.open(new_pdf) as n:
+        toc = [t for t in m.get_toc() if t[0] == 1]
+        if not toc or title not in [t[1] for t in toc]:
+            return False
+        segs = []
+        for i, t in enumerate(toc):
+            a = t[2] - 1
+            b = (toc[i + 1][2] - 2) if i + 1 < len(toc) else m.page_count - 1
+            segs.append((t[1], a, b))
+        o = fitz.open()
+        new_toc = []
+        for ttl, a, b in segs:
+            new_toc.append([1, ttl, o.page_count + 1])
+            if ttl == title:
+                o.insert_pdf(n)
+            elif b >= a:
+                o.insert_pdf(m, from_page=a, to_page=b)
+        o.set_toc(new_toc)
+        tmp = out + ".tmp"
+        o.save(tmp, garbage=3, deflate=True)
+        o.close()
+    os.replace(tmp, out)
+    return True
+
+
+def _remake_extras(job, dst, rep):
+    """1.6.8.2: sau khi dst (PDF) vua duoc nang cap: dung lai Word giu bo cuc (ban dich / song ngu) tu ban ghi cau truc
+    MOI + thay trang cua anh nay trong PDF gop. File user da sua/xoa -> khong dong vao. Loi -> file cu giu nguyen."""
+    if not isinstance(rep, dict):
+        return
+    sp = rep.get("word_struct_path")
+    words = []
+    for w in job.get("extra_words") or []:
+        w = dict(w)
+        if _fp_same(w, w.get("path")) and sp and os.path.exists(sp):
+            try:
+                from . import word_flow as _wf
+
+                tmpw = os.path.splitext(w["path"])[0] + ".nang-cap-online.docx"
+                wr = _wf.build_docx(sp, dst, tmpw, {"lang": w.get("lang") or "vi", "bilingual": w.get("mode") == "bilingual"})
+                if wr.get("ok") and os.path.exists(tmpw):
+                    os.replace(tmpw, w["path"])
+                    w["fp"] = file_fingerprint(w["path"])
+                    rep.setdefault("extra_words_done", []).append(w["path"])
+                elif os.path.exists(tmpw):
+                    os.remove(tmpw)
+            except Exception:  # noqa: BLE001 - Word cu giu nguyen
+                pass
+        words.append(w)
+    if words:
+        rep["extra_words"] = words
+    if sp and os.path.exists(sp):
+        try:
+            os.remove(sp)
+        except OSError:
+            pass
+    mg = job.get("extra_merged")
+    if isinstance(mg, dict):
+        mg = dict(mg)
+        if _fp_same(mg, mg.get("path")):
+            try:
+                if merged_replace_pages(mg["path"], mg.get("title", ""), dst, mg["path"]):
+                    mg["fp"] = file_fingerprint(mg["path"])
+                    rep["extra_merged_done"] = mg["path"]
+            except Exception:  # noqa: BLE001
+                pass
+        rep["extra_merged"] = mg
+
+
+def _drop_cache_dst(job):
+    """PDF NGUON o cache app (user khong chon PDF - "Chỉ Word" / anh "PDF gộp") het doan cho -> xoa (khong phai file giao)."""
+    try:
+        from . import config as _cfg
+
+        d = os.path.abspath(job.get("dst") or "")
+        ok = False
+        for sub in ("word_only", "img_pdf"):  # CHI 2 thu muc cache cua "Xuất ra" (khong dung cache khac cua app)
+            c = os.path.abspath(os.path.join(_cfg.BASE_DIR, "cache", sub))
+            ok = ok or os.path.normcase(d).startswith(os.path.normcase(c) + os.sep)
+        if d and ok and os.path.exists(d):
+            os.remove(d)
+            try:
+                os.rmdir(os.path.dirname(d))
+            except OSError:
+                pass
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def upgrade_all(translator, store=None, tesseract_cmd=None, translate_fn=None):
@@ -1075,6 +1212,7 @@ def upgrade_all(translator, store=None, tesseract_cmd=None, translate_fn=None):
             remaining = pending_blocks(rep)
             if remaining <= 0:
                 store.remove(job["key"])
+                _drop_cache_dst(job)
             else:
                 store.record(job["src"], job["dst"], job.get("opts"), rep, mode=job.get("mode"))
         elif skip not in ("publish_failed", "locked", "lens_down"):  # lens_down: Lens chua dung lai - khong tinh

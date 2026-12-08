@@ -992,7 +992,7 @@ for lang in langs:
             f"09d-settings-translate-mode_{tag}", None)
         results["states"][f"tm_{tag}"] = {
             "radios": {k: r[1].cget("text") for k, r in app._tm_radios.items()},
-            "menu": [app._mode_menu.entrycget(i, "label") for i in range(app._mode_menu.index("end") + 1)],
+            "menu": [app._mode_menu.entrycget(i, "label") for i in range(app._mode_menu.index("end") + 1) if app._mode_menu.type(i) != "separator"],  # 1.6.8.2: menu co vach ngan (muc OCR 1.6.8) -> TclError -label
             "badge": app._mode_badge.cget("text")}
         app.online_only_var.set(False)
         pump(app, 0.1)

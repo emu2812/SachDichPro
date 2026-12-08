@@ -22,6 +22,18 @@ import re
 import tempfile
 from collections import Counter
 
+# 1.6.8.2 (PC 12-08, Roitt 73-89 ban song ngu: "All strings must be XML compatible"): chu GOC lay tu PDF co the
+# chua ky tu dieu khien (\x00-\x1f tru tab/xuong dong) - Word/XML khong cho phep -> ca file Word song ngu hong.
+# Cac ky tu nay KHONG hien thi (khong phai noi dung) -> bo di; \x0b/\x0c (ngat dong/trang) -> dau cach.
+_XML_BAD = re.compile("[\x00-\x08\x0e-\x1f\ufffe\uffff]")
+
+
+def _xml_safe(t):
+    if not t:
+        return t
+    t = str(t).replace("\x0b", " ").replace("\x0c", " ")
+    return _XML_BAD.sub("", t)
+
 FONT = "Times New Roman"
 DPI = 220
 _SKIP_ROLES = ("table_cell", "in_table")
@@ -90,7 +102,8 @@ def _inside(inner, outer, frac=0.9):
 
 
 def _nows(s):
-    return re.sub(r"\s", "", s or "")
+    # 1.6.8.2: gach noi mem U+00AD (an, chi hien khi ngat dong - PDF goc co, Word noi lai tu) khong phai chu
+    return re.sub(r"[\s\xad]", "", s or "")
 
 
 # ------------------------------------------------------------------ ke hoach (khong can python-docx)
@@ -297,7 +310,28 @@ def _grow_scan_fig_labels(flow, bb):
     return bb
 
 
-def _figures(flow, objs, graphics, stats, gap=4.0, boxes=None):
+def _cell_clusters(tc, flow=(), gap=6.0):
+    """1.6.8.2: o bang -> cac BANG xep chong theo chieu doc. Chi tach o khe doc (> gap pt) CO 1 doan chu khong phai o
+    (vd tieu de "Bang 5.2 ...") nam trong khe va cung cot ngang voi bang; khe giua cac hang cua 1 bang (khong co doan
+    nao) KHONG tach (G1 p5 / G2 p3 that: bang 1 khoi giu nguyen)."""
+    cs = sorted(tc, key=lambda c: c["bbox"][1])
+    x0, x1 = min(c["bbox"][0] for c in cs), max(c["bbox"][2] for c in cs)
+    paras = [r["bbox"] for r in flow if r.get("role") != "header_footer"
+             and min(r["bbox"][2], x1) - max(r["bbox"][0], x0) > 0.3 * max(1.0, r["bbox"][2] - r["bbox"][0])]
+    out, cur, y1 = [], [], None
+    for c in cs:
+        if cur and c["bbox"][1] > y1 + gap and any(
+                y1 - 0.5 <= (b[1] + b[3]) / 2 <= c["bbox"][1] + 0.5 for b in paras):
+            out.append(cur)
+            cur, y1 = [], None
+        cur.append(c)
+        y1 = c["bbox"][3] if y1 is None else max(y1, c["bbox"][3])
+    if cur:
+        out.append(cur)
+    return out
+
+
+def _figures(flow, objs, graphics, stats, gap=4.0, boxes=None, page_size=None):
     """Vung hinh = anh (tru banner) + cum net ve cham nhau (khoang cach <= gap pt) gop lai. Nhan nam trong vung
     (>= 90% dien tich) chi o trong anh. Vung co anh ma nuot > 400 ky tu -> la nen: tach tung anh rieng; vung chi net ve
     nuot > 120 ky tu -> la khung/hop chu: bo (chu giu la chu). Tra [{bbox, labels, order, vector}]."""
@@ -398,6 +432,67 @@ def _figures(flow, objs, graphics, stats, gap=4.0, boxes=None):
                 owner[i] = gi
     for gi, g in enumerate(regs):
         g["labels"] = [i for i in g["labels"] if owner.get(i) == gi]
+    # 1.6.8.2 (PC 12-08 Roitt tr.15 Hinh 2.18): vung hinh (khung net ve quanh hinh + chu thich) chum MOT PHAN 1 doan
+    # chu KHONG phai nhan cua no (chu thich hinh rong hon khung) -> anh cat ra chua nua chu thich, doan do lai vao Word
+    # lan nua = LAP + chu bi cat cut. QUY TAC CHUNG: doan khong phai nhan nam o MEP DUOI (hoac MEP TREN) vung -> cat
+    # vung den sat mep doan; chi cat khi moi nhan van nam tron trong vung (khong lam mat chu trong anh).
+    lab_all = {i for g in regs for i in g["labels"]}
+    # (PC 12-08 Chapel tr.118 trang mo chuong): anh TRANG TRI lon nam DUOI chu (muc luc chuong de len anh) -> >= 3 doan
+    # khong phai nhan cham vung = anh nen duoi chu, khong phai hinh. Cat vung den truoc mep trai cua chu (giu phan anh
+    # khong co chu), nha cac 'nhan' ben phai mep cat ve dong chu binh thuong. Phan con lai qua hep (< 20%) -> bo vung
+    # (chu ve dong chu, anh trang tri khong vao Word) - khong bao gio lap chu.
+    for g in regs:
+        bb = g["bbox"]
+        # chi anh TRAN RA NGOAI trang (anh trang tri tran le, > 5 pt) - hinh that cua sach nam trong trang
+        if not page_size or not (bb[0] < -5 or bb[1] < -5 or bb[2] > page_size[0] + 5 or bb[3] > page_size[1] + 5):
+            continue
+        over = [i for i, r in enumerate(flow) if i not in lab_all and _ov(_rb(r), bb) > 0 and not _inside(_rb(r), bb)]
+        if len(over) < 3:
+            continue
+        cut = min(_rb(flow[i])[0] for i in over + list(g["labels"])) - 0.5
+        # phan anh con lai NAM TRONG TRANG phai rong >= 15% be ngang trang; hep hon = dai trang tri sat le (Chapel
+        # tr.118: 48 pt / 595) -> bo (dai doc cao ca trang se day het chu sang trang sau; khong co chu nao trong no)
+        if min(cut, page_size[0]) - max(bb[0], 0.0) >= 0.15 * page_size[0]:
+            g["bbox"] = [bb[0], bb[1], cut, bb[3]]
+            g["labels"] = [i for i in g["labels"] if _inside(_rb(flow[i]), g["bbox"])]
+            stats["fig_under_text_cut"] += 1
+        else:
+            g["labels"] = []
+            g["drop"] = True
+            stats["fig_under_text_drop"] += 1
+    regs = [g for g in regs if not g.get("drop")]
+    lab_all = {i for g in regs for i in g["labels"]}
+    for g in regs:
+        bb = list(g["bbox"])
+        for i, r in enumerate(flow):
+            if i in lab_all:
+                continue
+            rb = _rb(r)
+            if _ov(rb, bb) <= 0 or _inside(rb, bb):
+                continue
+            h = bb[3] - bb[1]
+            if h <= 0:
+                continue
+            nb = list(bb)
+            if rb[1] > bb[1] + 0.5 * h:        # doan o nua duoi vung -> mep duoi = tren doan
+                nb[3] = rb[1] - 0.5
+            elif rb[3] < bb[3] - 0.5 * h:      # doan o nua tren -> mep tren = duoi doan
+                nb[1] = rb[3] + 0.5
+            else:
+                continue
+            if nb[3] - nb[1] < 0.3 * h:
+                continue
+            # dai cat bo (giua mep cu va mep moi) khong duoc chua net ve / anh nao cua hinh (tru khung bao ca vung) -
+            # neu co -> cat se lam mat 1 phan hinh -> KHONG cat (vd Roitt tr.3: nhan '(a)' sat dinh so do)
+            # chi doan nam TRON chieu doc trong vung (chi loi ra 2 ben = chu thich/doan rong hon khung hinh); doan loi
+            # ra mep tren/duoi (nhan sat mep, vd Roitt tr.3 '(a)' dinh so do) -> giu nhu cu, khong cat vao hinh
+            _vin = min(rb[3], bb[3]) - max(rb[1], bb[1])
+            if _vin < 0.95 * max(0.1, rb[3] - rb[1]):
+                continue
+            if all(_inside(_rb(flow[j]), nb) for j in g["labels"]):
+                bb = nb
+                stats["fig_trimmed"] += 1
+        g["bbox"] = bb
     return regs
 
 
@@ -426,7 +521,7 @@ def plan(struct, lang="vi"):
         flow = [r for r in recs if r.get("role") not in _SKIP_ROLES]
         bx = []
         figs[pn] = (_figures(flow, [dict(o) for o in (pg.get("objects") or [])], pg.get("graphics") or [], stats,
-                             boxes=bx), bx)
+                             boxes=bx, page_size=[float(v) for v in (pg.get("size") or [595, 842])]), bx)
         pg["_boxes"] = [{"bbox": b["bbox"]} for b in bx]
     levels = _heading_levels(pages)
     for pg in pages.values():
@@ -438,6 +533,32 @@ def plan(struct, lang="vi"):
         objs = [dict(o) for o in (pg.get("objects") or [])]
         flow = [r for r in recs if r.get("role") not in _SKIP_ROLES]
         cells = [r for r in recs if r.get("role") == "table_cell"]
+        # 1.6.8.2 (PC 12-08 Chapel tr.120, Truyen nhiem tr.19 that): 1 doi tuong bang cua PDF gom 2 BANG xep chong
+        # (Bang 5.1 + Bang 5.2) -> khung = hop ca 2 bang + doan than bai cot ben -> luoi o khong dung duoc -> CA vung
+        # thanh anh + doan than bai lai vao Word lan nua = LAP chu. QUY TAC CHUNG: tach o khe doc co doan chu (tieu de
+        # bang) - moi cum 1 bang rieng (khung = hop o cua cum), bang sau dung NGAY SAU tieu de cua no.
+        _ob = []
+        for o in objs:
+            if o.get("kind") == "table" and not o.get("image_only"):
+                _tc = [c for c in cells if c["id"] in set(o.get("cells") or [])] or cells
+                _cl = _cell_clusters(_tc, flow) if len(_tc) > 1 else [_tc]
+                if len(_cl) > 1:
+                    for _k, _tcc in enumerate(_cl):
+                        _bb = [min(c["bbox"][0] for c in _tcc), min(c["bbox"][1] for c in _tcc),
+                               max(c["bbox"][2] for c in _tcc), max(c["bbox"][3] for c in _tcc)]
+                        o2 = dict(o, bbox=_bb, cells=[c["id"] for c in _tcc])
+                        if _k:
+                            _y0 = max(c["bbox"][3] for c in _cl[_k - 1])
+                            _cap = [r.get("order", 10 ** 6) for r in flow if r.get("role") != "header_footer"
+                                    and _y0 - 0.5 <= (r["bbox"][1] + r["bbox"][3]) / 2 <= _bb[1] + 0.5
+                                    and min(r["bbox"][2], _bb[2]) - max(r["bbox"][0], _bb[0]) > 0]
+                            if _cap:
+                                o2["order"] = max(_cap) + 0.01
+                        _ob.append(o2)
+                    stats["table_split"] += 1
+                    continue
+            _ob.append(o)
+        objs = _ob
         ph = float((pg.get("size") or [595, 842])[1])
         hf_recs = [r for r in recs if r.get("role") == "header_footer"]
         pit = {"kind": "page", "page": n, "hf_head": [], "hf_foot": [], "spots": []}
@@ -490,6 +611,31 @@ def plan(struct, lang="vi"):
                     and rr.get("role") not in ("formula", "header_footer"):
                 bparts.setdefault(jj["id"], []).append(x)
         pullable = {x for v in bparts.values() for x in v}
+        def _table_item(o, tc):
+            g = None if o.get("image_only") else _table_grid(tc)
+            if g:
+                nrows, ncols, placed, widths = g
+                it = {"kind": "table", "page": n, "bbox": o["bbox"], "nrows": nrows, "ncols": ncols,
+                      "widths": widths, "cells": []}
+                for r0, c0, r1, c1, c in placed:
+                    cs = []
+                    for fr in c.get("flag_rects") or []:
+                        add_spot({"page": n, "why": fr[4], "text": c.get("trans_text") or "",
+                                  "where": "table", "rec": c["id"]}, cs)
+                    it["cells"].append({"r0": r0, "c0": c0, "r1": r1, "c1": c1, "rec": c, "spots": cs})
+                stats["tables"] += 1
+            else:
+                _tk = "table_img_scan" if o.get("image_only") else "table_img"
+                it = {"kind": "table_image", "page": n, "bbox": o["bbox"], "spots": [], "note_key": _tk}
+                add_spot({"page": n, "why": "table_img", "text": _n(lang, _tk), "where": "table_img"},
+                         it["spots"])
+                for c in tc:
+                    for fr in c.get("flag_rects") or []:
+                        add_spot({"page": n, "why": fr[4], "text": c.get("trans_text") or "",
+                                  "where": "table_img", "rec": c["id"]}, it["spots"])
+                stats["table_images"] += 1
+            items.append(it)
+
         for _o, _y, _x, k, i in seq:
             if k == "b":
                 b = boxes[i]
@@ -556,29 +702,7 @@ def plan(struct, lang="vi"):
                 o = objs[i]
                 if o["kind"] == "table":
                     tc = [c for c in cells if c["id"] in set(o.get("cells") or [])] or cells
-                    g = None if o.get("image_only") else _table_grid(tc)
-                    if g:
-                        nrows, ncols, placed, widths = g
-                        it = {"kind": "table", "page": n, "bbox": o["bbox"], "nrows": nrows, "ncols": ncols,
-                              "widths": widths, "cells": []}
-                        for r0, c0, r1, c1, c in placed:
-                            cs = []
-                            for fr in c.get("flag_rects") or []:
-                                add_spot({"page": n, "why": fr[4], "text": c.get("trans_text") or "",
-                                          "where": "table", "rec": c["id"]}, cs)
-                            it["cells"].append({"r0": r0, "c0": c0, "r1": r1, "c1": c1, "rec": c, "spots": cs})
-                        stats["tables"] += 1
-                    else:
-                        _tk = "table_img_scan" if o.get("image_only") else "table_img"
-                        it = {"kind": "table_image", "page": n, "bbox": o["bbox"], "spots": [], "note_key": _tk}
-                        add_spot({"page": n, "why": "table_img", "text": _n(lang, _tk), "where": "table_img"},
-                                 it["spots"])
-                        for c in tc:
-                            for fr in c.get("flag_rects") or []:
-                                add_spot({"page": n, "why": fr[4], "text": c.get("trans_text") or "",
-                                          "where": "table_img", "rec": c["id"]}, it["spots"])
-                        stats["table_images"] += 1
-                    items.append(it)
+                    _table_item(o, tc)
                 continue
             if i in absorbed:
                 continue
@@ -638,9 +762,9 @@ def para_runs(rec):
     runs = rec.get("trans_runs")
     st = rec.get("style") or {}
     if not runs:
-        t = rec.get("trans_text") or rec.get("src_text") or ""
+        t = _xml_safe(rec.get("trans_text") or rec.get("src_text") or "")
         return [(t, bool(st.get("bold")), bool(st.get("italic")), None, bool(rects))]
-    out = [(x.get("text") or "", bool(x.get("bold")), bool(x.get("italic")), x.get("script"), _run_flagged(x, rects))
+    out = [(_xml_safe(x.get("text") or ""), bool(x.get("bold")), bool(x.get("italic")), x.get("script"), _run_flagged(x, rects))
            for x in runs]
     out = [o for o in out]
     if rects and not any(o[4] for o in out):  # co co vang nhung khong manh nao cham khung -> vang ca doan
@@ -742,7 +866,7 @@ def build_docx(struct_path, pdf_path, out_path, opts=None):
             for t, b, it_, scr, y in para_runs(rec):
                 if not t:
                     continue
-                run = par.add_run(t)
+                run = par.add_run(_xml_safe(t))
                 _set_font(run)
                 run.bold = b or None
                 run.italic = it_ or None
@@ -765,7 +889,7 @@ def build_docx(struct_path, pdf_path, out_path, opts=None):
         if not src:
             return None
         q = par_factory()
-        r = q.add_run(src)
+        r = q.add_run(_xml_safe(src))
         _set_font(r)
         r.italic = True
         r.font.size = Pt(9)
@@ -931,7 +1055,7 @@ def build_docx(struct_path, pdf_path, out_path, opts=None):
                      "header": " (" + _n(lang, "in_header") + ")",
                      "formula": " (" + _n(lang, "formula") + ")"}.get(sp["where"], "")
             snip = re.sub(r"\s+", " ", sp.get("text") or "")[:80]
-            r = p.add_run(f"{_n(lang, 'page').format(n=sp['page'])} {_reason(sp['why'], lang)}{where}: {snip}")
+            r = p.add_run(_xml_safe(f"{_n(lang, 'page').format(n=sp['page'])} {_reason(sp['why'], lang)}{where}: {snip}"))
             _set_font(r)
     except Exception as e:  # noqa: BLE001 - bo dung Word khong bao gio lam hong file cu
         report["errors"].append(f"build {type(e).__name__}: {e}")
@@ -969,8 +1093,8 @@ def _run_hits(run, rect, rec):
 # ------------------------------------------------------------------ 8 muc kiem
 def src_line(recs):
     """V168-NEXT-2 song ngu: chu GOC cua cac ho so - CHI khi khac ban dich (cho giu nguyen goc khong lap 2 lan)."""
-    src = " ".join(re.sub(r"\s+", " ", (r.get("src_text") or "")).strip() for r in recs).strip()
-    tr = " ".join(re.sub(r"\s+", " ", (r.get("trans_text") or "")).strip() for r in recs).strip()
+    src = " ".join(re.sub(r"\s+", " ", _xml_safe(r.get("src_text") or "")).strip() for r in recs).strip()
+    tr = " ".join(re.sub(r"\s+", " ", _xml_safe(r.get("trans_text") or "")).strip() for r in recs).strip()
     if not src or _nows(src) == _nows(tr):
         return ""
     return src
@@ -1106,7 +1230,7 @@ def pdf_coverage(struct, pdf_path, lang="vi", pad=2.0, docx_path=None, bilingual
                         if scan and sp.get("alpha", 255) == 0:
                             continue  # lop chu AN (tim kiem) cua trang scan: khong phai chu da ve
                         for c in sp.get("chars", []):
-                            if not c["c"].strip():
+                            if not c["c"].strip() or c["c"] == "\xad":
                                 continue
                             n_pdf += 1
                             cx, cy = (c["bbox"][0] + c["bbox"][2]) / 2, (c["bbox"][1] + c["bbox"][3]) / 2

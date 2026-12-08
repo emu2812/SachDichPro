@@ -38,6 +38,26 @@ còn nếu không được mới sang pdf cơ mà".)
   "Lưu bản dịch vào".
 - Các kiểu xuất thêm (txt, epub, Word văn bản, PDF song ngữ…) chỉ là tùy chọn thêm, không bao giờ thay bản chính.
 
+### R0 từ 1.6.8.2 — ô "Xuất ra:" ở màn hình chính (USER 2026-12-07 22:03–22:13)
+- **Mặc định vẫn là cùng dạng với file đưa vào** (như trên). Người dùng có thể chọn, ngang hàng nhau, ngay từ đầu:
+  - Sách PDF/scan: **PDF giữ bố cục** (mặc định) / **Word giữ bố cục** / **PDF + Word**. Word CHỈ có cho file PDF.
+  - Ảnh: **Ảnh (như gốc)** (mặc định) / **PDF gộp 1 file** / **Ảnh + PDF gộp**. Nhiều ảnh → 1 PDF tìm kiếm được, thứ
+    tự theo tên tự nhiên (IMG_9 trước IMG_10), mỗi ảnh 1 mục lục, lớp chữ = bản dịch (không có lớp chữ gốc ẩn); ảnh từ
+    nhiều thư mục con → mỗi thư mục 1 file `<tên thư mục>-vi.pdf`, trùng tên thì đánh số, không ghi đè. 1 ảnh → "PDF
+    tìm kiếm được".
+  - Word/Excel/PowerPoint: **Như gốc** (mặc định) / **PDF tìm kiếm được** / **Như gốc + PDF**. PDF in bằng Office có
+    trên máy từ chính file đã dịch (Excel: mọi trang tính kể cả trang ẩn và trang bản dịch chữ-trong-ảnh, vừa 1 trang
+    ngang — không cắt cột; PowerPoint: trang chiếu có bản dịch nằm ở ghi chú → thêm 1 trang ghi chú ngay sau trang đó). Không có Office /
+    lỗi → vẫn giao file Office đã dịch + 1 dòng lý do.
+  - Ô tick **"Kèm bản song ngữ"**: làm THÊM bản song ngữ cho mỗi PDF/Word đã chọn; bản chỉ-dịch luôn vẫn được giao.
+- Lựa chọn được nhớ riêng cho từng loại (PDF / ảnh / Office); Cài đặt hiện đúng 3 ô đó (một nguồn, đồng bộ). Danh sách
+  trộn nhiều loại → 1 dòng xám dưới hàng nút nói rõ mỗi loại sẽ ra gì.
+- Đổi lựa chọn được cả khi đang dịch và sau khi xong: file chưa xuất theo lựa chọn mới; file đã xong mà thiếu dạng mới
+  → app làm thêm từ bản dịch đã lưu (không OCR lại, không gọi Google/Lens); **không bao giờ xóa file đã giao**.
+- Nâng cấp online (đoạn chờ Google dịch sau) → làm lại MỌI dạng đã giao của file đó (PDF, Word, PDF gộp ảnh) từ bản
+  dịch mới; file người dùng đã sửa/xóa thì không đụng tới.
+- Word giữ bố cục mà dựng lỗi = lỗi của app phải sửa tận gốc; PDF thay thế chỉ là lưới an toàn cuối để không mất bản dịch.
+
 ## R1 — Hiểu cấu trúc trước
 Trước khi dịch, xác định thứ tự đọc (cột, khung, chú thích ảnh, bảng, đầu/chân trang, câu vắt cột/vắt trang) và vai trò
 từng phần: tiêu đề, thân bài, ô bảng, nhãn, đầu trang, chân trang. Đầu/chân trang và số trang luôn được dịch và giữ.
@@ -65,8 +85,33 @@ Không được đổi, mất hay thêm số/liều/đơn vị/tên thuốc. B�
 
 ## R7 — Không làm đúng được → giữ gốc nhỏ nhất + vàng + Cần soát
 Đơn vị nhỏ nhất: chữ → khối/ô → vùng; chỉ giữ cả trang khi chính trang gốc hỏng/không đọc được (nói rõ lý do). Mỗi chỗ giữ
-gốc được đếm, giải thích và tô vàng đặc. Giới hạn của Google/Lens (chọn từ chưa sát, Lens đọc sót) là giới hạn được nói
-rõ; lỗi do ứng dụng gây ra phải sửa.
+gốc được đếm, giải thích và tô vàng đặc. Giới hạn của bên thứ 3 — Google Dịch, Google Lens, **bộ dịch offline và Tesseract** (user 2026-12-08:
+"offline và online của dịch và OCR đều có giới hạn giống nhau vì đều là bên thứ 3") — (chọn từ chưa sát, đọc sót/sai) là
+giới hạn được nói rõ: tô vàng chỗ phát hiện được, **không chặn, không lặp, không cố đuổi chất lượng**, không thêm kiểm tra
+chất lượng riêng cho chúng; lỗi do ứng dụng gây ra (mất/lặp chữ, bố cục, không ra file, số/liều sai không vàng) phải sửa.
+
+**Thử lại — chỉ khi lần sau có thể khác (user 2026-12-08 07:40/07:45: "khi bạn hiểu giới hạn của OCR và dịch thì sẽ tự
+tối ưu tốt nhất được"):** ứng dụng chỉ tự thử lại lỗi TẠM THỜI (mất mạng, Google bận/429, chờ xác minh CAPTCHA, hết giờ,
+Lens đọc lại chỗ sót 1 lần). KHÔNG BAO GIỜ thử lại vì chất lượng câu chữ/chữ đọc của bên thứ 3 (Google, Lens, bộ dịch
+offline, Tesseract): cùng đầu vào cho cùng kết quả → nhận, tô vàng nếu phát hiện được, giao file. Mọi vòng tự động có điểm
+dừng: tự dịch tiếp mà Google vẫn dùng được nhưng không tiến triển → tối đa 3 lần rồi giữ gốc + vàng + 1 dòng; nâng cấp
+offline→Google không tiến triển → tối đa 3 lần rồi ngừng (bản offline vàng giữ nguyên) + 1 dòng. Chờ Google/CAPTCHA/mạng
+và "Tạm dừng" là chờ do người dùng điều khiển (trạng thái hiện rõ, bấm Dừng để hủy) — giữ nguyên.
+
+**Từ 1.6.8.2 — giao file không bị chặn bởi 1 trang lỗi:** hết đợt dịch, MỌI file đã xong hết trang được giao ngay theo
+"Xuất ra:" (trước đây chỉ giao khi KHÔNG còn trang lỗi nào trong cả đợt → 1 trang lỗi chặn mọi file). Chế độ "Chỉ dịch
+offline": đoạn mà bộ dịch offline không dịch được (giới hạn của bên thứ 3, như Google/Lens — user 2026-12-08) → **không thử lại**, giữ nguyên bản gốc,
+tô vàng đặc trong file, file được giao, **1 dòng** trạng thái/nhật ký nói rõ (muốn dịch bằng Google: chọn "Chỉ dịch online"
+rồi dịch lại file đó) và ứng dụng **ngừng hẹn dịch lại** (trước đây hẹn lại mãi, 0 file ra). Trong một phiên, đoạn bộ dịch offline
+đã từ chối **không bị hỏi lại** (bước xuất bố cục, Word, lượt tự dịch tiếp dùng lại ngay kết quả lần đầu — cùng đầu vào cho
+cùng kết quả; kể cả bản biến thể của cùng đoạn với công thức được thay bằng ô giữ chỗ — cùng chữ → không gửi lại bộ dịch
+offline; và cả câu ghép từ hai nửa cắt qua cột khi cả hai nửa đã bị từ chối); tải thêm bộ dịch offline mới thì đoạn đó được dịch lại thật. Máy thiếu bộ dịch offline vẫn
+đi đường "tải bộ dịch rồi tự dịch tiếp" như cũ. Chế độ (1)/(2): file còn trang chờ Google vẫn chờ tự dịch tiếp như cũ.
+**Không hộp thoại chặn trong lượt tự động (1.6.8.2):** khi ứng dụng tự dịch tiếp (sau xác minh, Google hết chặn, tải xong bộ
+dịch…) mà gặp chuyện cần báo (Google vẫn chặn sau xác minh, thiếu Tesseract, thư mục lưu không ghi được…), ứng dụng **không mở
+hộp thoại phải bấm OK** (trước đây hộp "Google vẫn đang chặn" chờ ~18 phút, 0 file được giao) mà báo bằng dòng trạng thái +
+nhật ký + thông báo của Windows, cùng câu chữ, và đi tiếp/giao file ngay. Hộp hỏi khi chính người dùng bấm (xoá, ghi đè, Dịch…)
+vẫn giữ như cũ.
 
 ---
 

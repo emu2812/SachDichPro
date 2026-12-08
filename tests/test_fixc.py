@@ -153,9 +153,9 @@ try:
     c.translator.probe_online = lambda: False  # hen 5 s luc mo app khong duoc nang cap truoc
     _done = []
 
-    def _wrapped(src, dst, tr, opts, tess=None):
+    def _wrapped(src, dst, tr, opts, tess=None, **kw):  # 1.6.8.2: G-24 them progress= (truoc day TypeError -> A1 [] )
         _mode_start = config.translate_mode_of(c.settings)
-        r = _orig_layout(src, dst, tr, opts, tess)
+        r = _orig_layout(src, dst, tr, opts, tess, **kw)
         _done.append((os.path.basename(src), _mode_start))
         if src == WA:  # user doi "Che do: Online, hoi offline khi loi" trong luc file 2 chua xong
             config.apply_translate_mode(c.settings, "online_ask_offline")

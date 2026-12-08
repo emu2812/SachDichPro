@@ -1773,14 +1773,210 @@ def translate(text, src, dst, terms=None, allow_download=True):
 
     if _cfg.offline_disabled():
         raise OfflineDisabledError("Chế độ chỉ dịch online: không dịch offline")
+    key = _refusal_key(text, src, dst, terms, allow_download)
+    hit = _refusal_get(key)
+    if hit is None:
+        # 1.6.8.2 §10b: bien the o giu cho (FIX-F9d) cua 1 khoi ma CHU THUONG cua khoi
+        # da bi tu choi trong phien -> nhan cung loi tu choi, khong chay mo hinh.
+        _vo = getattr(_LAST, "variant_of", None)
+        if _vo:
+            hit = _origin_get((_vo, argos_code(src), argos_code(dst), _engines_signature()))
+    if hit is None:
+        # 1.6.8.2 §10c: ca cau GHEP tu cap cat qua cot (FIX-F10) ma CA HAI nua da bi
+        # bo offline tu choi trong phien -> nhan ngay loi tu choi, khong chay mo hinh.
+        hit = _pair_refusal(src, dst)
+    if hit is not None:
+        # 1.6.8.2 §10: doan nay DA bi bo dich offline tu choi trong phien ->
+        # cung dau vao = cung ket qua (user 07:45): KHONG chay mo hinh lan 2.
+        msg, problems, output, tried = hit
+        _LAST.engine, _LAST.tried = None, list(tried)
+        _og = getattr(_LAST, "origin", None)
+        if _og and not getattr(_LAST, "variant_of", None) and _refusal_get(key) is not None:
+            _origin_put((_og, argos_code(src), argos_code(dst), _engines_signature()), key)
+        try:
+            from .error_codes import log_event
+
+            log_event("INFO", "E-OFFLINE-MEMO",
+                      f"Doan da bi bo dich offline tu choi trong phien {src}->{dst}: dung lai ket qua, khong goi mo hinh lai")
+        except Exception:
+            pass
+        raise OfflineQualityError(msg, problems=list(problems), output=output)
     try:
         return _translate_checked(text, src, dst, terms, allow_download)
     except OfflineQualityError as e:
         out = _salvage_by_sentence(text, src, dst, terms, allow_download, e)
         if out is None:
             _LAST.engine = None  # khong co ban dich: chi con "da thu"
+            _refusal_put(key, e)
+            _og = getattr(_LAST, "origin", None)
+            if _og and not getattr(_LAST, "variant_of", None):
+                _origin_put((_og, argos_code(src), argos_code(dst), _engines_signature()), key)
             raise
         return out
+
+
+# 1.6.8.2 §10 (UNDERSTAND.md): nho TRONG PHIEN cac doan bo dich offline da tu
+# choi (OfflineQualityError). Do PC gui7 09:34-10:00: 34 lan tu choi cho ~16 doan
+# (dich trang + xuat bo cuc + luot tu dich tiep hoi lai DUNG chu do), pha 1 ~25 phut.
+# Chi nho loi CHAT LUONG (tat dinh); thieu bo/loi tam thoi khong nho; ban dat da co
+# bo nho dich. Khoa gom chu ky bo mo hinh da cai -> tai bo moi = dich lai that.
+REFUSAL_MEMO_MAX = 4096
+_REFUSED = None
+_REFUSED_LOCK = threading.Lock()
+
+
+def _engines_signature():
+    try:
+        pairs = tuple(installed_pairs())
+    except Exception:
+        pairs = ()
+    try:
+        vin = tuple(sorted(k for k in VINAI_DIRS if find_vinai(*k.split("_"))))
+    except Exception:
+        vin = ()
+    try:
+        m2m = bool(find_m2m())
+    except Exception:
+        m2m = False
+    return (pairs, vin, m2m)
+
+
+def _refusal_key(text, src, dst, terms, allow_download):
+    norm = re.sub(r"\s+", " ", str(text or "")).strip()
+    try:
+        tsig = tuple(sorted((str(k), str(v)) for k, v in (terms or {}).items()))
+    except Exception:
+        tsig = (repr(terms),)
+    return (norm, argos_code(src), argos_code(dst), tsig, bool(allow_download), _engines_signature())
+
+
+def _refusal_get(key):
+    global _REFUSED
+    with _REFUSED_LOCK:
+        if not _REFUSED or key not in _REFUSED:
+            return None
+        _REFUSED.move_to_end(key)
+        return _REFUSED[key]
+
+
+def _refusal_put(key, err):
+    global _REFUSED
+    from collections import OrderedDict
+
+    with _REFUSED_LOCK:
+        if _REFUSED is None:
+            _REFUSED = OrderedDict()
+        _REFUSED[key] = (str(err), list(getattr(err, "problems", None) or []),
+                         getattr(err, "output", None), list(getattr(_LAST, "tried", None) or []))
+        _REFUSED.move_to_end(key)
+        while len(_REFUSED) > REFUSAL_MEMO_MAX:
+            _REFUSED.popitem(last=False)
+
+
+def forget_refusals():
+    """Xoa bo nho tu choi (test / khi can)."""
+    global _REFUSED, _REFUSED_ORIGIN
+    with _REFUSED_LOCK:
+        _REFUSED = None
+        _REFUSED_ORIGIN = None
+
+
+# 1.6.8.2 §10b: khoa GOC rut gon cua doan (chu + so, viet thuong; bo khoang trang, dau,
+# o giu cho __XX0__) -> khoa tu choi. translator.translate_paragraph dat goc; pdf_translate
+# goi bien the cong thuc noi dong trong variant_scope(chu thuong cua khoi).
+_REFUSED_ORIGIN = None
+_LOOSE_SLOT_RE = re.compile(r"_{2}[A-Za-z]{2,4}\d+_{2}")
+
+
+def loose_origin(text):
+    t = _LOOSE_SLOT_RE.sub(" ", str(text or "")).lower()
+    return "".join(ch for ch in t if ch.isalnum())
+
+
+def _origin_put(okey, key):
+    global _REFUSED_ORIGIN
+    from collections import OrderedDict
+
+    with _REFUSED_LOCK:
+        if _REFUSED_ORIGIN is None:
+            _REFUSED_ORIGIN = OrderedDict()
+        _REFUSED_ORIGIN[okey] = key
+        _REFUSED_ORIGIN.move_to_end(okey)
+        while len(_REFUSED_ORIGIN) > REFUSAL_MEMO_MAX:
+            _REFUSED_ORIGIN.popitem(last=False)
+
+
+def _origin_get(okey):
+    with _REFUSED_LOCK:
+        if not _REFUSED_ORIGIN or okey not in _REFUSED_ORIGIN:
+            return None
+        key = _REFUSED_ORIGIN[okey]
+        if not _REFUSED or key not in _REFUSED:
+            return None
+        return _REFUSED[key]
+
+
+class _Scope:
+    def __init__(self, attr, text):
+        self.attr, self.val = attr, (loose_origin(text) or None)
+
+    def __enter__(self):
+        self.prev = getattr(_LAST, self.attr, None)
+        setattr(_LAST, self.attr, self.val)
+        return self
+
+    def __exit__(self, *_a):
+        setattr(_LAST, self.attr, self.prev)
+        return False
+
+
+def origin_scope(text):
+    """Doan GOC (chu nguoi dung thay) cua lan dich nay - translator dat."""
+    return _Scope("origin", text)
+
+
+class _PairScope:
+    def __init__(self, texts):
+        self.val = tuple(loose_origin(t) for t in (texts or ()))
+
+    def __enter__(self):
+        self.prev = getattr(_LAST, "pair_of", None)
+        _LAST.pair_of = self.val
+        return self
+
+    def __exit__(self, *_a):
+        _LAST.pair_of = self.prev
+        return False
+
+
+def pair_scope(texts):
+    """1.6.8.2 §10c: lan dich nay la CA CAU ghep tu cac nua `texts` (cap cat qua cot FIX-F10)."""
+    return _PairScope(texts)
+
+
+def _pair_refusal(src, dst):
+    po = getattr(_LAST, "pair_of", None)
+    if not po or len(po) < 2 or not all(po):
+        return None
+    sig = _engines_signature()
+    hits = [_origin_get((h, argos_code(src), argos_code(dst), sig)) for h in po]
+    if not all(h is not None for h in hits):
+        return None  # chi 1 nua bi tu choi -> gui ca cau nhu cu
+    msg = hits[0][0]
+    problems, tried = [], []
+    for h in hits:
+        for x in (h[1] or []):
+            if x not in problems:
+                problems.append(x)
+        for x in (h[3] or []):
+            if x not in tried:
+                tried.append(x)
+    return (msg, problems, None, tried)
+
+
+def variant_scope(plain_text):
+    """Lan dich nay la BIEN THE (o giu cho cong thuc) cua khoi co chu thuong plain_text."""
+    return _Scope("variant_of", plain_text)
 
 
 # fix45 p3d (do that wintest scan, raw p3c/wtt/out_full2 + p3d/probe): 1 cau
