@@ -260,8 +260,8 @@ jobs:
     - name: Dang len muc Releases
       uses: softprops/action-gh-release@v2
       with:
-        tag_name: v1.6.8.1
-        name: SachDich Pro v1.6.8.1 (Windows)
+        tag_name: v1.6.8.2
+        name: SachDich Pro v1.6.8.2 (Windows)
         body: |
           ## Tải về
           - **SachDichPro-Setup.exe** (khuyên dùng): file cài đặt thật. Bấm đúp → chọn ngôn ngữ (Tiếng Việt / English / Français) → đồng ý giấy phép AGPL-3.0 → Cài đặt. Mặc định cài riêng cho tài khoản của bạn vào `%LOCALAPPDATA%\Programs\SachDichPro`, KHÔNG cần quyền quản trị; có tùy chọn cài cho mọi người dùng. Tạo lối tắt trong Start menu (và ngoài Desktop nếu bạn chọn), có mục gỡ cài đặt trong Settings → Apps.
