@@ -4071,7 +4071,12 @@ class Translator:
         (3) giu nguyen, KHONG tu nang cap N3 (chi offline du phong cua (2) moi
         duoc nang cap)."""
         _mode0 = config.translate_mode_of(self.settings)
-        out = self._translate_paragraph_out(para, src, dst, glossary, specialty)
+        # 1.6.8.2 §10b: ghi GOC cua doan cho bo nho tu choi offline (bien the cong thuc
+        # noi dong cua cung khoi khong gui bo offline lan nua).
+        from . import offline_mt as _om_scope
+
+        with _om_scope.origin_scope(para):
+            out = self._translate_paragraph_out(para, src, dst, glossary, specialty)
         if (
             isinstance(out, str)
             and getattr(self, "last_was_offline", False)

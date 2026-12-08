@@ -4712,6 +4712,21 @@ def _protect_neighbor_text(page, planned):
         return []
 
 
+def _protect_neighbor_text_all(page, planned):
+    """1.6.8.2: _protect_neighbor_text lap den khi on dinh. Khoi bi tra ve GIU GOC bi bo khoi `planned` (tai cho) va
+    chu goc cua no tro thanh chu PHAI BAO VE o vong sau (truoc: chi 1 vong -> khung xoa cua khoi ben canh van xoa
+    dong chu cua khoi giu goc = mat chu, PC Roitt tr.79). Tra danh sach moi khoi giu goc."""
+    unsafe = []
+    for _round in range(8):
+        u = _protect_neighbor_text(page, planned)
+        if not u:
+            break
+        for e in u:
+            planned.remove(e)
+        unsafe.extend(u)
+    return unsafe
+
+
 _XCOL_END_RE = re.compile(r"[.!?:;)\]\"”’]\s*$")
 
 
@@ -5364,7 +5379,11 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
                 wa = f"Trang {pno + 1}: {_block_ref(pno, ia)}"
                 wb = f"Trang {pno + 1}: {_block_ref(pno, ib)}"
                 n0 = len(report.get("_flag_where") or [])
-                trans = _translate_one(translator, send, src, dst, glossary, specialty, report, wa)
+                # 1.6.8.2 §10c: ca 2 nua da bi bo offline tu choi -> ca cau khong gui bo offline lan nua
+                from . import offline_mt as _om_p
+
+                with _om_p.pair_scope([A["text"], B["text"]]):
+                    trans = _translate_one(translator, send, src, dst, glossary, specialty, report, wa)
                 if not trans or not trans.strip():
                     return None
                 if fab:
@@ -5539,10 +5558,15 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
                         _a_wruns = _asy[1]
                         _a_runs = _tga[1]
                 else:
-                    _tph = _translate_one(
-                        translator, _at[0], src, dst, glossary, specialty, report,
-                        f"Trang {pno + 1}: {bref}",
-                    )
+                    # 1.6.8.2 §10b: bien the o giu cho cua khoi - chu thuong da bi bo offline tu
+                    # choi trong phien -> bo offline KHONG chay lai (Google van nhan binh thuong).
+                    from . import offline_mt as _om_v
+
+                    with _om_v.variant_scope(b["text"]):
+                        _tph = _translate_one(
+                            translator, _at[0], src, dst, glossary, specialty, report,
+                            f"Trang {pno + 1}: {bref}",
+                        )
             except Exception as _e_sw:
                 log_event("WARNING", "E-LAY-01", f"FIX-F9d: dich khoi cong thuc noi dong loi (khong im lang): {type(_e_sw).__name__}: {_e_sw}")
                 _tph = None
@@ -6194,12 +6218,15 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
             report["consistent_error"] = repr(_e_cs)
     # FIXS-6: khung xoa khong duoc cham chu cua khoi GIU GOC ben canh (so mu, o so, nhan
     # truc); khoi khong thu nho khung duoc -> giu goc khoi do (bao ro, khong tinh da dich).
-    _unsafe = _protect_neighbor_text(page, planned)
+    # 1.6.8.2 (PC 12-08 Roitt tr.79 that: dong cuoi "abolish antibody production to a given antigen stimulus." MAT
+    # khoi PDF): khoi A bi tra ve GIU GOC o vong nay, nhung chu goc cua A da duoc tinh la 'se viet lai' khi thu nho
+    # khung xoa cua khoi B ben canh -> khung xoa cua B van xoa dong cuoi cua A = MAT CHU. Lap lai den khi on dinh:
+    # chu cua khoi vua giu goc tro thanh chu PHAI BAO VE cho cac khoi con lai.
+    _unsafe = _protect_neighbor_text_all(page, planned)
     if _unsafe:
         from .warn_i18n import wmsg
 
         for _e in _unsafe:
-            planned.remove(_e)
             report["skipped_blocks"] += 1
             # FIX-F9: vet vang DUNG khoi bi giu goc (truoc: _fl_cur = khoi xu ly CUOI -> vang nham cho khac,
             # khoi giu goc khong vang) + dong log (truoc: chi co canh bao trong bao cao)
@@ -13195,7 +13222,7 @@ def translate_pdf_layout(src_path, dst_path, translator, opts, tesseract_cmd=Non
             # N3: con doan offline -> ghi viec cho nang cap (het -> xoa).
             # 1.6.8.1: file ANH -> image_pdf tu ghi viec (src = ANH GOC, co anh da giao), khong ghi o day.
             if (not getattr(translator, "_upgrading_offline", False) and hasattr(translator, "online_policy")
-                    and not (opts or {}).get("_image_job")):
+                    and not (opts or {}).get("_image_job")):  # 1.6.8.2: ca PDF nguon o cache ("Chỉ Word") - xem _remake_extras
                 try:
                     from .config import translate_mode_of
                     from .online_policy import PendingUpgrades
