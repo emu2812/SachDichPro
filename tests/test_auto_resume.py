@@ -881,14 +881,26 @@ a.destroy()
 # --- G15: 2 ban cung --resume (tien trinh THAT, run.py) -> ban 2 thoat 0, khong lam gi
 env = dict(os.environ)
 env["SACHDICH_INSTANCE_WAIT_S"] = "3"
+# LD harness (lane D 1.6.8.2): mutex 1-ban la ten CO DINH cua app -> PC dang co 1 SachDich khac chay (ban cai, agent
+# khac) thi tien trinh giu cho in NONE va G15 FAIL o ca cay cu/moi (khong phai loi app). Bo test dung TEN MUTEX RIENG
+# (vi tri du lieu da rieng qua SACHDICH_DATA_DIR) cho ca ban giu cho lan run.py -> doc lap voi moi ban dang chay.
+_TMUTEX = f"SachDichPro_TEST_{os.getpid()}"
+_PATCH = f"import sys; sys.path.insert(0, {ROOT!r}); import app.update as _U; _U.APP_MUTEX_NAME = {_TMUTEX!r}; "
+
+
+def _run_py(*args):
+    code = _PATCH + (f"import runpy; sys.argv = [{os.path.join(ROOT, 'run.py')!r}] + {list(args)!r}; "
+                     f"runpy.run_path({os.path.join(ROOT, 'run.py')!r}, run_name='__main__')")
+    return subprocess.run([sys.executable, "-c", code], env=env, timeout=60, capture_output=True, text=True)
+
+
 holder = subprocess.Popen([sys.executable, "-c", (
-    f"import sys,time; sys.path.insert(0, {ROOT!r}); from app import single_instance as S; "
+    _PATCH + "import time; from app import single_instance as S; "
     "i=S.claim([]); print('PRIMARY' if i else 'NONE', flush=True); time.sleep(25)")],
     stdout=subprocess.PIPE, text=True, env=env)
 first = holder.stdout.readline().strip()
 t0 = time.time()
-r = subprocess.run([sys.executable, os.path.join(ROOT, "run.py"), "--resume"], env=env, timeout=60,
-                   capture_output=True, text=True)
+r = _run_py("--resume")
 dt = time.time() - t0
 holder.kill()
 holder.wait(10)
@@ -900,8 +912,7 @@ for _n in os.listdir(config.BASE_DIR):
     if _n.startswith(AR.STATE_NAME):
         os.remove(os.path.join(config.BASE_DIR, _n))
 t0 = time.time()
-r = subprocess.run([sys.executable, os.path.join(ROOT, "run.py"), "--resume"], env=env, timeout=60,
-                   capture_output=True, text=True)
+r = _run_py("--resume")
 check("G16 --resume khi khong con dot do (tien trinh that) -> thoat 0, khong treo",
       r.returncode == 0 and time.time() - t0 < 30, (r.returncode, r.stderr[-300:]))
 check("G17 0 ket noi mang that suot bo test", not NET_CALLS, NET_CALLS)

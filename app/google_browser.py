@@ -105,6 +105,14 @@ VERIFY_RERAISE_EVERY = 45.0
 EVAL_TIMEOUT = 8.0
 UNREADABLE_RELOAD_AFTER = 30.0
 UNREADABLE_SHOW_AFTER = 60.0
+# 1.6.8.2 D12 (GIOI_HAN 13): pywebview 6.2.1 edgechromium.evaluate_js (ca run_js) cho bang semaphore.acquire() KHONG
+# gioi han; ExecuteScriptAsync bi huy giua luc dieu huong (vd tai lai CUNG URL khi gui lai y het 1 doan) -> callback
+# loi trong ContinueWith -> semaphore khong bao gio nha -> luong doc treo VINH VIEN. Ban 6f chi cho 1 luong treo va
+# moi lan doc sau bao "lan doc truoc chua xong" -> trang KHONG BAO GIO doc lai duoc -> het 600 s. Nay: luong doc treo
+# qua EVAL_ABANDON_AFTER thi BO (luong daemon, chi ton 1 luong cho), doc lai bang luong moi; bo qua
+# EVAL_MAX_ABANDONED lan LIEN TIEP -> GoogleBrowserUnavailableError (app mo lai worker, khong cho 600 s).
+EVAL_ABANDON_AFTER = 20.0
+EVAL_MAX_ABANDONED = 3
 
 
 class BrowserReadTimeout(Exception):
@@ -486,7 +494,18 @@ class PyWebViewDriver(WebViewDriver):
         if pending is not None and pending.is_alive():
             pending.join(min(limit, 1.0))
             if pending.is_alive():
-                raise BrowserReadTimeout("lan doc trang truoc van chua xong")
+                age = time.monotonic() - float(getattr(self, "_eval_started", 0.0) or 0.0)
+                if age < EVAL_ABANDON_AFTER:
+                    raise BrowserReadTimeout("lan doc trang truoc van chua xong")
+                # 1.6.8.2 D12: luong doc treo vinh vien (callback WebView2 bi mat) -> bo, doc bang luong moi
+                self._eval_abandoned = int(getattr(self, "_eval_abandoned", 0) or 0) + 1
+                self._eval_pending = None
+                log_event("WARNING", "E-VERIFY-03",
+                          "Lần đọc trang Google bị treo - bỏ lần đọc đó, đọc lại",
+                          {"stuck_s": round(age, 1), "abandoned": self._eval_abandoned})
+                if self._eval_abandoned > EVAL_MAX_ABANDONED:
+                    raise GoogleBrowserUnavailableError(
+                        "Cua so Google khong doc duoc nua (nhieu lan doc trang bi treo) - mo lai cua so")
         box = {}
 
         def _run():
@@ -497,11 +516,13 @@ class PyWebViewDriver(WebViewDriver):
 
         t = threading.Thread(target=_run, name="gb-eval", daemon=True)
         self._eval_pending = t
+        self._eval_started = time.monotonic()
         t.start()
         t.join(limit)
         if t.is_alive():
             raise BrowserReadTimeout(f"doc trang qua {limit:.0f} s")
         self._eval_pending = None
+        self._eval_abandoned = 0  # 1.6.8.2 D12: dem so lan bo LIEN TIEP
         if "e" in box:
             raise box["e"]
         return box.get("v")
@@ -824,7 +845,10 @@ class GoogleBrowserSession:
         'unknown'. Chi doc (1 lan evaluate_js), khong tai, khong bam.
         Ban cu goi page_verdict(v, {}) -> KeyError o trang dich that -> luon
         'unknown' -> app khong bao gio dich tiep som sau khi user tich."""
-        v = self._poll_once()
+        try:
+            v = self._poll_once()
+        except GoogleBrowserUnavailableError:
+            return "unknown"
         if v is None:
             return "unknown"
         url = v.get("url") or ""
@@ -852,6 +876,8 @@ class GoogleBrowserSession:
     def _poll_once(self):
         try:
             data = self.driver.evaluate_js(_VERDICT_JS)
+        except GoogleBrowserUnavailableError:
+            raise  # 1.6.8.2 D12: cua so khong doc duoc nua -> bao ngay (khong cho mu 600 s)
         except Exception:
             return None
         if not isinstance(data, dict):

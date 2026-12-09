@@ -151,6 +151,32 @@ class OnlinePolicy:
             return "offline"
         return None
 
+    def verification_abort_reason(self):
+        """FIXC5 §18-L5a: ly do cat ngang RIENG lan cho XAC MINH cua so Google
+        (Translator._on_browser_verifying + xu ly VerificationDeferredError).
+        Nhu abort_reason(), CONG chinh sach offline DA NHO (effective() ==
+        "offline"): user da nho "Dịch offline ngay" thi khong co ly do gi
+        ngoi cho tick 600 s trong 1 lan doc trinh duyet - cat ngay, doan dich
+        offline, Google dich lai sau qua duong nang cap. Chi ap cho cho xac
+        minh: abort_reason() giu nguyen cho cac lan cho khac (mat mang het
+        kien nhan VI roi moi offline). "Hỏi"/"Chờ" -> None (van cho);
+        "Chỉ online" -> None (cho theo thiet ke, §17-L4); dang nang cap doan
+        offline -> None (pha 2: cho user tick de nang cap, khong cat)."""
+        reason = self.abort_reason()
+        if reason:
+            return reason
+        if getattr(self.tr, "_upgrading_offline", False):
+            return None
+        if getattr(self.tr, "_upgrade_attempt", False):
+            # FIXC5B §20: lan thu nang cap (do thu / dot nang cap GUI) - file da giao roi, cho user tick o day
+            # khong chan gi; cat ngay thi Google KHONG BAO GIO nang cap duoc khi Google con doi CAPTCHA.
+            return None
+        if self.online_only():
+            return None
+        if self.effective() == "offline":
+            return "offline"
+        return None
+
     def interrupted(self, reason):
         if reason == "stop":
             return OnlineWaitStopped(
@@ -1140,7 +1166,18 @@ def _drop_cache_dst(job):
 
 
 def upgrade_all(translator, store=None, tesseract_cmd=None, translate_fn=None):
-    """Nang cap MOI viec dang cho (dong bo). Tra ve tong so doan nang cap."""
+    """Nang cap MOI viec dang cho (dong bo). Tra ve tong so doan nang cap.
+    FIXC5B §20.7: lam lai file trong ocr_engine.reuse_scope() -> trang scan/anh dung lai ket qua OCR da co trong phien
+    (khong quet lai; mo lai app thi bo nho nay rong -> doc lai nhu cu)."""
+    try:
+        from .ocr_engine import reuse_scope
+    except Exception:  # noqa: BLE001
+        return _upgrade_all_impl(translator, store, tesseract_cmd, translate_fn)
+    with reuse_scope():
+        return _upgrade_all_impl(translator, store, tesseract_cmd, translate_fn)
+
+
+def _upgrade_all_impl(translator, store=None, tesseract_cmd=None, translate_fn=None):
     from .warn_i18n import wmsg
 
     store = store or PendingUpgrades()

@@ -549,8 +549,16 @@ def audit(fmt, src, objects):
     a, b = counts(src), counts(dst)
     sk = office._office_skeleton_diff(src, dst) if hasattr(office, "_office_skeleton_diff") else ["(chua co)"]
     check(f"{fmt}: file KHONG bi giu goc (ban dich dung duoc)", not rep.get("dnh_kept_file"), rep.get("dnh_lost"))
-    check(f"{fmt}: so tung loai doi tuong giong goc", all(b.get(k, 0) == v for k, v in a.items() if k not in ("t", "r", "rPr")),
-          {k: (v, b.get(k, 0)) for k, v in a.items() if b.get(k, 0) != v})
+    # 1.6.8.2 B3: bieu do co nhan tieng Viet -> app ghi RO ten phong chu de (+1 a:latin, +1 a:cs moi bieu do da sua)
+    _cf = int(rep.get("chart_font_fixed") or 0)
+
+    def _same(k, v):
+        if k in ("latin", "cs"):
+            return 0 <= b.get(k, 0) - v <= _cf
+        return b.get(k, 0) == v
+
+    check(f"{fmt}: so tung loai doi tuong giong goc", all(_same(k, v) for k, v in a.items() if k not in ("t", "r", "rPr")),
+          {k: (v, b.get(k, 0)) for k, v in a.items() if not _same(k, v)})
     check(f"{fmt}: vi tri/kich thuoc moi doi tuong giong goc", geo(src) == geo(dst),
           set(geo(src)) ^ set(geo(dst)))
     check(f"{fmt}: noi dung anh giong byte (sha1)", media_sha(src) == media_sha(dst))

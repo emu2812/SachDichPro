@@ -1358,13 +1358,57 @@ def t_browser_worker_start_fails_falls_back_to_requests():
 
 
 def t_browser_worker_deferred_tries_next_provider():
+    # FIXC5 (2026-12-09, §18-L5a): co "de sau" chi co nghia khi chinh sach la
+    # "ask" (user thay hop xac minh, bam "De sau"). Suite nay dat
+    # DEFAULT_POLICY = "offline" (dau file) nen translator tran co
+    # effective() == "offline" -> verification_abort_reason() == "offline" ->
+    # _on_browser_verifying cat ngay lan cho xac minh, doan dich offline,
+    # KHONG danh dau "de sau" (nua sau ham nay kiem hanh vi moi do).
+    # De kiem dung ky vong cu: dat "ask" cho rieng translator nay; khi cong
+    # N3 hoi (on_online_unavailable) mo phong user chon "Dich offline ngay"
+    # (choose_offline_now) - khong co lua chon nay cong cho Google vo han
+    # (probe lai Google -> lai deferred). Chi "ask" tran thoi thi treo.
     d = tempfile.mkdtemp()
     tr = _mk_browser_translator(d, {"Hello": ("deferred",)})
+    tr.settings["offline_fallback_policy"] = "ask"
+
+    def _choose_offline_now(reason, retry_at):
+        tr.choose_offline_now()
+
+    tr.on_online_unavailable = _choose_offline_now
+    tr.on_offline_decision = _choose_offline_now
 
     with _fallback_patch(return_value="Xin chào"):
         out = tr.translate_raw("Hello", "en", "vi")
-    ok = out == "Xin chào" and tr.verification_deferred is True
-    return ok, f"out={out!r} deferred={tr.verification_deferred}"
+    ok_ask = out == "Xin chào" and tr.verification_deferred is True
+    detail_ask = f"ask: out={out!r} deferred={tr.verification_deferred}"
+
+    # FIXC5: chinh sach offline DA NHO (mac dinh cua suite) -> worker bao
+    # trang xac minh thi lan cho bi cat ngay, doan dich offline (last_provider
+    # argos, stats offline +1 - lop tren dung so nay de ghi viec nang cap),
+    # KHONG danh dau "de sau", Google bi chan trong bo nho cho dot nay.
+    # translate_raw KHONG tu ghi PendingUpgrades (viec nang cap do lop xuat
+    # file ghi tu bao cao offline); o day chi kiem cac dau hieu doan da di
+    # offline ma translate_raw ghi nhan duoc.
+    d2 = tempfile.mkdtemp()
+    tr2 = _mk_browser_translator(d2, {"Hello": ("deferred",)})
+    eff2 = tr2.online_policy.effective()
+    with _fallback_patch(return_value="Xin chào"):
+        out2 = tr2.translate_raw("Hello", "en", "vi")
+    ok_off = (
+        eff2 == "offline"
+        and out2 == "Xin chào"
+        and tr2.verification_deferred is False
+        and tr2.last_provider == "argos"
+        and tr2.stats.get("offline", 0) >= 1
+        and tr2.browser_block.is_blocked("google")
+    )
+    detail_off = (
+        f"offline: policy={eff2} out={out2!r} deferred={tr2.verification_deferred} "
+        f"last_provider={tr2.last_provider} offline={tr2.stats.get('offline')} "
+        f"browser_block={tr2.browser_block.is_blocked('google')}"
+    )
+    return ok_ask and ok_off, f"{detail_ask} | {detail_off}"
 
 
 def t_browser_worker_timeout_is_rate_limited_no_url():

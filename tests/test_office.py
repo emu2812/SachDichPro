@@ -570,9 +570,11 @@ check(
 # v1.6.8.1: ban dich gia "[VI] ..." dai hon khung tieu de -> buoc tu kiem (R4) duoc phep thu nho chu + ghi chu Can soat;
 # ngoai ghi chu tu kiem do thi KHONG duoc co canh bao nao.
 _fitn = list(rep_rp.get("fit_notes") or [])
-# v1.6.8.1: nhan bieu do da dich -> 1 dong Can soat ve bang du lieu nhung (co y, 1 dong cho ca file)
+# v1.6.8.1: nhan bieu do da dich -> 1 dong Can soat ve bang du lieu nhung. 1.6.8.2 B2: bang du lieu nhung DA dong
+# bo theo nhan (python-pptx ghi o nhan dung chu nhan) -> cau "van tieng goc" khong con dung -> KHONG con dong nao.
 _chn = [w for w in rep_rp["warnings"] if "Sửa dữ liệu" in w]
-check("r3-pptx: nhan bieu do -> dung 1 dong ghi chu bang du lieu nhung", len(_chn) == 1, _chn)
+check("r3-pptx: nhan bieu do -> bang du lieu nhung da dong bo (khong con ghi chu 'van tieng goc')",
+      len(_chn) == 0 and rep_rp.get("chart_embed_cells", 0) > 0 and not rep_rp.get("chart_embed_missed"), _chn)
 _fitn += _chn
 check("r3-pptx: khong warning (ngoai ghi chu tu kiem R4)", [w for w in rep_rp["warnings"] if w not in _fitn] == [],
       str(rep_rp["warnings"]))

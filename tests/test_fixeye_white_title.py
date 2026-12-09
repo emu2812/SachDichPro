@@ -78,6 +78,27 @@ def bar_and_ink(src_pg, out_pg, rect):
     return float((d < 60).mean()), float((d2 > 300).mean()), tuple(int(v) for v in bar)
 
 
+def yellow_spot(out_pg, rect, bar=None):
+    """FIXC5C §20.6 (luat user: cho loi = NEN VANG DAC, chu doc duoc): (phan diem anh vang dac, phan diem anh chu toi
+    KHAC mau thanh goc - mau thanh toi khong duoc tinh la chu)."""
+    b = region(out_pg, rect).reshape(-1, 3)
+    yel = (b[:, 0] > 225) & (b[:, 1] > 195) & (b[:, 2] < 90)
+    dark = b.sum(axis=1) < 200
+    if bar is not None:
+        dark &= np.abs(b - np.asarray(bar)).sum(axis=1) > 90
+    return float(yel.mean()), float(dark.mean())
+
+
+def spot_ok(src_pg, out_pg, rect, bar_min, ink_min):
+    """Cum chu trang tren thanh mau DAT neu: (a) giu mau thanh + chu thay duoc (FIXEYE-4, khong bi danh dau), HOAC
+    (b) la cho loi da danh dau: nen vang dac + chu toi doc duoc (FIXC5C)."""
+    bar, ink, col = bar_and_ink(src_pg, out_pg, rect)
+    if bar >= bar_min and ink >= ink_min:
+        return True, bar, ink, col
+    yel, dark = yellow_spot(out_pg, rect, col)
+    return (yel >= 0.30 and dark >= 0.01), bar, ink, col
+
+
 def synthetic():
     doc = fitz.open()
     pg = doc.new_page(width=595, height=842)
@@ -100,9 +121,13 @@ def t_synthetic():
     P.translate_pdf_layout(src, dst, Tr(), dict(OPTS))
     s, o = fitz.open(src)[0], fitz.open(dst)[0]
     for name, rect in (("thanh xanh", fitz.Rect(62, 102, 300, 122)), ("thanh do", fitz.Rect(62, 302, 200, 320))):
-        bar, ink, col = bar_and_ink(s, o, rect)
-        check(f"tong hop: {name} van giu mau nen (>=50% diem anh, do {bar:.2f}, mau goc {col})", bar >= 0.5)
-        check(f"tong hop: {name} co chu doc duoc (>=3% diem tuong phan, do {ink:.3f})", ink >= 0.03)
+        ok, bar, ink, col = spot_ok(s, o, rect, 0.5, 0.03)
+        yel, dark = yellow_spot(o, rect, col)
+        check(f"tong hop: {name} giu mau nen + chu doc duoc, hoac cho loi vang dac + chu toi (nen {bar:.2f}, "
+              f"tuong phan {ink:.3f}, vang {yel:.2f}, chu toi {dark:.3f}, mau goc {col})", ok)
+    # phan thanh do KHONG co chu van giu mau (o vang chi dung cho chu, khong to ca thanh)
+    bar, _ink, _col = bar_and_ink(s, o, fitz.Rect(215, 302, 298, 320))
+    check(f"tong hop: phan thanh do ngoai cum chu van giu mau nen (do {bar:.2f})", bar >= 0.9)
     txt = o.get_text()
     check("tong hop: tieu de da dich (chu 'Bảng dịch Table 3.1' co trong lop chu)", "Bảng dịch Table" in txt, txt[:200])
     # than bai chu den tren nen trang: chu goc bi go, chu dich den (hanh vi cu giu nguyen)
@@ -134,13 +159,13 @@ def t_real():
                     if sp["color"] != 0xFFFFFF or len(sp["text"].strip()) < 3:
                         continue
                     r = fitz.Rect(sp["bbox"])
-                    bar, ink, col = bar_and_ink(s, o, r)
+                    ok, bar, ink, col = spot_ok(s, o, r, 0.4, 0.003)
                     if max(col) > 235 and min(col) > 235:
                         continue  # nen goc trang (chu trang an co y) - khong thuoc loi nay
                     n_spot += 1
                     n_bar_ok += bar >= 0.4
                     n_ink_ok += ink >= 0.003
-                    if bar < 0.4 or ink < 0.003:
+                    if not ok:
                         bad.append((pages[k] + 1, sp["text"][:30], round(bar, 2), round(ink, 3)))
     print(f"   sach that: {n_spot} cum chu trang tren nen mau; nen giu {n_bar_ok}, chu thay {n_ink_ok}")
     check(f"sach that: >=10 cum chu trang tren nen mau duoc do (do {n_spot})", n_spot >= 10)

@@ -1321,6 +1321,7 @@ def unload_all():
         _loaded.clear()
         _m2m_cache.clear()
         _vinai_cache.clear()
+    forget_batch_cache()  # §19: mo hinh nap lai / doi goi -> khong dung ket qua cu
 
 
 def _perf_register():
@@ -1578,30 +1579,93 @@ def _keys_ok(masker, src_masked, out):
     return sorted(masker.keys_in(out)) == want
 
 
+# 1.6.8.2 §19 OFFSPEED (UNDERSTAND.md): CUNG DAU VAO -> CUNG KET QUA (user 2026-12-08 07:45:
+# chi thu lai loi tam thoi, khong thu lai vi chat luong ben thu 3). Do that PC C5 (15:09-15:26):
+# 1 doan duoc dua vao mo hinh nhieu lan voi DUNG chuoi do (lan tho / lan che khi khong co so
+# can che, roi dich tung cau lai dua cung cau vao) -> ~25 phut/trang. Nho ket qua mo hinh theo
+# CHINH XAC (mo hinh, chang, beam, CA LO chuoi vao): goi lai dung lo do -> dung ket qua cu,
+# khong chay mo hinh. Lo khac (khac 1 ky tu, them/bot cau, che them so/thuat ngu) -> chay that.
+BATCH_MEMO_MAX = 8192
+_BATCH_MEMO = None
+_BATCH_MEMO_LOCK = threading.Lock()
+BATCH_MEMO_STATS = {"hit": 0, "miss": 0}
+
+
+def forget_batch_cache():
+    """Xoa bo nho ket qua mo hinh (test / khi doi mo hinh)."""
+    global _BATCH_MEMO
+    with _BATCH_MEMO_LOCK:
+        _BATCH_MEMO = None
+        BATCH_MEMO_STATS["hit"] = BATCH_MEMO_STATS["miss"] = 0
+
+
+def _model_ident(a, b, engine):
+    try:
+        if engine == "vinai":
+            path = find_vinai(a, b)
+        elif engine == "m2m":
+            path = find_m2m()
+        else:
+            path = find_model(a, b)
+    except Exception:  # noqa: BLE001
+        path = None
+    return (engine, argos_code(a), argos_code(b), str(path))
+
+
+def _batch_memo(ident, tr, sp, texts, beam=BEAM_SIZE):
+    """_translate_batch co nho theo CA LAN GOI: cung mo hinh + chang + beam + DUNG danh sach chuoi
+    (cung thu tu) -> tra ket qua cu, khong chay mo hinh. Khoa la CA LO chu khong tung chuoi: do that
+    VM (Argos, 82 doan G1_p2+G4_p2) cung 1 cau dich trong lo 16 cau va dich rieng cho ra 2 ban KHAC
+    nhau (lo 16 lap vo nghia, rieng thi dich duoc) -> nho tung chuoi se doi ket qua; nho ca lo thi
+    ket qua GIONG HET lan chay that (mo hinh tat dinh voi cung lo)."""
+    global _BATCH_MEMO
+    from collections import OrderedDict
+
+    if not texts:
+        return []
+    key = (ident, int(beam), tuple(texts))
+    with _BATCH_MEMO_LOCK:
+        if _BATCH_MEMO is not None and key in _BATCH_MEMO:
+            _BATCH_MEMO.move_to_end(key)
+            BATCH_MEMO_STATS["hit"] += 1
+            return list(_BATCH_MEMO[key])
+    outs = _translate_batch(tr, sp, list(texts), beam)
+    with _BATCH_MEMO_LOCK:
+        if _BATCH_MEMO is None:
+            _BATCH_MEMO = OrderedDict()
+        _BATCH_MEMO[key] = tuple(outs)
+        BATCH_MEMO_STATS["miss"] += 1
+        while len(_BATCH_MEMO) > BATCH_MEMO_MAX:
+            _BATCH_MEMO.popitem(last=False)
+    return list(outs)
+
+
 def _translate_hop(a, b, sents, masker, engine=None):
     """Dich 1 chang cho danh sach cau DA CHE. Moi cau tra ve phai giu
     dung bo ma; khong giu duoc -> beam 1 -> dich tung manh giua ma."""
-    tr, sp = _load(a, b, engine or _hop_engine(a, b))
+    eng = engine or _hop_engine(a, b)
+    tr, sp = _load(a, b, eng)
+    ident = _model_ident(a, b, eng)
     units = []  # (index cau, manh)
     for i, s in enumerate(sents):
         for piece in _split_long(sp, s):
             units.append((i, piece))
-    outs = _translate_batch(tr, sp, [u[1] for u in units])
+    outs = _batch_memo(ident, tr, sp, [u[1] for u in units])
     for k, ((_, piece), out) in enumerate(zip(units, outs)):
         if _keys_ok(masker, piece, out) and not _degenerate(piece, out):
             continue
-        retry = _translate_batch(tr, sp, [piece], beam=1)[0]
+        retry = _batch_memo(ident, tr, sp, [piece], beam=1)[0]
         if _keys_ok(masker, piece, retry) and not _degenerate(piece, retry):
             outs[k] = retry
             continue
-        outs[k] = _translate_piecewise(tr, sp, piece, masker)
+        outs[k] = _translate_piecewise(tr, sp, piece, masker, ident)
     joined = {}
     for (i, _), out in zip(units, outs):
         joined.setdefault(i, []).append(out)
     return [" ".join(joined.get(i, [""])) for i in range(len(sents))]
 
 
-def _translate_piecewise(tr, sp, piece, masker):
+def _translate_piecewise(tr, sp, piece, masker, ident=None):
     """Duong cuoi (khong bao gio mat gia tri): tach cau tai cac ma, dich
     rieng tung doan chu, ghep lai voi ma o dung thu tu goc."""
     kre = masker.key_re()
@@ -1612,7 +1676,10 @@ def _translate_piecewise(tr, sp, piece, masker):
         last = m.end()
     parts.append(("t", piece[last:]))
     texts = [p for kind, p in parts if kind == "t" and re.search(r"[^\W\d_]{2,}", p)]
-    trans = dict(zip(texts, _translate_batch(tr, sp, texts))) if texts else {}
+    if ident is not None:
+        trans = dict(zip(texts, _batch_memo(ident, tr, sp, texts))) if texts else {}
+    else:
+        trans = dict(zip(texts, _translate_batch(tr, sp, texts))) if texts else {}
     out = []
     for kind, p in parts:
         if kind == "k":
@@ -2008,6 +2075,25 @@ def _salvage_by_sentence(text, src, dst, terms, allow_download, err):
     n = sum(len(ss) for _l, ss in units if ss)
     if n < 2 or n > SALVAGE_MAX_SENTENCES:
         return None
+    # §19 OFFSPEED (do that PC C5: 9/9 lan dich tung cau KHONG cuu duoc doan nao, 214 s/~800 s):
+    # cau nao da KHONG DAT cong tung cau o MOI lan dich doan vua roi (cung cau, cung mo hinh) thi
+    # dich rieng lai la thu lai vi chat luong ben thu 3 (user 07:45) - va 1 cau khong dat la ca
+    # doan khong cuu duoc -> bo dich tung cau ngay, 0 lan goi mo hinh. Cau chua cham duoc (khong
+    # khop) -> dich tung cau nhu cu.
+    verdicts = getattr(err, "sent_verdicts", None) or {}
+    if verdicts:
+        k = 0
+        for _lead, ss in units:
+            for s in ss or ():
+                k += 1
+                v = verdicts.get(_norm_sent(s))
+                if v is not None and not v[0]:
+                    _log_qa(
+                        f"Dich tung cau: bo qua - cau {k}/{n} da khong dat o moi lan dich doan (cung cau, cung mo hinh,"
+                        f" khong dich lai): " + " | ".join(v[1])[:300]
+                    )
+                    err.problems = list(err.problems) + [f"(dịch từng câu) câu {k}: " + "; ".join(v[1][:2])]
+                    return None
     out_lines = []
     k = 0
     used = []
@@ -2156,6 +2242,7 @@ def _translate_checked(
         check_terms = {str(k).lower(): v for k, v in check_terms.items() if k and v}
     last_out, last_probs, unavail = None, [], []
     seen = set()
+    verdicts = {}  # §19: cau goc -> (da dat o >=1 lan dich doan?, van de lan gan nhat)
     for plan in plans or _plans(src, dst):
         if isinstance(plan, tuple):
             hops = plan
@@ -2187,6 +2274,7 @@ def _translate_checked(
                 kw["raw"] = True
             else:
                 kw.pop("raw", None)
+            _LAST.impl_sents = None
             try:
                 out = _translate_impl(
                     text, src, dst, terms, allow_download, strict=strict, scaled=scaled, **kw
@@ -2204,6 +2292,7 @@ def _translate_checked(
                 _log_qa(f"M2M100 loi {src}->{dst}: {type(e).__name__}: {str(e)[:200]}")
                 unavail.append(OfflineUnavailableError(str(e)[:200]))
                 break
+            pairs = getattr(_LAST, "impl_sents", None)
             out = offline_quality.repair(out, text, src, dst)
             probs = offline_quality.validate(text, out, src, dst, terms=check_terms)
             if not probs and roundtrip and offline_quality.roundtrip_applies(src):
@@ -2225,6 +2314,8 @@ def _translate_checked(
                 _LAST.engine = lbl
                 return out
             last_out, last_probs = out, probs
+            if pairs and len(pairs) >= 2:
+                _sentence_verdicts(pairs, verdicts, src, dst, check_terms)
             eng = "+".join(f"{a}>{b}:{e}" for a, b, e in hops) if hops else "auto"
             _log_qa(
                 f"Ban dich offline {src}->{dst} [{eng}] khong dat kiem tra"
@@ -2232,13 +2323,36 @@ def _translate_checked(
             )
     if not last_probs and unavail:
         raise unavail[0]
-    raise OfflineQualityError(
+    err = OfflineQualityError(
         "Bản dịch offline không đạt kiểm tra chất lượng ("
         + "; ".join(last_probs[:4])
         + ") - không dùng bản này, giữ đoạn để dịch lại bằng dịch vụ trực tuyến",
         problems=last_probs,
         output=last_out,
     )
+    err.sent_verdicts = verdicts
+    raise err
+
+
+def _norm_sent(x):
+    return re.sub(r"\s+", " ", str(x or "")).strip()
+
+
+def _sentence_verdicts(pairs, verdicts, src, dst, check_terms):
+    """§19 OFFSPEED: cham TUNG CAU cua 1 lan dich doan bang dung cong cua dich tung cau
+    (repair + sua chinh ta thuat ngu + validate) - KHONG goi mo hinh. Cau da dat o 1 lan dich
+    doan bat ky -> True (giu lai cho dich tung cau thu)."""
+    from . import offline_quality
+
+    for s_in, s_out in pairs:
+        k = _norm_sent(s_in)
+        if not k or not re.search(r"[^\W\d_]", k):
+            continue
+        if verdicts.get(k, (False, None))[0]:
+            continue
+        o = offline_quality.repair(_fix_term_spelling(s_in, s_out, src, dst), s_in, src, dst)
+        p = offline_quality.validate(s_in, o, src, dst, terms=check_terms)
+        verdicts[k] = (not p, list(p))
 
 
 def _translate_impl(
@@ -2281,16 +2395,20 @@ def _translate_impl(
             plans=[hops[:1]],
             roundtrip=False,
         )
-        return _translate_checked(
-            mid,
-            hops[1][0],
-            dst,
-            terms,
-            allow_download,
-            modes=mode,
-            plans=[hops[1:]],
-            roundtrip=False,
-        )
+        try:
+            return _translate_checked(
+                mid,
+                hops[1][0],
+                dst,
+                terms,
+                allow_download,
+                modes=mode,
+                plans=[hops[1:]],
+                roundtrip=False,
+            )
+        finally:
+            # §19: cap (cau, ban dich) cua CHANG giua khong phai cua doan goc -> khong cham tung cau
+            _LAST.impl_sents = None
     terms = {k.lower(): v for k, v in (terms or {}).items() if k and v}
     if argos_code(src) == "en" and argos_code(dst) == "vi":
         for k, v in _number_phrase_terms(text).items():
@@ -2404,6 +2522,9 @@ def _translate_impl(
         start, n = span
         lead = re.match(r"\s*", lines[li]).group(0)
         out_lines.append(lead + " ".join(x for x in outs[start : start + n] if x))
+    # §19 OFFSPEED: giu (cau goc, ban dich cau) cua lan dich nay cho _translate_checked
+    # cham TUNG CAU (khong goi mo hinh) - xem _salvage_by_sentence.
+    _LAST.impl_sents = [(masker.unmask(sents[i]), masker.unmask(outs[i])) for i in range(len(sents))]
     result = masker.unmask("\n".join(out_lines))
     result = _fix_term_spelling(text, result, src, dst)
     if argos_code(dst) in ("ja", "zh", "zt"):

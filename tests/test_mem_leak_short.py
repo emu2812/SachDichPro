@@ -149,7 +149,11 @@ def run(dst, spill=True, break_incr=False):
         if i in (10, 20, 30, 40):
             if _trim:
                 _trim(0)  # tra bo nho da free ve OS -> RSS = bo nho con giu that
-            rss[i] = proc.memory_info().rss / 2**20
+            _mi = proc.memory_info()
+            # PC 2026-12-09 (final/final_x 4/5): tren Windows .rss = working set, OS cat (trim) khi may thieu RAM
+            # -> ban KHONG spill van thay RAM 'giam' (118->99 MB) -> L1 (phep do tu kiem) sai. Windows: dung
+            # .private (commit, khong bi trim) = bo nho tien trinh giu that. Linux: rss + malloc_trim nhu cu.
+            rss[i] = (getattr(_mi, "private", None) or _mi.rss) / 2**20
 
     saved = (OE.ocr_page, P.SPILL_EVERY, fitz.Document.saveIncr, SR.page_rule_mask)
     OE.ocr_page = _fake_ocr

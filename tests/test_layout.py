@@ -406,6 +406,20 @@ check(
 )
 # E2E: block hon hop kieu xoay 90 do ("Hello " thuong + "world" nghieng)
 # phai dich xong va viet lai VAN XOAY (dir (0,-1)), nam trong o goc.
+
+
+def _only_lone_flag(rep):
+    """1.6.8.2 N4: tu FIXEYE-5 (nhan ngan <= 5 tu dich 1 minh, thieu ngu canh -> to vang 'lone', luat co chu dich) mot
+    khoi 2 tu dung 1 minh tren trang DUOC to vang + 1 dong "trang co 100% dien tich chu to vang" (vi day la chu duy nhat
+    cua trang). Test cu (truoc FIXEYE-5) doi 0 canh bao -> cu. Kiem DUNG: duoc dich, co duy nhat co 'lone', canh bao
+    duy nhat la dong trang-vang do chinh co do."""
+    recs = [r for v in (rep.get("para_records") or {}).values() for r in v]
+    flags = {f for r in recs for f in (r.get("flags") or [])}
+    warns = rep.get("warnings") or []
+    return ("lone" in flags and flags <= {"lone"} and all(r.get("status") == "translated" for r in recs)
+            and all("tô vàng" in str(w) for w in warns))
+
+
 _doc123 = fitz.open()
 _pg123 = _doc123.new_page(width=595, height=842)
 _f123 = fitz.Font("helv")
@@ -437,7 +451,7 @@ _rep123 = translate_pdf_layout(
 )
 check(
     "A-123 E2E: block xoay hon hop duoc dich (khong roi ve giu goc)",
-    _rep123.get("translated_blocks") == 1 and not _rep123.get("warnings"),
+    _rep123.get("translated_blocks") == 1 and _only_lone_flag(_rep123),
     str({k: _rep123.get(k) for k in ("translated_blocks", "skipped_blocks")}) + str(_rep123.get("warnings")),
 )
 _o123 = fitz.open(_out123)
@@ -728,8 +742,8 @@ _rep242 = translate_pdf_layout(
     {"src_lang": "en", "dst_lang": "vi", "specialty": "general", "glossary": {}, "ocr_dpi": 200},
 )
 check(
-    "A-24b: block xoay don-font duoc dich, 0 warning",
-    _rep242.get("translated_blocks") == 1 and not _rep242.get("warnings"),
+    "A-24b: block xoay don-font duoc dich (chi co co lone cua nhan ngan, FIXEYE-5)",
+    _rep242.get("translated_blocks") == 1 and _only_lone_flag(_rep242),
     str({k: _rep242.get(k) for k in ("translated_blocks", "skipped_blocks")}) + str(_rep242.get("warnings")),
 )
 _o242 = fitz.open(_out242)

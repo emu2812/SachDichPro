@@ -89,6 +89,140 @@ try {
 """
 
 
+# ------------------------------------------------------------------ 1.6.8.2 B6: nhan file .doc / .xls / .ppt (dinh dang cu)
+# python-docx / openpyxl / python-pptx chi doc dinh dang MOI. File cu -> doi sang .docx/.xlsx/.pptx bang CHINH Office tren
+# may (SaveAs, phien RIENG an nhu xuat PDF o tren; mo CHI DOC, mat khau gia de file co mat khau bao loi ngay thay vi hien
+# hop thoai), roi dich nhu file moi. File dich ra dang MOI (cung ho: Word/Excel/PowerPoint) - R0. Khong co Office ->
+# khong doi duoc -> 1 dong ly do, khong dich file do (khong bao gio hong ca dot).
+LEGACY_EXTS = {".doc": ".docx", ".xls": ".xlsx", ".ppt": ".pptx"}
+_LEGACY_PROGID = {".doc": "Word.Application", ".xls": "Excel.Application", ".ppt": "PowerPoint.Application"}
+
+_PS_CONV = r"""
+param([string]$kind, [string]$src, [string]$dst, [string]$pidfile)
+$ErrorActionPreference = 'Stop'
+$procName = @{ doc = 'WINWORD'; xls = 'EXCEL'; ppt = 'POWERPNT' }[$kind]
+$before = @(Get-Process -Name $procName -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+$app = $null; $own = $true
+function Mark() {
+  $after = @(Get-Process -Name $procName -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+  $new = @($after | Where-Object { $before -notcontains $_ })
+  if ($new.Count -eq 1) { [string]$new[0] | Out-File -Encoding ascii $pidfile }
+}
+try {
+  if ($kind -eq 'doc') {
+    $app = New-Object -ComObject Word.Application; Mark
+    $app.Visible = $false; $app.DisplayAlerts = 0
+    try { $app.AutomationSecurity = 3 } catch {}
+    $d = $app.Documents.Open($src, $false, $true, $false, 'sd-no-password')
+    $d.SaveAs2($dst, 16)
+    $d.Close([ref]0)
+  } elseif ($kind -eq 'xls') {
+    $app = New-Object -ComObject Excel.Application; Mark
+    $app.Visible = $false; $app.DisplayAlerts = $false
+    try { $app.AutomationSecurity = 3 } catch {}
+    $b = $app.Workbooks.Open($src, 0, $true, [Type]::Missing, 'sd-no-password')
+    $b.SaveAs($dst, 51)
+    $b.Close($false)
+  } else {
+    $own = ($before.Count -eq 0)
+    $app = New-Object -ComObject PowerPoint.Application
+    if ($own) { Mark }
+    try { $app.AutomationSecurity = 3 } catch {}
+    $p = $app.Presentations.Open($src + '::sd-no-password', -1, 0, 0)
+    $p.SaveAs($dst, 24)
+    $p.Close()
+    try { if ($own -and $app.Presentations.Count -gt 0) { $own = $false } } catch {}
+  }
+  'SD_OK'
+} catch {
+  'SD_ERR ' + $_.Exception.GetType().Name
+  exit 3
+} finally {
+  if ($app -ne $null -and $own) { try { $app.Quit() } catch {} }
+  if ($app -ne $null) { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($app) } catch {} }
+}
+"""
+
+
+def is_legacy(path) -> bool:
+    return os.path.splitext(str(path or ""))[1].lower() in LEGACY_EXTS
+
+
+def legacy_target_ext(path):
+    """.doc -> .docx, .xls -> .xlsx, .ppt -> .pptx; khac -> chinh duoi do."""
+    e = os.path.splitext(str(path or ""))[1].lower()
+    return LEGACY_EXTS.get(e, e)
+
+
+def _legacy_installed(ext) -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, _LEGACY_PROGID[ext] + "\\CLSID"):
+            return True
+    except (OSError, KeyError):
+        return False
+
+
+def convert_legacy(src, work_dir, timeout=TIMEOUT_S):
+    """Doi file Office cu sang dinh dang moi (trong work_dir). Tra (status, path_or_reason):
+    ("ok", duong_file_moi) | ("no_office", "") | ("failed", ly_do) | ("unsupported", ""). Khong bao gio raise.
+    Test (khong Office): bien SACHDICH_TEST_LEGACY_CONV = lenh python gia (duoc goi: <lenh> src dst)."""
+    try:
+        ext = os.path.splitext(str(src))[1].lower()
+        if ext not in LEGACY_EXTS:
+            return "unsupported", ""
+        if not os.path.isfile(src):
+            return "failed", "src_missing"
+        os.makedirs(work_dir, exist_ok=True)
+        dst = os.path.join(work_dir, "src" + LEGACY_EXTS[ext])
+        fake = os.environ.get("SACHDICH_TEST_LEGACY_CONV")
+        if fake:
+            r = subprocess.run([sys.executable, fake, os.path.abspath(src), dst], capture_output=True, timeout=timeout)
+            if r.returncode == 0 and os.path.isfile(dst):
+                return "ok", dst
+            return ("no_office", "") if r.returncode == 9 else ("failed", "rc=%d" % r.returncode)
+        if sys.platform != "win32" or not _legacy_installed(ext):
+            return "no_office", ""
+        ps1 = os.path.join(work_dir, "c.ps1")
+        pidf = os.path.join(work_dir, "pid.txt")
+        with open(ps1, "w", encoding="utf-8-sig") as fh:
+            fh.write(_PS_CONV)
+        cmd = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+               "-WindowStyle", "Hidden", "-File", ps1, ext[1:], os.path.abspath(src), dst, pidf]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        try:
+            out, _err = proc.communicate(timeout=timeout)
+            rc = proc.returncode
+        except subprocess.TimeoutExpired:
+            try:
+                own = open(pidf, encoding="ascii").read().strip()
+            except OSError:
+                own = ""
+            _kill(proc.pid)
+            if own.isdigit():
+                _kill(own)  # CHI phien Office app vua tao
+            try:
+                proc.communicate(timeout=10)
+            except Exception:  # noqa: BLE001
+                pass
+            rc, out = -1, b"timeout"
+        text = (out or b"").decode("utf-8", "replace")
+        if rc != 0 or "SD_OK" not in text or not os.path.isfile(dst):
+            why = "timeout" if rc == -1 else (text.strip().splitlines()[-1][:80] if text.strip() else f"rc={rc}")
+            return "failed", why
+        import zipfile
+
+        if not zipfile.is_zipfile(dst):
+            return "failed", "not_ooxml"
+        return "ok", dst
+    except Exception as e:  # noqa: BLE001
+        return "failed", type(e).__name__
+
+
 def supported_ext(path) -> bool:
     return os.path.splitext(str(path or ""))[1].lower() in _PROGID
 

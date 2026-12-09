@@ -1900,6 +1900,29 @@ def _is_offline_missing(err):
     return isinstance(err, OfflineUnavailableError) and not isinstance(err, OfflineDisabledError)
 
 
+
+_SLOT_RE = re.compile(r"__S[DXYZQWVU]\d+__")
+
+
+def _nothing_to_translate(text):
+    """1.6.8.2 D12 (GIOI_HAN 13): doan sau bao ve KHONG co TU nao de dich -> ban dich = chinh doan goc. Gui Google loai
+    doan nay vo ich, va gui lai y het ngay sau do da tung treo 600 s (live A3 2026-12-07 18:37).
+    FIXLIVE L2 (UNDERSTAND §17-L2, live D12 2026-12-09: "__SD0__-E", "__SD0__ M5", "__SD0__ (<50%)" van gui): bo
+    placeholder; phan con lai KHONG co chuoi CHU CAI lien nhau dai >= 2 (so khong tinh) -> khong co tu -> khong gui.
+    1 chu cai co dau / khong phai La-tinh ASCII ("ở", "à", Hy Lap, CJK...) van tinh la TU -> van gui (an toan).
+    Do tren moi kho da ghi (1.187 doan): bo them 51 doan, ca 51 Google tra Y NGUYEN ban goc."""
+    t = text or ""
+    if not t.strip():
+        return False
+    rest = _SLOT_RE.sub("", t)
+    for run in _LETTER_RUN_RE.findall(rest):
+        if len(run) >= 2 or not ("a" <= run.lower() <= "z"):
+            return False
+    return True
+
+
+_LETTER_RUN_RE = re.compile(r"[^\W\d_]+")
+
 class Translator:
     # FIXM: ``settings`` doc qua property de ``mode3_scope`` (duoi) co the cho LUONG
     # dang xuat lai trang da dich o che do (3) dung ban sao cai dat (3). Ngoai pham vi
@@ -1952,6 +1975,12 @@ class Translator:
         # NetworkBlock()): chan Google cua DUONG TRINH DUYET chi trong bo
         # nho, khong bao gio ghi file cooldown (lan chay sau khong bi chan).
         self.browser_block = ProviderCooldown(disk=False)
+        # FIXC5B §20: dem so lan Google THAT tra loi (ban dich khong rong) - GUI dung de biet 1 dot nang cap
+        # co thuc su toi duoc Google hay chi bi chan/xac minh/cat ngay (khong tinh la "ket" khi Google khong tra loi).
+        self.google_answers = 0
+        # FIXC5B §20: dang trong 1 LAN THU NANG CAP (do thu Google / dot nang cap GUI) -> chinh sach offline DA NHO
+        # KHONG cat lan cho xac minh (cho user tick cua so Google that), giong _upgrading_offline.
+        self._upgrade_attempt = False
         # N3 (user 2026-11-24 22:00): online mat giua chung -> KHONG am tham
         # dich offline; chinh sach ask/wait/offline + nang cap doan offline.
         from .online_policy import OnlinePolicy
@@ -1962,6 +1991,10 @@ class Translator:
         self.stats = {"cache_hit": 0, "translated": 0, "fallback": 0, "offline": 0, "offline_engines": {}, "errors": []}
         self.last_provider = None
         self._offline_hint = None
+        # FIXC5 §18-L5a: translate_raw vua tra ban dich offline THO
+        # (cong chat luong tu choi) -> _qa_raw_pending = danh sach van
+        # de, lop tren (_translate_paragraph_core) tieu thu + danh dau
+        # vang. None = lan goi vua roi khong phai ban tho.
         # fix45 final S4 (G3 MAJOR-4): ngon ngu goc da nhan dien cua TRANG/tai lieu
         # (pdf_translate dat moi trang khi user chon "Tu dong"). Khoi ngan ("Page 1")
         # langdetect khong doan duoc -> dung goi y nay (cung he chu) thay vi "auto".
@@ -2189,24 +2222,41 @@ class Translator:
         # V168-NEXT-7c (live 06/12 09:26, PC): worker da nhan ra trang xac minh va dua cua
         # so len NGAY, nhung log khong ghi gi toi khi het 600 s -> khong truy vet duoc. Ghi
         # 1 dong ngay luc bat dau cho (moi lan cho 1 dong, khong lap).
+        # realfix B2: user da chon "Dịch offline ngay" (hoac dang Tam dung /
+        # Dung) -> khong giu doan nay cho xac minh 600 s: huy ngay.
+        # FIXC5 §18-L5a: chinh sach offline DA NHO (effective() == "offline")
+        # cung cat ngay lan cho xac minh nay (verification_abort_reason):
+        # truoc day abort_reason() chi biet lua chon TRONG phien nen dot C5
+        # ngoi het 600 s trong 1 lan doc trinh duyet du offline da hieu luc.
+        try:
+            reason = self.online_policy.verification_abort_reason()
+        except Exception:  # noqa: BLE001
+            reason = None
         if not getattr(self, "browser_verification_active", False):
             try:
-                log_event(
-                    "WARNING",
-                    "E-VERIFY-02",
-                    "Google cần bạn xác minh trong cửa sổ Google Dịch - đã đưa cửa sổ lên, chờ bạn tick",
-                    {"provider": "google", "kind": "captcha" if "sorry" in (url or "") or not url else "page"},
-                )
+                if reason == "offline" and self.online_policy.abort_reason() is None:
+                    # Khong phai user vua bam: chinh sach da nho tu truoc -
+                    # log ro app KHONG cho tick (doan dich offline ngay,
+                    # Google dich lai sau qua duong nang cap), khong ghi
+                    # "cho ban tick" nhu truoc.
+                    log_event(
+                        "INFO",
+                        "E-VERIFY-02",
+                        "Google cần xác minh nhưng đã nhớ 'Dịch offline ngay' - dừng chờ xác minh, dịch tiếp offline",
+                        {"provider": "google", "policy": "offline",
+                         "kind": "captcha" if "sorry" in (url or "") or not url else "page"},
+                    )
+                else:
+                    log_event(
+                        "WARNING",
+                        "E-VERIFY-02",
+                        "Google cần bạn xác minh trong cửa sổ Google Dịch - đã đưa cửa sổ lên, chờ bạn tick",
+                        {"provider": "google", "kind": "captcha" if "sorry" in (url or "") or not url else "page"},
+                    )
             except Exception:  # noqa: BLE001
                 pass
         self.browser_verification_active = True
         self.last_browser_verification_url = url
-        # realfix B2: user da chon "Dịch offline ngay" (hoac dang Tam dung /
-        # Dung) -> khong giu doan nay cho xac minh 600 s: huy ngay.
-        try:
-            reason = self.online_policy.abort_reason()
-        except Exception:  # noqa: BLE001
-            reason = None
         if reason:
             # FIXG-P (G3f-M4-D): cat vi che do (3) (khong phai "Dịch offline ngay")
             if reason == "offline" and self.online_policy.offline_mode():
@@ -2571,7 +2621,11 @@ class Translator:
                 if config.translate_mode_of(self.settings) in ("offline_only", "unknown"):
                     raise self.online_policy.interrupted("offline") from None
                 raise OnlineWaitInterrupted("mode") from None
-            reason = _creason and self.online_policy.abort_reason()
+            # FIXC5 §18-L5a: ly do CAT NGANG lan cho nay co the den tu chinh
+            # sach offline DA NHO (verification_abort_reason), khong chi lua
+            # chon trong phien: abort_reason() cu tra None -> roi vao duong
+            # hoan xac minh va doan that bai thay vi dich offline.
+            reason = _creason and self.online_policy.verification_abort_reason()
             if reason:
                 # realfix B2 (N3): lenh huy do USER chon (offline ngay / tam
                 # dung / dung), KHONG phai 'De sau' -> khong danh dau de sau
@@ -2583,7 +2637,11 @@ class Translator:
                         self.browser_block.mark_blocked("google", retry_after=_google_block_seconds(None))
                     except Exception as _sd_e:  # noqa: BLE001
                         _sd_note("translator._ask", _sd_e)
-                log_event("INFO", "E-NET-03", "Người dùng đã chọn - dừng chờ xác minh Google ngay", {"reason": reason})
+                if reason == "offline" and self.online_policy.abort_reason() is None:
+                    # FIXC5: cat vi chinh sach DA NHO, khong phai user vua bam.
+                    log_event("INFO", "E-NET-03", "Đã nhớ 'Dịch offline ngay' - dừng chờ xác minh Google, dịch tiếp offline", {"reason": reason})
+                else:
+                    log_event("INFO", "E-NET-03", "Người dùng đã chọn - dừng chờ xác minh Google ngay", {"reason": reason})
                 raise self.online_policy.interrupted(reason) from None
             self.defer_google_verification()
             raise
@@ -2937,6 +2995,7 @@ class Translator:
             out = call(chunk, src, dst)
             if not out or not str(out).strip():
                 raise InvalidResponseError("Google trả về rỗng")
+            self.google_answers = int(getattr(self, "google_answers", 0) or 0) + 1  # FIXC5B §20
             return out
 
         from .google_batch import abortable_waits
@@ -2988,10 +3047,16 @@ class Translator:
     def probe_online(self, text="The heart pumps blood through the body.", src="en", dst="vi"):
         """Thu 1 request online that (bo offline). True = Google (hoac Libre
         URL rieng) dich duoc -> co the nang cap doan offline."""
+        # FIXC5B §20 (c5g 16:45:27): lan thu nay la buoc dau cua NANG CAP -> Google hien CAPTCHA that thi CHO user
+        # tick (khong cat ngay vi chinh sach offline da nho - truoc day cat 6,7 s, user tick khong ai nhan).
+        _saved = getattr(self, "_upgrade_attempt", False)
+        self._upgrade_attempt = True
         try:
             out = self._online_only_raw(text, src, dst)
         except Exception:
             return False
+        finally:
+            self._upgrade_attempt = _saved
         return bool(out and out.strip()) and getattr(self, "last_provider", None) != "argos"
 
     def notify_mode_changed(self):
@@ -3087,6 +3152,11 @@ class Translator:
         verification_exc = None
         self.last_verification_url = None
         self.last_provider = None
+        # FIXC5 §18-L5a: ban dich offline THO tot nhat khi cong kiem tra
+        # chat luong tu choi (OfflineQualityError mang .output). Chi dat khi
+        # provider argos loi kieu nay; xoa moi lan goi (xem ben duoi).
+        self._qa_raw_pending = None
+        qa_raw = None
         chain = self._provider_chain()
         # Bo provider dang bi chan (cooldown ghi dia) khoi chuoi truoc
         # khi thu - khoi mat luot goi vo ich vao provider dang bi chan.
@@ -3402,6 +3472,16 @@ class Translator:
                     continue
                 if provider == "argos" and _is_offline_missing(e):
                     offline_missing = True  # FIXB MINOR-6: thieu goi/thu vien offline
+                # FIXC5 §18-L5a: cong kiem tra offline tu choi NHUNG van co
+                # ban dich tho tot nhat trong .output (offline_mt giu lai):
+                # ghi nho de cuoi ham co the tra ban tho thay vi bao doan
+                # loi (chi khi chinh sach offline dang hieu luc - xem
+                # ben duoi). Loi that su (thieu goi, loi cung, khong co
+                # .output) khong vao day -> doan van loi nhu cu.
+                if provider == "argos" and type(e).__name__ == "OfflineQualityError":
+                    _raw = getattr(e, "output", None)
+                    if isinstance(_raw, str) and _raw.strip() and _raw.strip() != text.strip():
+                        qa_raw = (_raw, list(getattr(e, "problems", None) or []))
                 errors.append(_user_msg(f"{provider} [{code}]: {e}"))
                 self._note_error(f"{provider}: {e}")
                 log_event("WARNING", code, f"{provider} loi: {e}", {"provider": provider})
@@ -3428,6 +3508,50 @@ class Translator:
             raise VerificationDeferredError(
                 "Đã để xác minh Google sau - bấm Tiếp tục dịch khi sẵn sàng: " + " | ".join(self._user_errors(errors))
             )
+        # FIXC5 §18-L5a (dot C5: 59 E-OFFLINE-QA + 16 E-TR-04 -> 15 doan loi):
+        # cong kiem tra offline tu choi ban dich NHUNG ban tho van la ban
+        # dich tot nhat hien co - tra no thay vi bao doan loi. Doan duoc
+        # tinh la da dich-tam (offline + to vang "Cần soát" o lop tren),
+        # Google dich lai sau qua duong nang cap. Chi khi: chinh sach
+        # offline dang hieu luc (nho "Dịch offline ngay" / chi offline);
+        # KHONG phai luc Google da tra loi nhung bi kiem tra loai (E-TR-05
+        # giu nguyen); KHONG phai trong dot nang cap offline (luc do
+        # phai doi Google that). Loi that su (thieu goi, loi cung, khong
+        # co ban tho) thi qa_raw la None -> doan van loi nhu cu.
+        # Dat SAU 2 lan raise xac minh o tren: Google can CAPTCHA thi
+        # van mo trinh duyet cho user tick nhu cu, khong bi ban tho che.
+        if qa_raw is not None and not google_rejected and not getattr(self, "_upgrading_offline", False):
+            try:
+                _offline_ok = self.online_policy.effective() == "offline"
+            except Exception:  # noqa: BLE001
+                _offline_ok = False
+            if _offline_ok:
+                _raw, _problems = qa_raw
+                log_event(
+                    "WARNING",
+                    "E-TR-04",
+                    "Bản dịch offline chưa đạt kiểm tra chất lượng - giữ bản thô để dịch tiếp, tô vàng 'Cần soát', Google dịch lại sau",
+                    {"provider": "argos"},
+                )
+                self.last_provider = "argos"
+                self._qa_raw_pending = list(_problems) or ["chưa đạt kiểm tra chất lượng"]
+                if self._primary_provider() != "argos":
+                    self.stats["fallback"] = self.stats.get("fallback", 0) + 1
+                self.stats["offline"] = self.stats.get("offline", 0) + 1
+                # fix45 final S1: dem theo ENGINE THAT (nhu duong thanh cong).
+                _eng = getattr(self, "last_offline_engine", None) or "none"
+                _oe = self.stats.setdefault("offline_engines", {})
+                _oe[_eng] = _oe.get(_eng, 0) + 1
+                # Bao GUI 1 lan moi khi chuyen sang offline (nhu duong thanh cong).
+                if not getattr(self, "_offline_announced", False):
+                    self._offline_announced = True
+                    cb = getattr(self, "on_offline", None)
+                    if cb:
+                        try:
+                            cb()
+                        except Exception as _sd_e:  # noqa: BLE001
+                            _sd_note("translator.translate_raw", _sd_e)
+                return _raw
         if identical_fallback is not None:
             # fix44: dich vu online da tra loi (y nguyen) - nhan ket qua do
             # thay vi bao ca doan loi (giong cach VI-Translate nhan ket qua).
@@ -3807,6 +3931,8 @@ class Translator:
                 continue
             if not text.strip():
                 continue
+            if _nothing_to_translate(text):
+                continue  # 1.6.8.2 D12: doan chi con placeholder/so/dau cau -> KHONG gui Google (ca trong lo gop)
             _src = self._resolve_src(text, src, dst)  # FIXT-4: cung khoa voi translate_raw
             chunks = _split_google_chunks(text)
             if len(chunks) != 1:
@@ -3917,6 +4043,7 @@ class Translator:
                         out = _google_translate(joined, _src, dst)
                     if not out or not str(out).strip():
                         raise InvalidResponseError("Google trả về rỗng")
+                    self.google_answers = int(getattr(self, "google_answers", 0) or 0) + 1  # FIXC5B §20
                     return out
 
                 from .google_batch import GOOGLE_PACE as _gp
@@ -4235,7 +4362,7 @@ class Translator:
         # V168-NEXT-8b (A3 live 18:27-18:37): doan CHI con placeholder / dau cau sau bao ve (vd nhan hinh "IL-2" ->
         # "__SD0__") khong co gi de dich -> KHONG gui Google (truoc day gui "__SD0__" 2 lan lien, lan 2 treo 600 s roi
         # bao "het thoi gian cho xac minh" du trang Google binh thuong). Ban dich = chinh doan goc (khoi phuc slot).
-        if slots and not re.sub(r"__S[DXYZQWVU]\d+__|[\W_]", "", text):
+        if _nothing_to_translate(text):  # 1.6.8.2 D12: ca doan chi so (khong slot, keep_numbers tat) cung vay
             self._offline_hint = None
             self.stats["slot_only_skip"] = self.stats.get("slot_only_skip", 0) + 1
             return restore_protected_text(text, slots)
@@ -4250,6 +4377,14 @@ class Translator:
         finally:
             self._offline_hint = None
             self._skip_argos = False
+        # FIXC5 §18-L5a: translate_raw vua tra ban dich offline THO (cong
+        # chat luong tu choi). Danh dau "cần kiểm tra" (E-TR-04) NGAY de
+        # lop tren to vang + dang ky nang cap; chi kiem tra cau truc o
+        # buoc 5 (xem _validate_qa_raw), khong kiem tra lai so/thuat ngu.
+        _qa_problems = getattr(self, "_qa_raw_pending", None)
+        self._qa_raw_pending = None
+        if _qa_problems is not None:
+            self._mark_qa_raw_review(_qa_problems)
         if not self._last_from_prefetch:
             # Khong gui request (lay tu lo prefetch) -> khong can gian cach.
             time.sleep(self._inter_request_delay(self.last_provider))
@@ -4261,8 +4396,15 @@ class Translator:
         # khong duoc luu - khong luu thi lan sau dich lai dung, luu
         # roi thi sai mai mai. Loi -> raise (lop tren xu ly fail-closed
         # tung block: giu nguyen ban goc, dem loi_dich).
+        # FIXC5 §18-L5a: ban dich offline THO chi kiem tra cau truc
+        # (sot placeholder) qua _validate_qa_raw - khong kiem tra lai
+        # so/thuat ngu roi thu lai provider khac (Google dang bi chan
+        # -> doan loi). Doan thuong kiem tra day du nhu cu.
+        if _qa_problems is not None:
+            self._validate_qa_raw(para, slotted, raw_out, out, slots, slot_open)
         try:
-            self._validate_translation(para, slotted, raw_out, out, slots, slot_open)
+            if _qa_problems is None:
+                self._validate_translation(para, slotted, raw_out, out, slots, slot_open)
         except RuntimeError as bad_exc:
             # fix44: ban dich hong cua 1 dich vu -> thu NGAY dich vu ke tiep
             # (1 lan, bo dich vu vua hong) thay vi bo ca doan.
@@ -4298,8 +4440,19 @@ class Translator:
             finally:
                 self._exclude_providers = None
                 self._offline_hint = None
+            # FIXC5 §18-L5a: luot thu lai cung co the tra ban dich offline
+            # THO (vd Google bi loai vi so, thu lai sang offline) - nhan
+            # co vang nhu luot dau, chi kiem tra cau truc.
+            _qa2 = getattr(self, "_qa_raw_pending", None)
+            self._qa_raw_pending = None
+            if _qa2 is not None and _qa_problems is None:
+                _qa_problems = _qa2
+                self._mark_qa_raw_review(_qa2)
             out = restore_protected_text(raw_out, slots)
-            self._validate_translation(para, slotted, raw_out, out, slots, slot_open)
+            if _qa_problems is not None:
+                self._validate_qa_raw(para, slotted, raw_out, out, slots, slot_open)
+            else:
+                self._validate_translation(para, slotted, raw_out, out, slots, slot_open)
         if off_cached and _echoes_source(para, out, off_cached, src, dst):
             # MINORFIX-C A5(5): dang NANG CAP 1 doan offline ma dich vu online tra lai
             # NGUYEN VAN ban goc (dich vu khong dich duoc / lo loi) -> KHONG nhan im lang
@@ -4344,9 +4497,13 @@ class Translator:
             self._mark_offline()
             if _provider != "argos":
                 _put_provider = "argos"
-        if _flagged:
+        if _flagged or _qa_problems is not None:
             # Doan "cần kiểm tra" KHONG luu TM: luu roi lan sau trung cache se
             # mat co (cho qua im lang); khong luu -> lan sau dich lai qua cong.
+            # FIXC5 §18-L5a: ban dich offline THO cung vay - KHONG vao TM vinh
+            # vien (phien khac trung TM se tra ban tho nhu ban offline sach,
+            # mat co vang). Trong phien nay cong tu choi da nho (refusal memo
+            # cua offline_mt) nen dich lai nhanh, khong chay lai mo hinh.
             self.stats["translated"] += 1
             if _put_provider != "argos":
                 self._flag_memo_put(para, out, src, dst, specialty, glossary, _mg, _provider, _rv0, _tfa)
@@ -4666,6 +4823,45 @@ class Translator:
             f"Bản dịch online lệch ký hiệu, đã giữ bản dịch và gắn cờ '{REVIEW_MARK}'",
             {"provider": provider or "", "why": "; ".join(problems)[:120]},
         )
+
+    def _mark_qa_raw_review(self, problems):
+        """FIXC5 §18-L5a: gan co "cần kiểm tra" (E-TR-04) cho doan dich
+        bang ban dich offline THO (cong chat luong tu choi). Nhu
+        _mark_review nhung ma E-TR-04 + log rieng: lop tren to vang
+        khoi nay, dem review_count de bao cao + dang ky nang cap."""
+        self.last_needs_review = True
+        self.review_count = getattr(self, "review_count", 0) + 1
+        flags = getattr(self, "review_flags", None)
+        if flags is None:
+            flags = self.review_flags = []
+        flags.append({"code": "E-TR-04", "mark": REVIEW_MARK, "provider": "argos",
+                      "why": "; ".join(problems)[:120]})
+        del flags[:-200]
+        log_event(
+            "WARNING",
+            "E-TR-04",
+            f"Bản dịch offline chưa đạt kiểm tra chất lượng, đã giữ bản thô và gắn cờ '{REVIEW_MARK}' - Google dịch lại sau",
+            {"provider": "argos", "why": "; ".join(problems)[:120]},
+        )
+
+    def _validate_qa_raw(self, para, slotted, raw_out, out, slots, slot_open):
+        """FIXC5 §18-L5a: kiem tra CAU TRUC ban dich offline tho (chi sot
+        placeholder). Loi so/thuat ngu/ky hieu da co trong co E-TR-04 +
+        nang cap Google -> KHONG loai ban tho, KHONG thu lai provider
+        khac (Google dang bi chan -> doan loi). Chi sot placeholder
+        "__SD…__" la rac nhin thay duoc in ra file -> raise de doan loi
+        nhu cu (giu goc + to vang)."""
+        try:
+            self._validate_translation(para, slotted, raw_out, out, slots, slot_open)
+        except RuntimeError as _bad:
+            if "E-PLACE-01" in str(_bad):
+                raise
+            log_event(
+                "WARNING",
+                "E-TR-04",
+                "Bản dịch offline thô không qua kiểm tra số/ký hiệu - giữ bản thô, tô vàng 'Cần soát'",
+                {"provider": "argos"},
+            )
 
     def _online_symbol_gate(self, para, slotted, slots, slot_open, out, src, dst):
         """realfix F - cong ky hieu cho ban dich ONLINE. Tra (out, flagged).
@@ -5090,5 +5286,11 @@ class Translator:
         if cached:
             return cached
         out = self.translate_raw(word, src, dst)
+        # FIXC5 §18-L5a: ban dich offline THO (cong chat luong tu choi)
+        # KHONG luu TM - tra ve dung cho lan tra nay, lan sau dich lai
+        # qua cong de khong bien ban tho thanh "ban dich sach".
+        if getattr(self, "_qa_raw_pending", None) is not None:
+            self._qa_raw_pending = None
+            return out
         self.tm.put("w:" + word, out, src, dst)
         return out

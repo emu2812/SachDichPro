@@ -914,6 +914,59 @@ _ORD_DIGIT_RE = re.compile(r"(?<![\w-])(?:" + "|".join(sorted(_ORD_DIGIT, key=le
                            re.IGNORECASE)
 
 
+_VI_CA_HAI_RE = re.compile(r"(?<![\w-])cả\s+(?:2|hai)(?![\w.,])", re.IGNORECASE)
+_EN_BOTH_RE = re.compile(r"\bboth\b", re.IGNORECASE)
+# 'chín' = CHIN (nau chin / chua chin / chin muoi / chin chan), khong phai so 9
+_VI_CHIN_COOK_RE = re.compile(r"(?<![\w-])(?:(?:nấu|chưa|luộc|hấp|rán|nướng)\s+chín|chín\s+(?:muồi|chắn|rục|mọng|kỹ|kĩ|đỏ))(?![\w-])",
+                              re.IGNORECASE)
+_VI_ORD_DIGIT_RE = re.compile(r"(?<![\w])thứ\s+(\d{1,2})(?![\d\w])(?![.,]\d)", re.IGNORECASE)
+_EN_ORD_ALL = dict(_EN_ORD, first=1)
+_EN_ORD_ALL_RE = re.compile(r"\b(" + "|".join(_EN_ORD_ALL) + r")\b", re.IGNORECASE)
+
+
+def number_words_explained(src, dst, src_lang=None, dst_lang=None):
+    """1.6.8.2 A6 (PC laneA d_old2, Google that da ghi): doan DA DICH, moi chu so con du (number_words_only) nhung van
+    to vang 'num' vi so viet bang chu khong khop 1-1 - trong khi ban dich DUNG: "cả 2 nhóm" -> "both groups", "nhóm thứ 3"
+    -> "the third group", "mỗi nhóm được ghép một loại ung thư (bước 1)" -> "a type of cancer (step 1)", "lợn không nấu
+    chín" -> "undercooked pigs" (chin = chin, khong phai so 9). True = MOI so thieu deu duoc giai thich boi DUNG 1 cap
+    hinh thuc tuong ung o 2 ben (dem so lan): 'thứ N' <-> so thu tu N; 'cả 2/cả hai' <-> 'both'; 'một' dung rieng <->
+    mao tu a/an (CHI khi moi chu so '1' cua goc deu con la chu so trong ban dich); 'nấu/chưa ... chín' <-> (khong so).
+    Chu so that bi mat KHONG BAO GIO duoc giai thich (number_words_only phai True truoc)."""
+    try:
+        from collections import Counter
+
+        if not number_words_only(src, dst, src_lang, dst_lang):
+            return False
+        r = compare_numbers(src, dst, _lang_or_none(src_lang), _lang_or_none(dst_lang))
+        if r["ambiguous"]:
+            return False
+        need = Counter(str(x) for x in r["missing"])
+        if not need:
+            return True
+        s, d = str(src or ""), str(dst or "")
+        have_d_ord = Counter(str(_EN_ORD_ALL[m.group(1).lower()]) for m in _EN_ORD_ALL_RE.finditer(d))
+        src_ord = Counter(m.group(1) for m in _VI_ORD_DIGIT_RE.finditer(s))
+        src_ord.update(str(_VI_ORD[m.group(1).lower()]) for m in _VI_ORD_RE.finditer(s))
+        for k in list(need):
+            o = min(need[k], src_ord[k], have_d_ord[k])
+            need[k] -= o
+        if need["2"] > 0:
+            need["2"] -= min(need["2"], len(_VI_CA_HAI_RE.findall(s)), len(_EN_BOTH_RE.findall(d)))
+        if need["9"] > 0 and not re.search(r"(?<![\d.,])9(?![\d.,])|\bnine\b", d, re.IGNORECASE):
+            need["9"] -= min(need["9"], len(_VI_CHIN_COOK_RE.findall(s)))
+        if need["1"] > 0:
+            ones_s = len(re.findall(r"(?<![\d.,])1(?![\d.,])", s))
+            ones_d = len(re.findall(r"(?<![\d.,])1(?![\d.,])", d)) + len(re.findall(r"\bone\b", d, re.IGNORECASE))
+            if ones_d >= ones_s:
+                ex = len(_EN_ARTICLE_RE.findall(d))
+                ex += min(len(_VI_MOT_QUANT_RE.findall(s)), len(_EN_QUANT_RE.findall(d)))
+                ex += len(_VI_MOT_CACH_RE.findall(s))
+                need["1"] -= min(need["1"], len(_VI_MOT_RE.findall(s)), ex)
+        return all(v <= 0 for v in need.values())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def number_words_only(src, dst, src_lang=None, dst_lang=None):
     """FIXEYE-5 (nhom 1 - G5 that 24/133 doan bi giu goc, G2 11/357): check_numbers bao lech
     NHUNG moi CHU SO (0-9) cua ban goc deu con trong ban dich (ban dich duoc doi ca so viet chu,
@@ -1649,3 +1702,42 @@ def source_dup_words(text):
             continue
         out.append(m.group(0))
     return out
+
+
+# V1682 lane D (G-6): CAU LAP do may dich. Do tren 956 cap doan Google THAT (fixeye runF8_G1/G2/G4/G5):
+# luat duoi day 0 bao nham; pha hoai nhan doi 1 cau >=5 tu bat 190/221. Luat "rot cau" (so cau giam) 23 bao nham
+# / 947 (Google gop cau dung nghia) -> KHONG dung (gioi han). Chi TO VANG + Can soat, khong sua chu.
+_DUP_ABBR = r"(?:e\.g|i\.e|etc|vs|Fig|Figs|al|approx|ca|cf|Dr|Mr|Mrs|Ms|No|Vol|pp|St|TS|BS|PGS|GS|ThS|tr|v\.v)"
+
+
+def _dup_sents(t):
+    t = re.sub(r"__SDF?\d+__", "X", str(t or ""))
+    t = re.sub(r"\b" + _DUP_ABBR + r"\.", lambda m: m.group(0).replace(".", "§"), t)
+    t = re.sub(r"(\d)\.(\d)", r"\1§\2", t)
+    t = re.sub(r"\b([A-Za-z])\.", r"\1§", t)
+    parts = re.split(r"(?<=[.!?…])[\"”’)\]]*\s+(?=[\"“(\[]?[A-ZÀ-ỸĐ0-9])", t)
+    return [p.strip() for p in parts if re.search(r"\w", p)]
+
+
+def _dup_norm(s):
+    import unicodedata
+
+    s = unicodedata.normalize("NFC", s).lower()
+    return re.sub(r"[^\w]+", " ", s).strip()
+
+
+def dup_sentences(src, dst, minw=5):
+    """Cac cau (>= minw tu) xuat hien >=2 lan trong ban dich ma ban goc KHONG lap cau nao (>= minw tu).
+    [] = khong co. Ban goc tu lap cau -> [] (khong phai loi dich)."""
+    try:
+        sa = [_dup_norm(x) for x in _dup_sents(dst)]
+        sq = [_dup_norm(x) for x in _dup_sents(src)]
+        if any(len(x.split()) >= minw and sq.count(x) > 1 for x in sq):
+            return []
+        out = []
+        for x in sa:
+            if len(x.split()) >= minw and sa.count(x) > 1 and x not in out:
+                out.append(x)
+        return out
+    except Exception:  # noqa: BLE001 - chi la co
+        return []

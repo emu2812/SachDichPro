@@ -2,7 +2,7 @@
 IM LANG (PowerPoint/Word/Excel). Gio: dich tai cho trong c:strCache; khong dich duoc -> giu goc + Can soat;
 khung file (so lieu, kieu, cau truc) giu nguyen (do-no-harm khong tra file ve goc).
   K1 pptx: nhan + ten chuoi dich, so lieu 0.61/0.72/0.8 giu nguyen, tieu de khong bi dich chong ("EN EN")
-  K2 pptx: ghi chu Can soat ve bang du lieu nhung (Sua du lieu)
+  K2 pptx: bang du lieu nhung (Sua du lieu) dong bo theo nhan (1.6.8.2 B2; truoc: ghi chu Can soat)
   K3 pptx: file khong bi tra ve goc (do-no-harm), skeleton diff = []
   K4 xlsx (bieu do tham chieu o): bo nho dem nhan dich, o duoc dich
   K5 pptx: nhan khong dich duoc (dich loi) -> giu goc + Can soat liet ke nhan
@@ -83,7 +83,10 @@ with zipfile.ZipFile(dst) as z:
     cx = z.read([n for n in z.namelist() if n.startswith("ppt/charts/chart")][0]).decode("utf-8")
 check("K1d tieu de bieu do dich 1 lan (khong 'VI VI')", "VI Survival by week" in cx and "VI VI" not in cx, re.findall(r"<a:t>([^<]*)</a:t>", cx))
 ws = [str(w) for w in rep.get("warnings") or ()]
-check("K2 ghi chu Can soat: bang du lieu nhung van tieng goc", any("Sửa dữ liệu" in w for w in ws), ws)
+# 1.6.8.2 B2: bang du lieu nhung dong bo theo nhan -> ghi chu "van tieng goc" khong con (truoc: K2 doi co ghi chu)
+check("K2 bang du lieu nhung (Sua du lieu) da dong bo theo nhan, khong con ghi chu 'van tieng goc'",
+      not any("Sửa dữ liệu" in w for w in ws) and rep.get("chart_embed_cells") == 4 and not rep.get("chart_embed_missed"),
+      (ws, rep.get("chart_embed_cells"), rep.get("chart_embed_missed")))
 try:
     sk = office._office_skeleton_diff(src, dst)
 except Exception as e:  # noqa: BLE001

@@ -106,12 +106,27 @@ rồi dịch lại file đó) và ứng dụng **ngừng hẹn dịch lại** (t
 đã từ chối **không bị hỏi lại** (bước xuất bố cục, Word, lượt tự dịch tiếp dùng lại ngay kết quả lần đầu — cùng đầu vào cho
 cùng kết quả; kể cả bản biến thể của cùng đoạn với công thức được thay bằng ô giữ chỗ — cùng chữ → không gửi lại bộ dịch
 offline; và cả câu ghép từ hai nửa cắt qua cột khi cả hai nửa đã bị từ chối); tải thêm bộ dịch offline mới thì đoạn đó được dịch lại thật. Máy thiếu bộ dịch offline vẫn
-đi đường "tải bộ dịch rồi tự dịch tiếp" như cũ. Chế độ (1)/(2): file còn trang chờ Google vẫn chờ tự dịch tiếp như cũ.
+đi đường "tải bộ dịch rồi tự dịch tiếp" như cũ. Chế độ (1)/(2): file còn trang chờ Google vẫn chờ tự dịch tiếp như cũ. **Ngoại lệ chế độ (2) "Online, hỏi offline khi Google lỗi" (1.6.8.2):** khi Google đang
+bị chặn và người dùng đã cho dùng bộ dịch offline cho phần còn lại, mà bộ dịch offline cũng không dịch được một đoạn →
+**giao file ngay** theo mọi dạng "Xuất ra:" đã chọn: đoạn đó giữ nguyên bản gốc, tô vàng đặc, 1 dòng trạng thái nói rõ;
+**không hẹn dịch lại cả đợt, không quét lại**. Khi Google dùng lại được, app tự dịch lại các đoạn đó bằng Google và làm
+lại file (PDF, Word…) từ bản đã lưu, không quét lại (đường nâng cấp có sẵn, tối đa 3 lượt không tiến triển). Chưa cho
+dùng offline (đang hỏi / chọn "chờ") → vẫn chờ Google như cũ, không bao giờ âm thầm dịch offline.
 **Không hộp thoại chặn trong lượt tự động (1.6.8.2):** khi ứng dụng tự dịch tiếp (sau xác minh, Google hết chặn, tải xong bộ
 dịch…) mà gặp chuyện cần báo (Google vẫn chặn sau xác minh, thiếu Tesseract, thư mục lưu không ghi được…), ứng dụng **không mở
 hộp thoại phải bấm OK** (trước đây hộp "Google vẫn đang chặn" chờ ~18 phút, 0 file được giao) mà báo bằng dòng trạng thái +
 nhật ký + thông báo của Windows, cùng câu chữ, và đi tiếp/giao file ngay. Hộp hỏi khi chính người dùng bấm (xoá, ghi đè, Dịch…)
 vẫn giữ như cũ.
+**Điểm dừng của dịch bù offline → Google (1.6.8.2, FIXC5D):** người dùng bấm "Để sau" ở hộp xác minh trong một đợt dịch bù
+→ chỉ bỏ qua Google **cho đợt đó**; đợt sau app thử lại Google như khi bấm Dịch mới. Mỗi lần từ chối được đếm vào giới hạn
+3 lượt không tiến triển → sau đó ngừng hẹn, bản offline tô vàng giữ nguyên, 1 dòng nhật ký (trước đây: chặn cả phiên, hẹn lại
+~8 phút mãi mãi, mỗi lần bật "Báo cáo chất lượng"). Chờ CAPTCHA/429 vẫn là chờ của Google (không đếm), app tạm dừng chứ
+không thất bại.
+**Dịch bù không đọc chữ lại (1.6.8.2, §20.9):** đợt dịch bù dùng lại kết quả đọc chữ (OCR/Lens) đã lưu của trang, không quét lại.
+**Giao diện không bao giờ đứng chờ mạng (1.6.8.2, GLANE-Q1):** mọi lần gọi Google/Lens chạy ở luồng nền (kể cả "Dịch" ở Quét
+nhanh); cửa sổ app luôn bấm được khi Google đòi xác minh.
+**Vàng đặc trên nền tối (1.6.8.2, §20.6):** chữ trắng trên ô màu/nền tối cần soát → vùng chữ thành nền vàng đặc, nét chữ đen,
+phủ đúng trọn khung chữ (không lộ mép chữ gốc).
 
 ---
 
@@ -127,7 +142,7 @@ Vị trí code tính trong thư mục `app/`.
 | **R2** cả câu | Có: ghép câu vắt cột/khối (`_join_prose`, cờ "xcol" khi không tách lại được) | Có: quy tắc khối của scan (khoảng cách dòng, thụt dòng, chữ hoa/dấu câu) | Có: cả đoạn gửi một lần (`_translate_para_text`) | Có: mỗi ô một đơn vị | Có: mỗi đoạn trong khung |
 | **R3** đúng chỗ / thụt dòng / đậm | Có: vẽ lại trong khung gốc, đậm/nghiêng theo span. Tự kiểm: E-OVERLAP, E-OUT-CANVAS | Có (như PDF chữ); đậm theo nét mực `scan_rules.line_is_bold` | Thụt dòng: **Có (sửa trong 1.6.8.1)** `_keep_edge_breaks` giữ cả dấu cách đầu dòng. Đậm nhãn đầu đoạn ("Câu 1:"): **chưa** — bản dịch đặt vào run nhiều chữ nhất (`_write_para_runs`); gửi kèm thẻ đậm (PMT-4) đã trượt kiểm tra 2026-12-05 (tách đôi chữ) → giới hạn | Có: giữ kiểu ô | Có: giữ kiểu run chính |
 | **R4** dài hơn | Có: `fit_font_size` thu nhỏ vừa khung, khung đơn dòng được giãn. Tự kiểm: E-OUT-CANVAS / E-OVERLAP → giữ gốc + vàng | Có (như PDF chữ) | Có: Word tự xuống dòng (chấp nhận, user 06:28) | **Có (mới 1.6.8.1)** `office_fit._xlsx_check`: ô không Wrap bị ô bên cạnh che → "Thu nhỏ cho vừa ô"; ô Wrap trong dòng cao cố định → tăng chiều cao dòng; thu dưới 50% → vàng. Tự kiểm: có, ghi Cần soát | **Có (mới 1.6.8.1)** `office_fit._pptx_check`: khung cố định bị tràn → tự thu nhỏ chữ (normAutofit), tối thiểu 50%, còn tràn → vàng. Khung tự giãn: PowerPoint tự lo |
-| **R4** ngắn hơn | Có: giữ cỡ chữ gốc trong khung, không phóng to | Có (như PDF chữ) | Có: chữ chảy tự nhiên, ứng dụng không thêm đoạn rỗng (ghi đè run, không tạo đoạn mới). Tự kiểm khoảng trống: chưa (kiểm bằng mắt khi thử nghiệm) | Có: không đổi cỡ chữ | Có: không phóng to (bước thu nhỏ chỉ chạy khi tràn) |
+| **R4** ngắn hơn | Có: giữ cỡ chữ gốc trong khung, không phóng to | Có (như PDF chữ) | Có: chữ chảy tự nhiên, ứng dụng không thêm đoạn rỗng (ghi đè run, không tạo đoạn mới). Tự kiểm khoảng trống (1.6.8.2): có — đoạn gốc có chữ mà bản dịch rỗng, hoặc thêm dấu xuống dòng → "Cần soát" (đoạn rỗng không tô vàng được) | Có: không đổi cỡ chữ | Có: không phóng to (bước thu nhỏ chỉ chạy khi tràn) |
 | **R5** font | Có: `pdf_translate.resolve_font`, `_missing_glyph_chars`, `_fallback_font_for`. Tự kiểm: E-TOFU, E-MOJIBAKE | Có (như PDF chữ) | **Có (mới 1.6.8.1)** `office_fit._docx_fix_fonts`: ký tự do bản dịch đưa vào được kiểm trên file font thật; thiếu → font cùng kiểu đủ dấu + vàng + Cần soát | **Có (mới)** `office_fit._xlsx_check` (như Word, theo font của ô) | **Có (mới)** `office_fit._pptx_check` (font run/chủ đề) |
 | **R6** số/liều | Có: kiểm số của bản dịch trong `translator` (num_reject → giữ gốc + vàng), bảng liều `dose_report` | Có (như PDF chữ) | Có (cùng bộ dịch). "1,5đ"/"1,0đ" (điểm số viết tắt) không còn bị để nguyên lặng lẽ: **sửa 1.6.8.1** → giữ gốc + vàng | Có (như Word, ô điểm số → vàng) | Có (cùng bộ dịch) |
 | **R7** giữ gốc + vàng | Có: `kept_original`, `review_sheet` (Cần soát), "Không làm hại" giữ gốc từng khối | Có: + mực sót của Lens → khung vàng "không đọc được" | Có: `_flag_docx_runs`, `_keep_original_office` | Có: `_xlsx_flag_unit`; nhãn biểu đồ không dịch được → Cần soát (`_chart_label_pass`) | Có; nhãn biểu đồ → Cần soát |
@@ -136,8 +151,7 @@ Vị trí code tính trong thư mục `app/`.
 1. ~~Ảnh~~ — **đã làm trong 1.6.8.1** theo R0 cuối (user 11:09): ảnh → ảnh cùng định dạng, PDF chỉ dự phòng; xem bảng, hàng R0.
 2. **.doc / .xls / .ppt (R0):** cần Word hoặc LibreOffice để chuyển đổi (không đóng gói) → bản sau.
 3. **Đậm của nhãn đầu đoạn trong Word (R3):** xem bảng; giới hạn đã ghi trong `docs/GIOI_HAN_1.6.8_vi.md`.
-4. **Tự kiểm khoảng trống do bản dịch ngắn hơn trong Word (R4):** Word tự dồn chữ; ứng dụng không chèn đoạn rỗng — chưa
-   có bước đo tự động sau khi ghi.
+4. ~~Tự kiểm khoảng trống Word (R4)~~ — **đã làm trong 1.6.8.2** (`office_fit._docx_gap_check`, chỉ báo, không sửa file).
 5. **Bảng dữ liệu nhúng của biểu đồ Word/PowerPoint ("Sửa dữ liệu")** vẫn tiếng gốc; nhãn hiển thị đã dịch (giới hạn 31).
 
 ### Cách đo trong bước tự kiểm Office (`app/office_fit.py`)

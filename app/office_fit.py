@@ -215,6 +215,68 @@ def _commit_notes(report, ok):
         report["flag_marks"] = int(report.get("flag_marks", 0) or 0) + marks
 
 
+# ---------------------------------------------------------------- WORD: R4 ban dich NGAN hon (1.6.8.2 N5)
+# Word tu don chu trong doan chay (khong the co khoang trong do chu ngan hon); khoang trong LA chi co the do app tao ra:
+# (a) doan goc CO CHU ma ban dich thanh doan RONG (dong trang, va la mat chu); (b) doan dich co NHIEU ngat dong
+# (w:br / w:cr) hon doan goc (dong trang chen them). Kiem DUNG 2 dieu do tren XML, so tung doan goc <-> doan dich:
+# ghep theo w14:paraId (Word luon ghi, duy nhat) neu doan goc nao cung co; khong co -> theo thu tu khi so doan bang
+# nhau; khong ghep chac duoc -> KHONG ket luan (ghi report["gap_check"] = "skip"), khong doan.
+_W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_W14_PARAID = "{http://schemas.microsoft.com/office/word/2010/wordml}paraId"
+_GAP_PARTS = re.compile(r"^word/(document|header\d*|footer\d*|footnotes|endnotes)\.xml$")
+
+
+def _docx_paras(xml):
+    from lxml import etree
+
+    root = etree.fromstring(xml)
+    out = []
+    for p in root.iter("{%s}p" % _W_NS):
+        t = "".join(x.text or "" for x in p.iter("{%s}t" % _W_NS))
+        brs = sum(1 for x in p.iter() if x.tag in ("{%s}br" % _W_NS, "{%s}cr" % _W_NS)
+                  and x.get("{%s}type" % _W_NS) not in ("page", "column"))
+        out.append((p.get(_W14_PARAID), t, brs))
+    return out
+
+
+def _docx_gap_check(data, src_data, report):
+    """Tra so cho trong do app (dong thoi ghi Can soat). Loi phan tich -> khong ket luan (khong bao gia)."""
+    empty, extra_br, skipped = [], [], []
+    for name in sorted(data):
+        if not _GAP_PARTS.match(name) or name not in src_data or data[name] == src_data[name]:
+            continue
+        try:
+            sp, dp = _docx_paras(src_data[name]), _docx_paras(data[name])
+        except Exception:  # noqa: BLE001
+            skipped.append(name)
+            continue
+        ids = [x[0] for x in sp]
+        if ids and all(ids) and len(set(ids)) == len(ids):
+            dmap = {}
+            for x in dp:
+                if x[0]:
+                    dmap.setdefault(x[0], x)
+            pairs = [(a, dmap.get(a[0])) for a in sp]
+        elif len(sp) == len(dp):
+            pairs = list(zip(sp, dp))
+        else:
+            skipped.append(name)
+            continue
+        for a, b in pairs:
+            if b is None:
+                continue  # doan bi xoa = viec cua chot "khong mat doi tuong" (_office_lost), khong phai o day
+            if re.search(r"\w", a[1]) and not b[1].strip():
+                empty.append(a[1].strip()[:60])
+            elif b[2] > a[2] and b[1].strip():
+                extra_br.append(b[1].strip()[:60])
+    report["gap_check"] = {"empty": len(empty), "extra_br": len(extra_br), "skip": skipped}
+    if empty:
+        _note(report, _wm("fit_docx_gap_empty", n=len(empty), x=" | ".join(empty[:3])))
+    if extra_br:
+        _note(report, _wm("fit_docx_gap_br", n=len(extra_br), x=" | ".join(extra_br[:3])))
+    return len(empty) + len(extra_br)
+
+
 # ---------------------------------------------------------------- WORD: R5 font
 def _docx_theme_fonts(z):
     th = next((n for n in z.namelist() if re.match(r"word/theme/theme\d*\.xml$", n)), None)
@@ -791,6 +853,7 @@ def selfcheck(src_path, path, ext, report, opts=None, sink=None):
         written -= src_all
         pend_flags = []
         if ext == ".docx":
+            _docx_gap_check(data, src_data, report)  # 1.6.8.2 N5 (R4 ngan hon): CHI kiem, khong sua file
             changed = _docx_fix_fonts(data, report, written)
         elif ext == ".pptx":
             changed = _pptx_check(data, src_data, report, written)

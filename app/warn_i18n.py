@@ -1584,6 +1584,16 @@ TEMPLATES.update({
         "en": "Text in picture {n} (picture on a PowerPoint layout/master, repeated on many slides) could not be redrawn - original picture kept, translation: {t}",
         "fr": "Le texte de l'image {n} (image d'une disposition/d'un masque PowerPoint, répétée sur plusieurs diapositives) n'a pas pu être redessiné - image d'origine conservée, traduction : {t}",
     },
+    "fit_docx_gap_empty": {
+        "vi": "Word: {n} đoạn gốc có chữ nhưng bản dịch thành đoạn trống (để lại dòng trắng, có thể mất chữ) — cần soát: {x}",
+        "en": "Word: {n} paragraph(s) with text became empty in the translation (blank line, text may be lost) — review: {x}",
+        "fr": "Word : {n} paragraphe(s) avec du texte devenu(s) vide(s) dans la traduction — à vérifier : {x}",
+    },
+    "fit_docx_gap_br": {
+        "vi": "Word: {n} đoạn dịch có nhiều ngắt dòng hơn bản gốc (thêm dòng trắng) — cần soát: {x}",
+        "en": "Word: {n} translated paragraph(s) have more line breaks than the original (extra blank lines) — review: {x}",
+        "fr": "Word : {n} paragraphe(s) traduit(s) avec plus de sauts de ligne que l'original — à vérifier : {x}",
+    },
     "fit_xlsx_shrink": {
         "vi": "Excel: {n} ô có bản dịch dài hơn ô (bị ô bên cạnh che) — đã bật \"Thu nhỏ cho vừa ô\"",
         "en": "Excel: {n} cell(s) with a translation longer than the cell (hidden by the next cell) — \"Shrink to fit\" turned on",
@@ -1623,6 +1633,21 @@ TEMPLATES.update({
         "vi": "Biểu đồ: {n} nhãn giữ nguyên tiếng gốc (không dịch được / cần xem lại): {t} — hãy sửa tay trong biểu đồ",
         "en": "Chart: {n} label(s) kept in the original language (not translated / to review): {t} — please edit them in the chart",
         "fr": "Graphique : {n} étiquette(s) conservée(s) dans la langue d'origine (non traduites / à vérifier) : {t} — à corriger dans le graphique",
+    },
+    "legacy_converted": {
+        "vi": "File {x} (định dạng cũ) đã được Microsoft Office trên máy chuyển sang {y} rồi mới dịch — bản dịch lưu dạng {y}",
+        "en": "The {x} file (old format) was converted to {y} by Microsoft Office on this PC before translating — the translation is saved as {y}",
+        "fr": "Le fichier {x} (ancien format) a été converti en {y} par Microsoft Office sur ce PC avant la traduction — la traduction est enregistrée en {y}",
+    },
+    "legacy_no_office": {
+        "vi": "Không dịch được file {x} (định dạng cũ): cần Microsoft Office trên máy để chuyển sang {y} — hãy mở file bằng Office, lưu thành {y} rồi dịch file đó",
+        "en": "Could not translate the {x} file (old format): Microsoft Office is needed on this PC to convert it to {y} — open it in Office, save it as {y}, then translate that file",
+        "fr": "Impossible de traduire le fichier {x} (ancien format) : Microsoft Office est nécessaire sur ce PC pour le convertir en {y} — ouvrez-le dans Office, enregistrez-le en {y}, puis traduisez ce fichier",
+    },
+    "legacy_conv_failed": {
+        "vi": "Không dịch được file {x} (định dạng cũ): Office không chuyển được sang định dạng mới ({e}) — file có thể có mật khẩu hoặc bị hỏng",
+        "en": "Could not translate the {x} file (old format): Office could not convert it to the new format — the file may be password-protected or damaged",
+        "fr": "Impossible de traduire le fichier {x} (ancien format) : Office n'a pas pu le convertir au nouveau format — le fichier est peut-être protégé par mot de passe ou endommagé",
     },
     "chart_label_embedded": {
         "vi": "Biểu đồ: đã dịch {n} nhãn trên biểu đồ; bảng số liệu nhúng của biểu đồ (Sửa dữ liệu) vẫn tiếng gốc — nếu bấm Sửa dữ liệu, nhãn sẽ trở về tiếng gốc",
@@ -1731,3 +1756,32 @@ TEMPLATES.update({
         "fr": "Mode OCR « Automatique » : le texte de {k} image(s) a été lu avec le lecteur intégré car Google Lens était temporairement indisponible - quand Google Lens fonctionnera à nouveau, l’application relira ces images avec Google Lens et retraduira ce qui a changé",
     },
 })
+
+# 1.6.8.2 D12 (lane C): cua so Google doc treo lien tuc -> bao hong, app mo lai cua so
+TEMPLATES.update({
+    "gb_eval_stuck": {
+        "vi": "Cua so Google khong doc duoc nua (nhieu lan doc trang bi treo) - mo lai cua so",
+        "vi_user": "Cửa sổ Google Dịch không đọc được nữa (nhiều lần đọc trang bị treo) - ứng dụng mở lại cửa sổ",
+        "en": "The Google Translate window could no longer be read (page reads kept hanging) - reopening the window",
+        "fr": "La fenêtre Google Traduction ne pouvait plus être lue (lectures de page bloquées) - réouverture de la fenêtre",
+    },
+})
+# V1682 lan D: G-6 cau lap + D10 chu goc con hien (canh bao luu bang tieng Viet trong bao cao)
+TEMPLATES.update({
+    "g6_dup_sentence": {
+        "vi": 'bản dịch có câu bị lặp lại (bản gốc không lặp): "{s}"',
+        "en": 'the translation repeats a sentence (the original does not): "{s}"',
+        "fr": 'la traduction répète une phrase (l\'original non) : "{s}"',
+    },
+    "g6_dup_sentence_w": {
+        "vi": '{w}: bản dịch có câu bị lặp lại (bản gốc không lặp): "{s}"',
+        "en": '{w}: the translation repeats a sentence (the original does not): "{s}"',
+        "fr": '{w} : la traduction répète une phrase (l\'original non) : "{s}"',
+    },
+    "d10_showthrough": {
+        "vi": "{n} dòng đã dịch nhưng chữ gốc vẫn còn hiện bên dưới (chưa che được) - đã tô vàng, cần xem lại",
+        "en": "{n} translated line(s) still show the original text underneath (not fully covered) - highlighted yellow, please check",
+        "fr": "{n} ligne(s) traduite(s) laissent encore voir le texte d'origine dessous (pas entièrement masqué) - surlignée(s) en jaune, à vérifier",
+    },
+})
+_COMPILED = None

@@ -128,6 +128,9 @@ def main():
         sched = 0
         for _ in range(10):
             a._upg_ran = True  # dot nang cap vua chay (Google dung duoc)
+            # FIXC5B §20: "Google dung duoc" = Google THAT tra loi trong dot (dem google_answers tang)
+            a._upg_g0 = int(getattr(a.translator, "google_answers", 0) or 0)
+            a.translator.google_answers = a._upg_g0 + 1
             a._schedule_offline_upgrade("offline_job", 4)
             if getattr(a, "_auto_resume_action", None) == "offline_job":
                 sched += 1

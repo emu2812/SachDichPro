@@ -44,8 +44,9 @@ def _symbols(text):
     return out
 
 
-def check(pages, user_glossary=None, medical=False, src_lang="en", dst_lang="vi"):
-    """pages: [{page_no, orig, trans}]. Trả {'terms': [...], 'symbols': [...], 'pages': n}."""
+def check(pages, user_glossary=None, medical=False, src_lang="en", dst_lang="vi", all_terms=False):
+    """pages: [{page_no, orig, trans}]. Trả {'terms': [...], 'symbols': [...], 'pages': n}.
+    all_terms=True (Xuất Word 0b (k) bảng thuật ngữ): trả MỌI thuật ngữ có trong chữ gốc, kể cả thống nhất."""
     pg = []
     for i, p in enumerate(pages or []):
         o, t = _n(p.get("orig")), _n(p.get("trans"))
@@ -79,7 +80,7 @@ def check(pages, user_glossary=None, medical=False, src_lang="en", dst_lang="vi"
             if not _has(ol, term):
                 continue
             (ok if _has(tl, target) else miss).append(no)
-        if miss and (kind == "user" or ok):
+        if (all_terms and (ok or miss)) or (miss and (kind == "user" or ok)):
             rep["terms"].append({"term": term, "target": target, "kind": kind, "ok_pages": ok, "miss_pages": miss})
     sym_src = {}
     for no, o, _ol, t, _tl in pg:

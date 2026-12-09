@@ -238,6 +238,14 @@ def _table_grid(cells):
     return len(rows), len(cols), placed, widths
 
 
+def _narrow_label(r, bb, max_chars=120):
+    """LD-C0: nhan HEP cua so do (rong <= 0.5 be ngang hinh, <= 120 ky tu, role body/number) - vd C5 tr.8 nhan
+    trai 4 dong 'Di chuyển vào các mô phụ thuộc…' (68 ky tu) van la nhan trong hinh, khong phai doan van."""
+    rb = _rb(r)
+    return (r.get("role") in ("body", "number") and (rb[2] - rb[0]) <= 0.5 * max(1.0, bb[2] - bb[0])
+            and len(_nows(r.get("trans_text") or "")) <= max_chars)
+
+
 def _grow_labels(flow, bb, min_frac=0.3, max_chars=60):
     """Nhan ngan tho ra mep hinh (>= 30% nam trong hinh) -> noi vung hinh bao tron nhan (khong de nua nhan vua o
     trong anh vua thanh chu Word = lap). Lap den khi on dinh. FIX-PC2: nhan/tieu de bieu do NAM NGAY TREN hinh
@@ -251,9 +259,22 @@ def _grow_labels(flow, bb, min_frac=0.3, max_chars=60):
         for r in flow:
             rb = _rb(r)
             a = _area(rb)
-            if a <= 0 or _inside(rb, bb) or len(_nows(r.get("trans_text") or "")) > max_chars:
+            if a <= 0 or _inside(rb, bb):
                 continue
-            if _ov(rb, bb) >= min_frac * a:
+            _nc = len(_nows(r.get("trans_text") or ""))
+            # LD-C0 (lane D 1.6.8.2, C5 tr.8 Hinh 5.3): nhan HEP (<= 0.5 be ngang hinh) cua so do ma dai > 60 ky tu
+            # hoac chi cham hinh 5-30 % (R2 tr.3 '(a)' 9 %) -> truoc day KHONG hut -> anh cat ngang nhan (nua nhan trong anh + ca nhan
+            # thanh doan Word = LAP, chu cut). Nhan hep + role body/number: hut khi chong >= 30 % (<= 120 ky tu) hoac
+            # >= 5 % (<= 60 ky tu). Doan rong / de muc / chu thich rong hon hinh khong doi.
+            _narrow = (rb[2] - rb[0]) <= 0.5 * max(1.0, bb[2] - bb[0]) and r.get("role") in ("body", "number")
+            _o = _ov(rb, bb)
+            if _narrow and ((_nc <= 120 and _o >= min_frac * a) or (_nc <= max_chars and _o >= 0.05 * a)):
+                bb = [min(bb[0], rb[0]), min(bb[1], rb[1]), max(bb[2], rb[2]), max(bb[3], rb[3])]
+                grew = True
+                continue
+            if _nc > max_chars:
+                continue
+            if _o >= min_frac * a:
                 bb = [min(bb[0], rb[0]), min(bb[1], rb[1]), max(bb[2], rb[2]), max(bb[3], rb[3])]
                 grew = True
             elif r.get("role") in ("body", "number") and rb[1] < bb[1] and rb[3] <= bb[1] + 10.0 \
@@ -384,7 +405,7 @@ def _figures(flow, objs, graphics, stats, gap=4.0, boxes=None, page_size=None):
         inn, ch = labels_of(bb)
         # vung chi net ve: la SO DO khi moi chu ben trong deu ngan (nhan <= 60 ky tu) va tong <= 400; co doan dai
         # (> 60 ky tu) -> la khung/hop chu (vd hop Case) -> bo, chu giu la chu Word
-        short = all(len(_nows(flow[i].get("trans_text") or "")) <= 60 for i in inn)
+        short = all(len(_nows(flow[i].get("trans_text") or "")) <= 60 or _narrow_label(flow[i], bb) for i in inn)
         # V168-NEXT-5b (PC eye-read Word G4 p2 that, Hinh 9.8 so do VECTOR 47 nhan / 333 ky tu): 1 nhan dai 65 ky tu
         # ("Phân tách ICAD-L, giải phóng ... (CAD)") lam 'short' sai -> CA so do bi bo, 47 nhan thanh 47 doan Word
         # roi rac. QUY TAC CHUNG: hop chu that da duoc nhan dien o tren (chu dai >= 70%); con lai, chu dai (> 60 ky tu)
@@ -573,6 +594,23 @@ def plan(struct, lang="vi"):
         absorbed = set()
         for g in regs:
             absorbed.update(g["labels"])
+        # LD-C0 (lane D 1.6.8.2, G5 p3 'Tiem lan 4'): bang SCAN (image_only -> luon la anh bang) ma 1 o bi gan role
+        # body vi loi ra mep bang (>= 50 % nam trong khung) -> truoc day: nua o trong anh bang + o do thanh doan Word
+        # = LAP. Hut o do vao anh bang (noi khung), khong con doan Word rieng.
+        for o in objs:
+            if o.get("kind") != "table" or not o.get("image_only"):
+                continue
+            ob = list(o["bbox"])
+            for x, r in enumerate(flow):
+                if x in absorbed or r.get("role") not in ("body", "number", "table_cell"):
+                    continue
+                rb = _rb(r)
+                if _area(rb) > 0 and not _inside(rb, ob) and _ov(rb, ob) >= 0.5 * _area(rb) \
+                        and len(_nows(r.get("trans_text") or "")) <= 60:
+                    ob = [min(ob[0], rb[0]), min(ob[1], rb[1]), max(ob[2], rb[2]), max(ob[3], rb[3])]
+                    absorbed.add(x)
+                    stats["table_img_absorbed"] += 1
+            o["bbox"] = ob
         for b in boxes:
             b["members"] = [i for i in b["members"] if i not in absorbed]
         in_box = {i: bi for bi, b in enumerate(boxes) for i in b["members"]}
@@ -689,7 +727,8 @@ def plan(struct, lang="vi"):
             if k == "g":
                 g = regs[i]
                 labs = [flow[x] for x in g["labels"]]
-                it = {"kind": "image", "page": n, "bbox": g["bbox"], "spots": [], "vector": g["vector"]}
+                it = {"kind": "image", "page": n, "bbox": g["bbox"], "spots": [], "vector": g["vector"],
+                      "lab_rects": [_rb(r) for r in labs]}
                 for r in labs:
                     for fr in r.get("flag_rects") or []:
                         add_spot({"page": n, "why": fr[4], "text": r.get("trans_text") or "", "where": "image",
@@ -743,7 +782,63 @@ def plan(struct, lang="vi"):
                     add_spot({"page": n, "why": fr[4], "text": rr.get("trans_text") or "", "where": "text",
                               "rect": fr[:4], "rec": rr["id"]})
                 stats["paragraph_records"] += 1
+    _set_crops(items, stats, {int(k): list(v.get("graphics") or []) for k, v in pages.items()})
     return {"items": items, "spots": spots, "stats": dict(stats)}
+
+
+CROP_PAD = 2.0
+_HYPHENS = ("-", "\u2010", "\u2011")
+
+
+def _set_crops(items, stats=None, graphics=None, pad=CROP_PAD):
+    """LD-C0 (lane D 1.6.8.2): khung cat anh = bbox hinh + le 2 pt. Truoc day le 2 pt cat vao mep tren/duoi cua chu
+    CON LA CHU WORD sat hinh (nhan truc C5 tr.6, so truc R2 tr.11) -> mau chu cut trong anh + chu do lai co trong Word.
+    Nay: ben nao le cham 1 ban ghi chu Word hoac net ve khac (nam HOAN TOAN ngoai bbox o ben do) thi le ben do dung truoc ban ghi.
+    Khong bao gio thu nho vao bbox hinh (khong mat net hinh)."""
+    words = {}
+    for it in items:
+        k = it.get("kind")
+        if k == "para":
+            words.setdefault(it["page"], []).extend(_rb(r) for r in it["recs"])
+        elif k == "box":
+            for p in it.get("paras") or []:
+                if p["kind"] == "para":
+                    words.setdefault(it["page"], []).extend(_rb(r) for r in p["recs"])
+        elif k == "table":
+            words.setdefault(it["page"], []).extend(_rb(c["rec"]) for c in it["cells"])
+    for pn, gl in (graphics or {}).items():  # net ve NGOAI hinh (vd thanh mui ten ngay duoi hinh C5 tr.6): le khong cat vao
+        words.setdefault(pn, []).extend(list(g[:4]) for g in gl if len(g) >= 4)
+    pics = [x for t in items for x in ([t] + [p for p in t.get("paras") or [] if p.get("kind") == "image"])
+            if x.get("kind") in ("image", "formula", "table_image")]
+    for it in pics:
+        bb = it["bbox"]
+        c = [bb[0] - pad, bb[1] - pad, bb[2] + pad, bb[3] + pad]
+        # mep hinh do NHAN CHU tao ra (khung chu da tron glyph): khong can le 2 pt (le se cat vao net ve sat ben ngoai,
+        # vd C5 tr.6 thanh mui ten ngay duoi hang nhan truc)
+        for lr in it.get("lab_rects") or ():
+            if abs(lr[3] - bb[3]) < 0.2:
+                c[3] = bb[3] + 0.5
+            if abs(lr[1] - bb[1]) < 0.2:
+                c[1] = bb[1] - 0.5
+            if abs(lr[0] - bb[0]) < 0.2:
+                c[0] = bb[0] - 0.5
+            if abs(lr[2] - bb[2]) < 0.2:
+                c[2] = bb[2] + 0.5
+        for rb in words.get(it["page"], ()):
+            # nen vang cua chu da to rong hon khung chu ~1.5 pt -> giu khoang 1.6 pt
+            if _ov([rb[0] - 1.6, rb[1] - 1.6, rb[2] + 1.6, rb[3] + 1.6], c) <= 0:
+                continue
+            if rb[1] >= bb[3]:
+                c[3] = max(bb[3], min(c[3], rb[1] - 1.6))
+            elif rb[3] <= bb[1]:
+                c[1] = min(bb[1], max(c[1], rb[3] + 1.6))
+            elif rb[0] >= bb[2]:
+                c[2] = max(bb[2], min(c[2], rb[0] - 1.6))
+            elif rb[2] <= bb[0]:
+                c[0] = min(bb[0], max(c[0], rb[2] + 1.6))
+        if c != [bb[0] - pad, bb[1] - pad, bb[2] + pad, bb[3] + pad] and stats is not None:
+            stats["crop_pad_trimmed"] += 1
+        it["crop"] = c
 
 
 def _run_flagged(run, rects):
@@ -789,11 +884,14 @@ def _set_font(run, name=FONT):
         rf.set(qn(a), name)
 
 
-def _crop_png(pdf, page_no, bbox, dpi=DPI, pad=2.0):
+def _crop_png(pdf, page_no, bbox, dpi=DPI, pad=2.0, crop=None):
     import fitz  # noqa: PLC0415
 
     pg = pdf[page_no - 1]
-    r = fitz.Rect(bbox[0] - pad, bbox[1] - pad, bbox[2] + pad, bbox[3] + pad) & pg.rect
+    if crop:  # LD-C0: khung cat da tinh san (_set_crops: le khong cham chu Word)
+        r = fitz.Rect(*crop[:4]) & pg.rect
+    else:
+        r = fitz.Rect(bbox[0] - pad, bbox[1] - pad, bbox[2] + pad, bbox[3] + pad) & pg.rect
     pix = pg.get_pixmap(clip=r, dpi=dpi, alpha=False)
     return pix.tobytes("png"), r.width
 
@@ -835,16 +933,37 @@ def build_docx(struct_path, pdf_path, out_path, opts=None):
     bilingual = bool(opts.get("bilingual"))
     report = {"ok": False, "path": None, "errors": [], "stats": {}, "spots": []}
     struct = json.load(open(struct_path, encoding="utf-8")) if isinstance(struct_path, str) else struct_path
+    from . import word_extras as WX  # noqa: PLC0415 - 0b (j)-(n)
+
+    if opts.get("pages"):  # (m) khoang trang / 1 chuong: chi cac trang chon (so trang sach giu nguyen)
+        struct = WX.filter_struct(struct, opts["pages"])
+        if not struct.get("pages"):
+            report["errors"].append("pages: khong co trang nao trong khoang chon")
+            return report
+    font = opts.get("font") if opts.get("font") in WX.FONT_CHOICES else FONT
+    _wf_set_font = globals()["_set_font"]
+
+    def _set_font(run, name=None):  # (j) font chon (mac dinh Times New Roman = nhu cu)
+        _wf_set_font(run, name or font)
+
+    _par_src = {}  # (n) w:p -> (trang, chu goc) de luu ban do nhap nguoc
     pl = plan(struct, lang)
     report["stats"] = pl["stats"]
     report["spots"] = pl["spots"]
     pdf = fitz.open(pdf_path)
     doc = Document()
     sec = doc.sections[0]
+    if opts.get("paper") in WX.PAPER_MM:  # (j) kho giay (moi section sau sao chep section dau)
+        from docx.shared import Mm  # noqa: PLC0415
+
+        _pw, _ph = WX.PAPER_MM[opts["paper"]]
+        sec.page_width, sec.page_height = Mm(_pw), Mm(_ph)
     text_w = (sec.page_width - sec.left_margin - sec.right_margin)
     nst = doc.styles["Normal"]
-    nst.font.name = FONT
-    nst.font.size = Pt(11)
+    nst.font.name = font
+    nst.font.size = Pt(int(opts.get("font_size") or 11))
+    if opts.get("line_spacing"):
+        nst.paragraph_format.line_spacing = float(opts["line_spacing"])
     n_comments = 0
     spot_iter = iter(pl["spots"])  # cung thu tu voi plan -> moi cho vang 1 ghi chu
     author = _n(lang, "author")
@@ -898,6 +1017,7 @@ def build_docx(struct_path, pdf_path, out_path, opts=None):
         return q
 
     def para_item(it, par):
+        _par_src[par._p] = (it.get("page"), src_line(it["recs"]))
         groups = add_runs(par, it["recs"], [])
         if it.get("box_title") or (it.get("role") == "heading" and par.style.name.startswith("Normal")):
             for rr in par.runs:
@@ -971,7 +1091,7 @@ def build_docx(struct_path, pdf_path, out_path, opts=None):
                     comment([r], dict(sp, why=sp["why"]))  # Word khong cho ghi chu trong header -> ghi tren [Trang N]
                 continue
             if k in ("image", "formula", "table_image"):
-                png, wpt = _crop_png(pdf, it["page"], it["bbox"], dpi)
+                png, wpt = _crop_png(pdf, it["page"], it["bbox"], dpi, crop=it.get("crop"))
                 p = doc.add_paragraph()
                 run = p.add_run()
                 run.add_picture(io.BytesIO(png), width=min(int(Pt(wpt)), int(text_w)))
@@ -1000,6 +1120,7 @@ def build_docx(struct_path, pdf_path, out_path, opts=None):
                     if c["r1"] - 1 != c["r0"] or c["c1"] - 1 != c["c0"]:
                         cell = cell.merge(tb.cell(c["r1"] - 1, c["c1"] - 1))
                     par = cell.paragraphs[0]
+                    _par_src[par._p] = (it.get("page"), src_line([c["rec"]]))
                     groups = add_runs(par, [c["rec"]], c["spots"])
                     add_src_par(cell.add_paragraph, [c["rec"]])
                     # FIX-PC2: dung 1 ghi chu / cho vang (c["spots"] da gop theo ly do):
@@ -1026,7 +1147,7 @@ def build_docx(struct_path, pdf_path, out_path, opts=None):
                     par = cell.paragraphs[0] if first else cell.add_paragraph()
                     first = False
                     if pit["kind"] == "image":
-                        png, wpt = _crop_png(pdf, pit["page"], pit["bbox"], dpi)
+                        png, wpt = _crop_png(pdf, pit["page"], pit["bbox"], dpi, crop=pit.get("crop"))
                         run = par.add_run()
                         run.add_picture(io.BytesIO(png), width=min(int(Pt(wpt)), int(text_w * 0.95)))
                         for sp in pit.get("spots") or []:
@@ -1057,12 +1178,24 @@ def build_docx(struct_path, pdf_path, out_path, opts=None):
             snip = re.sub(r"\s+", " ", sp.get("text") or "")[:80]
             r = p.add_run(_xml_safe(f"{_n(lang, 'page').format(n=sp['page'])} {_reason(sp['why'], lang)}{where}: {snip}"))
             _set_font(r)
+        _extra_tables(doc, struct, opts, lang, _set_font, report)
     except Exception as e:  # noqa: BLE001 - bo dung Word khong bao gio lam hong file cu
         report["errors"].append(f"build {type(e).__name__}: {e}")
         return report
     finally:
         pdf.close()
     report["comments"] = n_comments
+    try:  # (n) ban do doan -> (trang, chu goc, ban dich) de sau nay nhap nguoc cho ban sua; o thu muc du lieu app
+        _mid = WX.new_map_id()
+        _ent = []
+        for _p, _t in WX.docx_paragraphs(doc):
+            if _t.strip():
+                _pg, _src = _par_src.get(_p, (None, ""))
+                _ent.append({"page": _pg, "src": _src, "trans": _t})
+        if WX.save_map(_mid, _ent, {"out": os.path.basename(out_path)}):
+            doc.core_properties.identifier = "sachdich:" + _mid
+    except Exception as e:  # noqa: BLE001 - ban do la phu, khong bao gio chan viec xuat
+        report.setdefault("notes", []).append(f"map {type(e).__name__}")
     folder = os.path.dirname(os.path.abspath(out_path)) or "."
     fd, tmp = tempfile.mkstemp(prefix=".sachdich-word-", suffix=".docx", dir=folder)
     os.close(fd)
@@ -1079,6 +1212,97 @@ def build_docx(struct_path, pdf_path, out_path, opts=None):
     report["ok"] = not report["errors"]
     report["path"] = out_path
     return report
+
+
+def _extra_tables(doc, struct, opts, lang, set_font, report):
+    """0b (k)(l)(n): bang thuat ngu / bang lieu / cho ban da sua truoc day - CUOI file, sau muc Can soat.
+    Chi them khi ban chon (k)(l); (n) chi khi co cho ban da ghi nho. Moi loi -> ghi report, khong hong file."""
+    from . import word_extras as WX  # noqa: PLC0415
+
+    def table(head, rows):
+        tb = doc.add_table(rows=1 + len(rows), cols=len(head))
+        tb.style = "Table Grid"
+        for ri, row in enumerate([head] + rows):
+            for ci, v in enumerate(row):
+                par = tb.cell(ri, ci).paragraphs[0]
+                r = par.add_run(str(v))
+                set_font(r)
+                if ri == 0:
+                    r.bold = True
+        _mark_header_row(tb)
+
+    def pages(ps):
+        return ", ".join(str(x) for x in ps)
+
+    X = EXTRA.get(lang) or EXTRA["vi"]
+    try:
+        src_l, dst_l = opts.get("src_lang") or "en", opts.get("dst_lang") or lang or "vi"
+        if opts.get("glossary_table"):
+            rows = WX.glossary_rows(struct, opts.get("user_glossary") or {}, bool(opts.get("medical")), src_l, dst_l)
+            doc.add_heading(X["gl_head"], level=1)
+            if not rows:
+                doc.add_paragraph(X["gl_none"])
+            else:
+                table([X["gl_term"], X["gl_target"], X["gl_ok"], X["gl_miss"]],
+                      [[d["term"], d["target"], pages(d["ok_pages"]), pages(d["miss_pages"])] for d in rows])
+                doc.add_paragraph(X["gl_limit"])
+        if opts.get("dose_table"):
+            rep = WX.dose_rows(struct, src_l, dst_l) or {}
+            doc.add_heading(X["ds_head"], level=1)
+            rows = rep.get("doses") or []
+            if not rows:
+                doc.add_paragraph(X["ds_none"])
+            else:
+                conf = {(c["page"], c["src"]): c["dst"] for c in rep.get("confusable") or []}
+                out = []
+                for e in rows:
+                    st = X["ds_ok"] if not e["miss_pages"] else X["ds_miss"].format(p=pages(e["miss_pages"]))
+                    cf = [f"{p}: {conf[(p, e['label'])]}" for p in e["miss_pages"] if (p, e["label"]) in conf]
+                    if cf:
+                        st += " - " + X["ds_conf"].format(x="; ".join(cf))
+                    out.append([e["label"], pages(e["pages"]), st])
+                table([X["ds_dose"], X["ds_pages"], X["ds_state"]], out)
+                doc.add_paragraph(X["ds_limit"])
+        kc = WX.known_corrections(struct)
+        if kc:
+            doc.add_heading(X["kc_head"], level=1)
+            doc.add_paragraph(X["kc_intro"])
+            table([X["kc_page"], X["kc_src"], X["kc_now"], X["kc_mine"]],
+                  [[d["page"], d["src"], d["trans"], d["mine"]] for d in kc])
+        report["stats"]["known_corrections"] = len(kc)
+    except Exception as e:  # noqa: BLE001
+        report["errors"].append(f"extra {type(e).__name__}: {e}")
+
+
+EXTRA = {
+    "vi": {"gl_head": "Bảng thuật ngữ", "gl_none": "Không có thuật ngữ nào của bảng thuật ngữ xuất hiện trong phần đã xuất.",
+           "gl_term": "Thuật ngữ gốc", "gl_target": "Bản dịch đã chốt", "gl_ok": "Trang dùng đúng",
+           "gl_miss": "Trang dịch khác bản đã chốt",
+           "gl_limit": "Đối chiếu theo trang, không theo câu. App chỉ liệt kê, không sửa chữ nào; Google có thể dùng "
+                       "từ đồng nghĩa đúng nghĩa nên cột cuối có thể báo thừa.",
+           "ds_head": "Bảng liều, đơn vị và số liệu", "ds_none": "Không thấy liều hay lượng nào (số kèm mg, µg, g, kg, ml, l, mmol, IU, đơn vị, mmHg) trong phần đã xuất; số đo độ dài như µm, nm không thuộc bảng này.",
+           "ds_dose": "Liều / số đo trong bản gốc", "ds_pages": "Trang", "ds_state": "Đối chiếu với bản dịch",
+           "ds_ok": "Có đủ trong bản dịch", "ds_miss": "Không thấy trong bản dịch ở trang {p} - cần soát",
+           "ds_conf": "bản dịch có đơn vị dễ nhầm: {x}",
+           "ds_limit": "Đối chiếu theo trang, không theo câu. App chỉ liệt kê, không sửa chữ nào.",
+           "kc_head": "Chỗ bạn đã sửa trước đây",
+           "kc_intro": "Những câu dưới đây có chữ gốc giống hệt câu bạn đã sửa trong một file Word trước (bạn đã bấm "
+                       "\"Ghi nhớ\"), nhưng bản dịch lần này khác bản bạn sửa. App KHÔNG tự thay chữ - bạn xem và sửa "
+                       "tay nếu muốn.",
+           "kc_page": "Trang", "kc_src": "Chữ gốc", "kc_now": "Bản dịch lần này", "kc_mine": "Bản bạn đã sửa"},
+    "en": {"gl_head": "Glossary", "gl_none": "No glossary term appears in the exported pages.", "gl_term": "Source term",
+           "gl_target": "Fixed translation", "gl_ok": "Pages using it", "gl_miss": "Pages translated differently",
+           "gl_limit": "Checked per page, not per sentence. List only; nothing was changed.",
+           "ds_head": "Doses, units and figures", "ds_none": "No dose or measurement with a unit found.",
+           "ds_dose": "Dose / measurement in source", "ds_pages": "Pages", "ds_state": "Check against translation",
+           "ds_ok": "Present in translation", "ds_miss": "Not found in translation on page {p} - review",
+           "ds_conf": "translation has an easily confused unit: {x}",
+           "ds_limit": "Checked per page, not per sentence. List only; nothing was changed.",
+           "kc_head": "Places you corrected before", "kc_intro": "These sentences match a sentence you corrected "
+           "earlier, but this translation differs from your correction. Nothing was replaced.",
+           "kc_page": "Page", "kc_src": "Source", "kc_now": "This translation", "kc_mine": "Your correction"},
+}
+EXTRA["fr"] = dict(EXTRA["en"])
 
 
 def _run_hits(run, rect, rec):
@@ -1200,14 +1424,18 @@ def pdf_coverage(struct, pdf_path, lang="vi", pad=2.0, docx_path=None, bilingual
     for it in [x for t in pl["items"] for x in ([t] + [p for p in t.get("paras") or [] if p["kind"] == "image"])]:
         if it["kind"] in ("image", "formula", "table_image"):
             b = it["bbox"]
-            pics.setdefault(it["page"], []).append((b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad))
+            c = it.get("crop") if pad == CROP_PAD else None  # LD-C0: dem dung khung cat that
+            pics.setdefault(it["page"], []).append(tuple(c[:4]) if c else (b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad))
     pages = struct.get("pages") or {}
     for pn, pg in pages.items():
         for o in pg.get("objects") or []:
             if o.get("banner"):
                 b = o["bbox"]
                 skip.setdefault(int(pn), []).append(tuple(b))
+    import unicodedata  # noqa: PLC0415
+
     n_pdf = n_pic = n_skip = n_dbl = 0
+    n_hy_pdf = n_hy_break = 0
     doc = fitz.open(pdf_path)
     try:
         for pn in pages:
@@ -1226,18 +1454,27 @@ def pdf_coverage(struct, pdf_path, lang="vi", pad=2.0, docx_path=None, bilingual
                         n_pic += _nk  # o giu goc NAM TRONG anh bang/hinh cat ra: chu do o trong anh
             for bl in pg.get_text("rawdict").get("blocks", []):
                 for ln in bl.get("lines", []):
+                    _lc = []  # LD-C0: ky tu dem duoc cua dong (phat hien gach noi NGAT DONG o cuoi dong)
                     for sp in ln.get("spans", []):
                         if scan and sp.get("alpha", 255) == 0:
                             continue  # lop chu AN (tim kiem) cua trang scan: khong phai chu da ve
                         for c in sp.get("chars", []):
                             if not c["c"].strip() or c["c"] == "\xad":
                                 continue
-                            n_pdf += 1
                             cx, cy = (c["bbox"][0] + c["bbox"][2]) / 2, (c["bbox"][1] + c["bbox"][3]) / 2
                             inp = any(a <= cx <= c2 and b <= cy <= d for a, b, c2, d in pics.get(k, []))
                             ins = any(a <= cx <= c2 and b <= cy <= d for a, b, c2, d in skip.get(k, []))
-                            n_pic += inp
-                            n_skip += ins and not inp
+                            # LD-C0: chu ghep (fi, fl...) = 1 ky tu PDF nhung 2 ky tu Word -> dem theo NFKC
+                            _w = len(unicodedata.normalize("NFKC", c["c"])) if "\ufb00" <= c["c"] <= "\ufb06" else 1
+                            n_pdf += _w
+                            n_pic += _w if inp else 0
+                            n_skip += _w if (ins and not inp) else 0
+                            if not inp and not ins:
+                                _lc.append(c["c"])
+                                if c["c"] in _HYPHENS:
+                                    n_hy_pdf += 1
+                    if len(_lc) >= 2 and _lc[-1] in _HYPHENS and _lc[-2].isalpha():
+                        n_hy_break += 1
     finally:
         doc.close()
     ex = expected(struct, lang)
@@ -1254,12 +1491,19 @@ def pdf_coverage(struct, pdf_path, lang="vi", pad=2.0, docx_path=None, bilingual
             for _part in (_s.header, _s.footer):
                 if not _part.is_linked_to_previous:
                     _hf_txt.extend(pp.text for pp in _part.paragraphs)
+        _word_all = "".join(dump_text(docx_path, lang)) + "".join(_hf_txt)
         n_text = len(_nows("".join(dump_text(docx_path, lang)))) + len(_nows("".join(_hf_txt)))
         if bilingual:  # V168-NEXT-2: dong goc song ngu khong phai chu ban dich cua PDF -> tru ra
             _exb = expected(struct, lang, bilingual=True)
             n_text -= len(_nows("".join(_exb["texts"]))) - len(_nows("".join(ex["texts"])))
+    # LD-C0: gach noi NGAT DONG do dan trang PDF (tu bi ngat cuoi dong) khong phai chu cua Word (Word giu nguyen tu).
+    # Chi tru khi PDF thua dung so gach noi so voi Word (khong bao gio che 1 dau gach that bi mat).
+    _wt = _word_all if docx_path else "".join(ex["texts"]) + "".join(t for _p, _k, t in ex["hf"])
+    _hy_x = max(0, n_hy_pdf - sum(_wt.count(h) for h in _HYPHENS))
+    n_hb = min(n_hy_break, _hy_x)
+    n_pdf -= n_hb
     return {"pdf": n_pdf, "text": n_text, "plan_text": n_plan, "in_pictures": n_pic, "skipped": n_skip,
-            "unaccounted": n_pdf - n_pic - n_skip - n_text}
+            "hyphen_breaks": n_hb, "unaccounted": n_pdf - n_pic - n_skip - n_text}
 
 
 def _docx_tables(xml):

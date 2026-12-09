@@ -735,6 +735,9 @@ class _VStub:
     def _verify_dialog_open(self):
         return False
 
+    def _m2_verify_nonblocking(self):
+        return False  # FIXLIVE L1a: che do (1) Chi online (mac dinh) -> tam dung + hop nhu cu
+
     def _show_verification_dialog(self, url):
         self.shown.append(url)
 

@@ -86,7 +86,8 @@ KINDS = [
 #  - thuoc tinh chu thay the (descr/title cua docPr / cNvPr) + loi nhac / bao loi kiem tra du lieu: chi so CO/KHONG;
 #  - dau/chan trang Excel (oddHeader...): so MA & (thu tu ma vung/dinh dang y het + tap ma truong &P/&N/&D...).
 TR_ATTRS = {"docPr": frozenset(("descr", "title")), "cNvPr": frozenset(("descr", "title")),
-            "dataValidation": frozenset(("promptTitle", "prompt", "errorTitle", "error"))}
+            "dataValidation": frozenset(("promptTitle", "prompt", "errorTitle", "error")),
+            "tableColumn": frozenset(("name",))}  # 1.6.8.2 B2: ten cot Bang Excel (goi nhung bieu do) = chu tieu de
 HF_TAGS = frozenset(("oddHeader", "oddFooter", "evenHeader", "evenFooter", "firstHeader", "firstFooter"))
 HF_CODE_RE = re.compile(r'&&|&"[^"]*"|&K(?:[0-9A-Fa-f]{6}|\d\d[+-]\d{3})|&\d+|&[PN](?:[+-]\d+)?|&[A-Za-z]|&')
 
@@ -121,7 +122,31 @@ def _parse(data):
     return etree.fromstring(data, parser=etree.XMLParser(resolve_entities=False, huge_tree=True))
 
 
+def _chart_txpr_norm(root):
+    """1.6.8.2 B3: phong tuong minh ma app ghi vao txPr cap bieu do (_fix_chart_fonts) khong tinh la 'doi khung':
+    bo a:latin/a:cs cua defRPr do; txPr chi con khuon rong app tao -> bo. Ap dung GIONG NHAU cho goc va ban dich."""
+    _c = "{http://schemas.openxmlformats.org/drawingml/2006/chart}"
+    _a = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+    if not isinstance(root.tag, str) or root.tag != _c + "chartSpace":
+        return root
+    tx = root.find(_c + "txPr")
+    if tx is None:
+        return root
+    for d in tx.findall("./%sp/%spPr/%sdefRPr" % (_a, _a, _a)):
+        for ch in [x for x in d if x.tag in (_a + "latin", _a + "cs")]:
+            d.remove(ch)
+    kids = [x.tag for x in tx]
+    if kids == [_a + "bodyPr", _a + "lstStyle", _a + "p"] and not len(tx[0]) and not tx[0].attrib and not len(tx[1]):
+        p = tx[2]
+        if [x.tag for x in p] == [_a + "pPr", _a + "endParaRPr"] and not p[0].attrib and len(p[0]) == 1 \
+                and p[0][0].tag == _a + "defRPr" and not p[0][0].attrib and not len(p[0][0]) \
+                and dict(p[1].attrib) == {"lang": "en-US"} and not len(p[1]):
+            root.remove(tx)
+    return root
+
+
 def _skel(root):
+    root = _chart_txpr_norm(root)
     out = []
 
     def inner(el):
@@ -188,6 +213,19 @@ def analyse(path):
             low = n.lower()
             if "/media/" in low or low.endswith((".png", ".jpg", ".jpeg", ".emf", ".wmf", ".gif", ".bin")):
                 info["media"][n] = hashlib.sha1(data).hexdigest()
+            if "/embeddings/" in low and low.endswith((".xlsx", ".xlsm")):
+                # 1.6.8.2 B2: goi Excel nhung cua bieu do -> so khung + o BEN TRONG (truoc day bo qua)
+                try:
+                    import io as _io
+
+                    sub = analyse(_io.BytesIO(data))
+                    for k, v in sub["skel"].items():
+                        info["skel"][n + "::" + k] = v
+                    for k, v in sub["cells"].items():
+                        info["cells"][n + "::" + k] = v
+                except Exception:  # noqa: BLE001
+                    info["skel"][n + "::?"] = ("UNPARSABLE", hashlib.sha1(data).hexdigest())
+                continue
             if not low.endswith((".xml", ".rels", ".vml")):
                 continue
             try:
@@ -258,7 +296,7 @@ def compare(src, dst, allow_fit=True):
     res["media_changed"] = sorted(n for n, h in a["media"].items() if b["media"].get(n) != h)
     res["geo_changed"] = Counter(a["geo"]) != Counter(b["geo"])
     for n, sk in a["skel"].items():
-        if n.lower().startswith("docprops/") or n not in b["skel"]:
+        if n.lower().startswith("docprops/") or "::docprops/" in n.lower() or n not in b["skel"]:
             continue
         if sk != b["skel"][n]:
             res["skeleton_diff"].append(n)

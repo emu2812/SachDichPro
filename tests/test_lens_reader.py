@@ -463,10 +463,11 @@ def test_no_send():
         L.lens_allowed = orig
         config.apply_translate_mode(dict(d), "online_only")
     check("O doi chung am: bo cong -> test THAY 1 lan gui (bo dem nhay)", f.n == 1, f.n)
-    # anh chup man hinh (quick OCR): gui.py dat opts['ocr_lens']=False
+    # N7a (user 2026-12-09 05:46 "Quét nhanh dùng Lens như mặc định"): Quet nhanh theo CHE DO OCR cua app, KHONG ep
+    # ocr_lens=False nua (truoc day: luon doc may). Hanh vi that: tests/test_v1682_laneD_gui.py N7a.
     src = open(os.path.join(os.path.dirname(L.__file__), "gui.py"), encoding="utf-8").read()
     i = src.index("def _quick_ocr_image")
-    check("O quick OCR (chup man hinh) dat ocr_lens=False truoc khi OCR", 'opts["ocr_lens"] = False' in src[i:i + 1500])
+    check("O quick OCR theo che do OCR cua app (khong ep ocr_lens=False)", 'opts["ocr_lens"] = False' not in src[i:i + 1500])
 
 
 # ================================================================ K: dung lai theo trang

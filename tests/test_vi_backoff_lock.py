@@ -528,7 +528,8 @@ with _next_svc():
     got = T.Translator.prefetch_google(tr, page, "en", "vi")
     outs = [tr.translate_paragraph(p, "en", "vi") for p in page]
 check("G1 lo ca trang gap mat mang -> lo dung NGAY (khong cho trong lo)", got == 0, str(got))
-check("G2 duong tung dong cho 5 s roi 6/6 doan dich Google", slept == [5.0] and all("[BR]" in o for o in outs),
+# PC 2026-12-10 (SD_R9): do bang dong ho THAT -> 4.98 s khi duong loi mang ton them ~20 ms truoc khi cho; y nghia = 1 lan cho ~5 s
+check("G2 duong tung dong cho 5 s roi 6/6 doan dich Google", len(slept) == 1 and 4.9 <= slept[0] <= 5.0 and all("[BR]" in o for o in outs),
       f"{slept} {[o[:14] for o in outs]}")
 
 GBt.GOOGLE_OUTAGE._sleep = (lambda s: time.sleep(s))

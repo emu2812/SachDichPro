@@ -681,14 +681,12 @@ try:
                 _app._add_folder()
         check("B-02: them lai thu muc cu khong nhan doi file", len(_app.files) == 3)
         check("B-02: them lai (toan file trung) khong hien canh bao", not _mw3.called)
-        # ---- A-11 (gop): checkbox Ghi de + truyen overwrite vao xuat bo cuc
+        # ---- A-11 (gop) - SUA 1.6.8.2 N10: quy tac user "khong bao gio ghi de ban dich" (MEMORY Save options
+        # 2026-11-26 "never overwrite"). Ban cu: o "Ghi de" tat -> xuat nhieu file LANG LE BO QUA file da co, bat -> LANG
+        # LE GHI DE. Nay: bo o danh dau, luon tao ten moi "(2)"; chi ghi de khi chinh user chon ten do trong hop Luu.
         check(
-            "A-11: checkbox Ghi de ton tai, mac dinh TAT (khong ghi de)",
-            hasattr(_app, "overwrite_var") and _app.overwrite_var.get() is False,
-        )
-        check(
-            "A-11: _current_options co khoa overwrite",
-            "overwrite" in _app._current_options(),
+            "A-11: _current_options co khoa overwrite = False (luon)",
+            _app._current_options().get("overwrite") is False,
         )
         import time as _time
 
@@ -696,9 +694,11 @@ try:
 
         _d_out = tempfile.mkdtemp(prefix="sachdich-gui-layout_")
         _seen_opts = []
+        _seen_dst = []
 
         def _fake_layout(src, dst, tr, opts, tess=None, progress=None):
             _seen_opts.append(dict(opts))
+            _seen_dst.append(dst)
             return {
                 "src": os.path.basename(src),
                 "pages": 1,
@@ -730,12 +730,17 @@ try:
         )
         if len(_seen_opts) == 2:
             check(
-                "A-11: mac dinh overwrite=False (bo qua file da co)",
-                _seen_opts[0].get("overwrite") is False,
-                str(_seen_opts[0].get("overwrite")),
+                "A-11: overwrite=False",
+                all(o.get("overwrite") is False for o in _seen_opts),
+                str([o.get("overwrite") for o in _seen_opts]),
             )
+            # file dich da co san o thu muc dich -> ten MOI "(2)", file cu giu nguyen
+            _old = list(_seen_dst)
+            for _d in _old:
+                with open(_d, "w") as _fh:
+                    _fh.write("old")
             _seen_opts.clear()
-            _app.overwrite_var.set(True)
+            _seen_dst.clear()
             with mock.patch.object(_gui.filedialog, "askdirectory", return_value=_d_out):
                 with mock.patch.object(_pt, "translate_pdf_layout", side_effect=_fake_layout):
                     _app._export_layout()
@@ -743,11 +748,12 @@ try:
                     while len(_seen_opts) < 2 and _time.time() < _deadline:
                         _time.sleep(0.05)
             check(
-                "A-11: tick Ghi de -> overwrite=True",
-                len(_seen_opts) == 2 and _seen_opts[0].get("overwrite") is True,
-                str([o.get("overwrite") for o in _seen_opts]),
+                "A-11: file da co -> ten moi (2), khong ghi de, khong bo qua",
+                len(_seen_dst) == 2 and all(d not in _old and "(2)" in os.path.basename(d) for d in _seen_dst)
+                and all(o.get("overwrite") is False for o in _seen_opts),
+                str([os.path.basename(d) for d in _seen_dst]),
             )
-            _app.overwrite_var.set(False)
+            check("A-11: file cu con nguyen", all(open(_d).read() == "old" for _d in _old))
 
         # ------------------------------------------------------------ A-20
         print("== A-20: bo cuc 5 vung tab 1 ==")

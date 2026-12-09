@@ -43,7 +43,9 @@ out = tr.translate_paragraph("Bệnh nhân dùng 10 mg/kg", "vi", "en", specialt
 ok("doan co chu -> van gui Google 1 lan, lieu giu dung", len(calls) == 1 and "10 mg/kg" in (out or ""), (calls, out))
 calls.clear()
 out = tr.translate_paragraph("IL-2", "vi", "en", specialty="medical")
-ok("'IL-2' (khong thanh slot) -> van gui nhu cu", len(calls) == 1, (calls, out))
+# FIXLIVE L2 (UNDERSTAND §17-L2): "IL-2" -> "__SD0__-2" = placeholder + so, khong co tu -> KHONG gui (truoc day gui,
+# Google tra y nguyen); ban dich = goc.
+ok("'IL-2' (slot + so) -> KHONG gui Google, ban dich = goc", not calls and out == "IL-2", (calls, out))
 nf = sum(1 for _n, c in R if not c)
 print(f"TONG {len(R) - nf}/{len(R)} PASS, {nf} FAIL")
 sys.exit(1 if nf else 0)

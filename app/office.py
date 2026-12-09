@@ -225,6 +225,18 @@ def _translate_para_text(para_text, translator, opts):
                      "symbols": "; ".join(f"{a} → {b}" for a, b in _cd)})
         except Exception as _sd_e:  # noqa: BLE001
             _sd_note("office._translate_para_text", _sd_e)
+        try:  # V1682 lane D (G-6): may dich lap 1 cau (>=5 tu) ma ban goc khong lap -> vang + Can soat
+            from .quality import dup_sentences
+
+            _ds = dup_sentences(para_text, out or "")
+            if _ds:
+                sink["_last_flag"] = "review"
+                sink["dup_sent"] = sink.get("dup_sent", 0) + 1
+                sink.setdefault("review_items", []).append(
+                    {"page": None, "block": "", "src": para_text, "dst": out or "",
+                     "symbols": "câu bị lặp: " + _ds[0][:60]})
+        except Exception as _sd_e:  # noqa: BLE001
+            _sd_note("office._translate_para_text", _sd_e)
         try:  # FIXEYE-5 (nhom 10, G3 o02 hang 146 "Hóa hóa"): tu lap lien tiep trong ban GOC = co the go nham
             from .quality import source_dup_words
 
@@ -532,6 +544,48 @@ def _docx_segments(items):
     return segs
 
 
+# ------------------------------------------------------------------ 1.6.8.2 B1: nhan dau doan "Câu 1:" giu dinh dang
+# Truoc day: ban dich ca doan vao run NHIEU CHU NHAT (FIXP) -> nhan dam ngan dau doan ("Câu 1: " dam + cau hoi thuong)
+# thanh "Question 1: ..." KHONG dam. Khong dung the dinh dang (PMT-4 da bo): chi tach khi CHAC CHAN nhan dich tuong ung -
+#   * run chu DAU TIEN (khong phai run nhieu chu nhat) la nhan ngan: <= 24 ky tu, ket thuc ':' (sau ':' chi khoang trang),
+#     chi 1 dau ':', co chu cai;
+#   * ban dich co ':' DAU TIEN trong <= max(32, 2 x do dai nhan) ky tu dau, phan truoc khong co . ? ! ; , xuong dong;
+#   * DAY SO trong nhan goc == day so trong nhan dich (Câu 1 -> Question 1); nhan khong co so -> nhan dich
+#     <= min(4, so tu nhan goc + 2) tu;
+#   * sau nhan con chu.
+# Dat ca 4 -> nhan dich vao run nhan, phan con lai vao run chinh; khong dat -> nhu cu (khong doan).
+_LABEL_SRC_RE = re.compile(r"^\s*([^:\n]{1,23}:)\s*$")
+
+
+def _label_split(label_src, trans):
+    """(nhan_dich_kem_khoang_trang, phan_con_lai) hoac None."""
+    m = _LABEL_SRC_RE.match(label_src or "")
+    if not m or not _has_letters(m.group(1)) or not trans:
+        return None
+    lab = m.group(1).strip()
+    lead = re.match(r"^\s*", trans).group(0)
+    body = trans[len(lead):]
+    k = body.find(":")
+    if k <= 0 or k + 1 > max(32, 2 * len(lab)):
+        return None
+    head = body[:k + 1]
+    if re.search(r"[.?!;,()\[\]{}\"\n\t]", head[:-1]) or not _has_letters(head):
+        return None
+    if lab in body[k + 1:] or (lab in head and head != lab):
+        return None  # nhan GOC con nguyen o phan sau / co chu dung truoc nhan -> ':' dau khong phai nhan dich
+    d_src, d_tr = re.findall(r"\d+", lab), re.findall(r"\d+", head)
+    if d_src != d_tr:
+        return None
+    if not d_src and len(head.split()) > min(4, len(lab.split()) + 2):
+        return None
+    rest = body[k + 1:]
+    sp = re.match(r"^[ \u00a0]*", rest).group(0)
+    rest = rest[len(sp):]
+    if not rest.strip():
+        return None
+    return lead + head + (sp or (" " if label_src.endswith((" ", "\u00a0")) else "")), rest
+
+
 def _write_para_runs(para, new_text, runs=None):
     """Viet ban dich vao run CHUA TEXT dau tien (giu dinh dang), xoa
     text cac run chua text con lai.
@@ -574,12 +628,24 @@ def _write_para_runs(para, new_text, runs=None):
     # FIXP (USER 20:29): ban dich vao run co NHIEU CHU NHAT (dinh dang chiem da so cua doan)
     # - truoc day vao run DAU: 1 tu dam dau doan lam CA DOAN dich thanh chu dam.
     first = max(text_runs, key=lambda r: len((r.text or "").strip()))
-    if first._r.tag == qn("w:r"):
+    lab_run, split = None, None
+    _r0 = next((r for r in text_runs if (r.text or "").strip()), None)
+    if _r0 is not None and _r0 is not first and text_runs.index(_r0) < text_runs.index(first):
+        split = _label_split(_r0.text or "", new_text)  # 1.6.8.2 B1
+        if split is not None:
+            lab_run = _r0
+    if lab_run is not None:
+        for r, txt in ((lab_run, split[0]), (first, split[1])):
+            if r._r.tag == qn("w:r"):
+                _set_run_text(r, txt)
+            else:
+                r.text = txt
+    elif first._r.tag == qn("w:r"):
         _set_run_text(first, new_text)
     else:
         first.text = new_text
     for r in text_runs:
-        if r is first:
+        if r is first or r is lab_run:
             continue
         if r._r.tag == qn("w:r"):
             _clear_run_text(r)
@@ -1352,9 +1418,22 @@ def _a_write_line(line, text):
         return False
     best = max(line, key=lambda r: len("".join(t.text or "" for t in r.findall(_NS_A + "t")).strip()))
     tgt = next(t for r, t in ts if r is best)
+    lab = _label_target(ts, tgt, text)  # 1.6.8.2 B1
     for _r, t in ts:
         t.text = text if t is tgt else ""
+    if lab is not None:
+        lab[0].text, tgt.text = lab[1], lab[2]
     return True
+
+
+def _label_target(ts, tgt, text):
+    """B1 cho the chu XML (a:t / t): [(run, the)] theo thu tu, the chinh tgt -> (the_nhan, nhan_dich, con_lai) | None."""
+    tlist = [t for _r, t in ts] if ts and isinstance(ts[0], tuple) else list(ts)
+    t0 = next((t for t in tlist if (t.text or "").strip()), None)
+    if t0 is None or t0 is tgt or tlist.index(t0) > tlist.index(tgt):
+        return None
+    sp = _label_split(t0.text or "", text)
+    return None if sp is None else (t0, sp[0], sp[1])
 
 
 _NS_RID = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
@@ -1540,12 +1619,19 @@ def _xml_unit_translate(unit, rtag, ttag, translator, opts, report, progress=Non
     # FIXS-5: ban dich vao a:t/t cua run NHIEU CHU NHAT (dinh dang chiem da so, giong DOCX/PPTX) - truoc day
     # vao run DAU: o / khung chu bat dau bang 1 tu dam ('Warning:', 'Notes:') -> ca cau dich thanh chu dam.
     tgt = max(ts, key=lambda t: len((t.text or "").strip()))
+    lab = _label_target(ts, tgt, trans) if len(ts) > 1 else None  # 1.6.8.2 B1
     tgt.text = trans
     if ttag is not None and (trans != trans.strip() or "\n" in trans):
         tgt.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
     for t in ts:
         if t is not tgt:
             t.text = ""
+    if lab is not None:
+        lab[0].text, tgt.text = lab[1], lab[2]
+        if ttag is not None:
+            for _t in (lab[0], tgt):
+                if _t.text != _t.text.strip():
+                    _t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
     report["translated"] += 1
     if progress:
         progress(report["translated"] + report["skipped"], 0)
@@ -1630,6 +1716,15 @@ def _chart_label_pass(root, part, translator, opts, report):
             v.text = tr
             changed = True
             done += 1
+            report.setdefault("_chart_font_parts", []).append(part) if part not in report.get("_chart_font_parts", []) else None
+            try:  # 1.6.8.2 B2: nho (cong thuc o, so thu tu diem, goc, dich) de dong bo bang du lieu NHUNG
+                _sr = v.getparent().getparent().getparent()
+                _f = _sr.find(_NS_C + "f") if _sr is not None and _sr.tag == _NS_C + "strRef" else None
+                if _f is not None and (_f.text or "").strip():
+                    report.setdefault("_chart_embed", {}).setdefault(part, []).append(
+                        ((_f.text or "").strip(), int(v.getparent().get("idx") or 0), txt, tr))
+            except Exception as _e:  # noqa: BLE001
+                _sd_note("office._chart_label_pass.rec", _e)
     try:
         from .warn_i18n import wmsg
 
@@ -1648,6 +1743,272 @@ def _chart_label_pass(root, part, translator, opts, report):
     except Exception as _e:  # noqa: BLE001
         _sd_note("office._chart_label_pass", _e)
     return changed
+
+
+# ------------------------------------------------------------------ 1.6.8.2 B2: bang du lieu NHUNG cua bieu do
+# Bieu do Word/PowerPoint luu so lieu trong 1 goi Excel NHUNG (word|ppt/embeddings/*.xlsx, c:externalData). Nhan tren
+# bieu do (c:strCache) da dich nhung o goc trong goi nhung van tieng goc -> bam "Sửa dữ liệu" thi nhan tro ve tieng goc.
+# Gio: o ma cong thuc c:f cua nhan tro toi (ten chuoi / danh muc) VA chu trong o == chu goc cua nhan -> doi thanh ban
+# dich cua nhan (cung ban dich, khong goi bo dich lai). Chi doi chu cua chuoi dung chung <si> (chi o do dung) / o
+# inlineStr; ten cot cua Bang Excel (tableColumn@name) cua o tieu de doi theo (Excel bat buoc khop). Khong chac
+# (o dung chung chuoi voi o khac, o cong thuc, trung ten cot, goi khong phai .xlsx...) -> giu nguyen o do, ghi chu
+# Can soat cu van hien. So, cong thuc, moi phan khac cua goi nhung chep NGUYEN BYTE.
+_NS_REL = "http://schemas.openxmlformats.org/package/2006/relationships"
+_NS_ODR = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+
+def _cell_rc(ref):
+    m = re.match(r"^\$?([A-Z]{1,3})\$?(\d+)$", ref.strip().upper())
+    if not m:
+        return None
+    c = 0
+    for ch in m.group(1):
+        c = c * 26 + (ord(ch) - 64)
+    return int(m.group(2)), c
+
+
+def _rc_ref(r, c):
+    s = ""
+    while c:
+        c, k = divmod(c - 1, 26)
+        s = chr(65 + k) + s
+    return f"{s}{r}"
+
+
+def _chart_f_cells(f):
+    """'Sheet1'!$A$2:$A$4 -> (ten sheet, [ (hang, cot) theo thu tu diem ]) | None (vung nhieu khoi / la)."""
+    m = re.match(r"^(?:'((?:[^']|'')+)'|([^'!]+))!(\$?[A-Z]{1,3}\$?\d+)(?::(\$?[A-Z]{1,3}\$?\d+))?$", f.strip())
+    if not m:
+        return None
+    sheet = (m.group(1) or "").replace("''", "'") if m.group(1) is not None else m.group(2)
+    a = _cell_rc(m.group(3))
+    b = _cell_rc(m.group(4)) if m.group(4) else a
+    if not a or not b:
+        return None
+    (r1, c1), (r2, c2) = a, b
+    if r1 > r2 or c1 > c2 or (r1 != r2 and c1 != c2):
+        return None  # chi 1 hang hoac 1 cot (nhan bieu do)
+    return sheet, [(r, c) for r in range(r1, r2 + 1) for c in range(c1, c2 + 1)]
+
+
+def _si_text(si):
+    return "".join(t.text or "" for t in si.iter(_NS_S + "t") if t.getparent().tag != _NS_S + "rPh")
+
+
+def _embed_sync(data, recs):
+    """Goi xlsx nhung (bytes) + [(f, idx, goc, dich)] -> (bytes_moi | None, so_o_doi, so_nhan_khong_dong_bo)."""
+    import io
+    import posixpath
+    import zipfile
+
+    from lxml import etree
+
+    P = etree.XMLParser(resolve_entities=False, huge_tree=True)
+    zin = zipfile.ZipFile(io.BytesIO(data))
+    names = set(zin.namelist())
+    wb = etree.fromstring(zin.read("xl/workbook.xml"), parser=P)
+    rels = etree.fromstring(zin.read("xl/_rels/workbook.xml.rels"), parser=P)
+    rmap = {r.get("Id"): r.get("Target") for r in rels.iter("{%s}Relationship" % _NS_REL)}
+
+    def _abs(base_dir, t):
+        return t.lstrip("/") if t.startswith("/") else posixpath.normpath(posixpath.join(base_dir, t))
+
+    sheets = {}
+    for sh in wb.iter(_NS_S + "sheet"):
+        t = rmap.get(sh.get("{%s}id" % _NS_ODR))
+        if t:
+            sheets[sh.get("name")] = _abs("xl", t)
+    sst_name = "xl/sharedStrings.xml" if "xl/sharedStrings.xml" in names else None
+    sst = etree.fromstring(zin.read(sst_name), parser=P) if sst_name else None
+    sis = list(sst.findall(_NS_S + "si")) if sst is not None else []
+    roots, want, miss = {}, {}, 0  # want: (sheet_part, ref) -> (goc, dich)
+    for f, idx, orig, tr in recs:
+        fc = _chart_f_cells(f)
+        if fc is None or fc[0] not in sheets or idx >= len(fc[1]):
+            miss += 1
+            continue
+        key = (sheets[fc[0]], _rc_ref(*fc[1][idx]))
+        if key in want and want[key] != (orig, tr):
+            want[key] = None  # 2 nhan khac nhau cung 1 o -> khong doi
+        elif key not in want:
+            want[key] = (orig, tr)
+    # dem so o dung moi <si> (moi trang tinh)
+    si_use, cells = {}, {}
+    for part in sorted(set(sheets.values())):
+        if part not in names:
+            continue
+        roots[part] = etree.fromstring(zin.read(part), parser=P)
+        for c in roots[part].iter(_NS_S + "c"):
+            if c.get("t") == "s":
+                v = c.find(_NS_S + "v")
+                try:
+                    k = int((v.text or "").strip()) if v is not None else -1
+                except ValueError:
+                    k = -1
+                si_use.setdefault(k, []).append((part, c.get("r")))
+            cells[(part, (c.get("r") or "").upper())] = c
+    # bang Excel (tieu de)
+    tables = []
+    for part in roots:
+        rp = posixpath.join(posixpath.dirname(part), "_rels", posixpath.basename(part) + ".rels")
+        if rp not in names:
+            continue
+        for r in etree.fromstring(zin.read(rp), parser=P).iter("{%s}Relationship" % _NS_REL):
+            if (r.get("Type") or "").endswith("/table"):
+                tp = _abs(posixpath.dirname(part), r.get("Target"))
+                if tp in names:
+                    tables.append((part, tp, etree.fromstring(zin.read(tp), parser=P)))
+    changed_parts, n_ok = set(), 0
+    plan = []
+    for key, val in want.items():
+        c = cells.get((key[0], key[1].upper()))
+        if val is None or c is None:
+            miss += 1
+            continue
+        orig, tr = val
+        t = c.get("t")
+        if t == "s":
+            v = c.find(_NS_S + "v")
+            try:
+                k = int((v.text or "").strip())
+            except (ValueError, AttributeError):
+                miss += 1
+                continue
+            if k >= len(sis) or _si_text(sis[k]) != orig:
+                miss += 1
+                continue
+            users = si_use.get(k, [])
+            if any((want.get((p_, (r_ or "").upper())) or (None, None))[1] != tr for p_, r_ in users):
+                miss += 1  # chuoi dung chung voi o khong phai nhan nay -> khong doi (khong lam sai o khac)
+                continue
+            plan.append((key, ("s", k), orig, tr))
+        elif t == "inlineStr" and c.find(_NS_S + "is") is not None and _si_text(c.find(_NS_S + "is")) == orig:
+            plan.append((key, ("is", c.find(_NS_S + "is")), orig, tr))
+        else:
+            miss += 1  # o so / cong thuc chuoi (t="str") / khong khop -> khong doi
+    # kiem bang Excel truoc khi ghi
+    tcol_edits, bad = [], set()
+    for key, how, orig, tr in plan:
+        rc = _cell_rc(key[1])
+        for part, tp, troot in tables:
+            if part != key[0]:
+                continue
+            ref = (troot.get("ref") or "").split(":")
+            a, b = _cell_rc(ref[0]) if ref and ref[0] else None, _cell_rc(ref[-1]) if ref and ref[-1] else None
+            if not a or not b or not (a[0] <= rc[0] <= b[0] and a[1] <= rc[1] <= b[1]):
+                continue
+            if troot.get("headerRowCount", "1") == "0" or rc[0] != a[0]:
+                continue  # o du lieu cua bang: khong lien quan ten cot
+            cols = list(troot.iter(_NS_S + "tableColumn"))
+            j = rc[1] - a[1]
+            if j >= len(cols) or cols[j].get("name") != orig:
+                bad.add(key)
+                continue
+            others = {(x.get("name") or "").lower() for i, x in enumerate(cols) if i != j}
+            blob = etree.tostring(troot, encoding="unicode")
+            if tr.lower() in others or ("[" + orig + "]") in blob:
+                bad.add(key)
+                continue
+            tcol_edits.append((key, tp, cols[j], tr))
+    for key, how, orig, tr in plan:
+        if key in bad:
+            miss += 1
+            continue
+        if how[0] == "s":
+            si = sis[how[1]]
+            ts = [t for t in si.iter(_NS_S + "t") if t.getparent().tag != _NS_S + "rPh"]
+            ts[0].text = tr
+            for t in ts[1:]:
+                t.text = ""
+            if tr != tr.strip():
+                ts[0].set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+            changed_parts.add(sst_name)
+        else:
+            ts = list(how[1].iter(_NS_S + "t"))
+            ts[0].text = tr
+            for t in ts[1:]:
+                t.text = ""
+            changed_parts.add(key[0])
+        n_ok += 1
+    for key, tp, col, tr in tcol_edits:
+        if key not in bad:
+            col.set("name", tr)
+            changed_parts.add(tp)
+    if not changed_parts:
+        return None, 0, miss
+    out_root = {sst_name: sst}
+    out_root.update(roots)
+    out_root.update({tp: tr_ for _p, tp, tr_ in tables})
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zout:
+        for info in zin.infolist():
+            d = zin.read(info.filename)
+            if info.filename in changed_parts:
+                d = etree.tostring(out_root[info.filename], xml_declaration=True, encoding="UTF-8", standalone=True)
+            zout.writestr(info, d, compress_type=info.compress_type)
+    return buf.getvalue(), n_ok, miss
+
+
+def _chart_embed_pass(path, report):
+    """Sau khi dich nhan bieu do: dong bo goi Excel nhung cua tung bieu do (DOCX/PPTX). Tra so o da doi."""
+    import posixpath
+    import zipfile
+
+    from lxml import etree
+
+    todo = (report or {}).pop("_chart_embed", None)
+    if not todo:
+        return 0
+    P = etree.XMLParser(resolve_entities=False, huge_tree=True)
+    new_parts, n_ok, miss = {}, 0, 0
+    with zipfile.ZipFile(path) as z:
+        names = set(z.namelist())
+        for part, recs in todo.items():
+            if part.lower().startswith("xl/"):
+                continue  # Excel: nhan lay tu o cua chinh bang tinh (da dich nhu o thuong)
+            try:
+                root = etree.fromstring(z.read(part), parser=P)
+                ed = root.find(_NS_C + "externalData")
+                rid = ed.get("{%s}id" % _NS_ODR) if ed is not None else None
+                rp = posixpath.join(posixpath.dirname(part), "_rels", posixpath.basename(part) + ".rels")
+                tgt = None
+                if rid and rp in names:
+                    for r in etree.fromstring(z.read(rp), parser=P).iter("{%s}Relationship" % _NS_REL):
+                        if r.get("Id") == rid and r.get("TargetMode") != "External":
+                            t = r.get("Target") or ""
+                            tgt = t.lstrip("/") if t.startswith("/") else posixpath.normpath(
+                                posixpath.join(posixpath.dirname(part), t))
+                if not tgt or tgt not in names or not tgt.lower().endswith((".xlsx", ".xlsm")):
+                    miss += len(recs)
+                    continue
+                data = new_parts.get(tgt) or z.read(tgt)
+                nd, ok, ms = _embed_sync(data, recs)
+                n_ok += ok
+                miss += ms
+                if nd is not None:
+                    new_parts[tgt] = nd
+            except Exception as e:  # noqa: BLE001 - goi nhung la/hong: giu nguyen (ghi chu Can soat cu van dung)
+                _sd_note("office._chart_embed_pass", e)
+                miss += len(recs)
+    if new_parts:
+        tmp = path + ".ce"
+        try:
+            with zipfile.ZipFile(path) as zin, zipfile.ZipFile(tmp, "w") as zout:
+                for info in zin.infolist():
+                    d = new_parts.get(info.filename)
+                    zout.writestr(info, d if d is not None else zin.read(info.filename), compress_type=info.compress_type)
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+    report["chart_embed_cells"] = int(report.get("chart_embed_cells", 0) or 0) + n_ok
+    report["chart_embed_missed"] = int(report.get("chart_embed_missed", 0) or 0) + miss
+    if n_ok and not miss:
+        # moi nhan da dong bo -> cau Can soat "bang so lieu nhung van tieng goc" khong con dung -> bo
+        _note = report.pop("_chart_note", None)
+        if _note in report.get("warnings", []):
+            report["warnings"].remove(_note)
+    return n_ok
 
 
 def _chart_title_warn(unit):
@@ -1973,7 +2334,8 @@ _ALT_ATTRS = ("descr", "title")
 _DV_LIMITS = {"promptTitle": 32, "prompt": 255, "errorTitle": 32, "error": 225}  # gioi han cua Excel
 _FILE_NAME_RE = re.compile(r"^[\w\-. ()]+\.(png|jpe?g|gif|bmp|emf|wmf|tiff?|svg|webp)$", re.I)
 # Thuoc tinh CO CHU duoc phep doi khi so khung goc/dich (moi thuoc tinh khac phai y het)
-_TR_ATTRS = {"docPr": frozenset(_ALT_ATTRS), "cNvPr": frozenset(_ALT_ATTRS), "dataValidation": frozenset(_DV_LIMITS)}
+_TR_ATTRS = {"docPr": frozenset(_ALT_ATTRS), "cNvPr": frozenset(_ALT_ATTRS), "dataValidation": frozenset(_DV_LIMITS),
+             "tableColumn": frozenset(("name",))}  # 1.6.8.2 B2: ten cot Bang Excel = chu o tieu de (da dich)
 
 
 def _cmp_attrs(el):
@@ -2733,6 +3095,29 @@ def _hlink_run_empty(h):
     return not "".join(t.text or "" for t in r if isinstance(t.tag, str) and t.tag.rsplit("}", 1)[-1] == "t").strip()
 
 
+def _chart_txpr_norm(root):
+    """1.6.8.2 B3: phong tuong minh ma app ghi vao txPr cap bieu do (_fix_chart_fonts) khong tinh la 'doi khung':
+    bo a:latin/a:cs cua defRPr do; txPr chi con khuon rong app tao -> bo. Ap dung GIONG NHAU cho goc va ban dich."""
+    _c = "{http://schemas.openxmlformats.org/drawingml/2006/chart}"
+    _a = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+    if not isinstance(root.tag, str) or root.tag != _c + "chartSpace":
+        return root
+    tx = root.find(_c + "txPr")
+    if tx is None:
+        return root
+    for d in tx.findall("./%sp/%spPr/%sdefRPr" % (_a, _a, _a)):
+        for ch in [x for x in d if x.tag in (_a + "latin", _a + "cs")]:
+            d.remove(ch)
+    kids = [x.tag for x in tx]
+    if kids == [_a + "bodyPr", _a + "lstStyle", _a + "p"] and not len(tx[0]) and not tx[0].attrib and not len(tx[1]):
+        p = tx[2]
+        if [x.tag for x in p] == [_a + "pPr", _a + "endParaRPr"] and not p[0].attrib and len(p[0]) == 1 \
+                and p[0][0].tag == _a + "defRPr" and not p[0][0].attrib and not len(p[0][0]) \
+                and dict(p[1].attrib) == {"lang": "en-US"} and not len(p[1]):
+            root.remove(tx)
+    return root
+
+
 def _office_skeleton_diff_raw(src, dst):
     """So 'khung' goi Office: ten moi phan; phan nhi phan giong byte; phan XML giong
     goc NGOAI vung chu (the, thuoc tinh, so luong, thu tu, gia tri so/vi tri...).
@@ -2744,7 +3129,7 @@ def _office_skeleton_diff_raw(src, dst):
     XS = "{http://www.w3.org/XML/1998/namespace}space"  # noqa: F841
 
     def _skel(data):
-        root = etree.fromstring(data, parser=etree.XMLParser(resolve_entities=False, huge_tree=True))
+        root = _chart_txpr_norm(etree.fromstring(data, parser=etree.XMLParser(resolve_entities=False, huge_tree=True)))
         out = []
 
         def walk(el, depth):
@@ -2782,6 +3167,15 @@ def _office_skeleton_diff_raw(src, dst):
             if a == b:
                 continue
             if not n.lower().endswith((".xml", ".rels", ".vml")):
+                if "/embeddings/" in n.lower() and n.lower().endswith((".xlsx", ".xlsm")):
+                    # 1.6.8.2 B2: goi Excel NHUNG cua bieu do (ten chuoi / danh muc da dich) -> so khung BEN TRONG
+                    import io as _io
+
+                    try:
+                        if not _office_skeleton_diff_raw(_io.BytesIO(a), _io.BytesIO(b)):
+                            continue
+                    except Exception:  # noqa: BLE001
+                        pass
                 diff.append(n)
                 continue
             try:
@@ -3270,9 +3664,207 @@ def _office_refetch(translator, opts, para_text):
         _sd_note("office._office_refetch", _sd_e)
 
 
+# ------------------------------------------------------------------ 1.6.8.2 B5: ngay docProps hop le
+# o04 (file do openpyxl ghi): dcterms:modified "2026-11-22T13:41:00+00:00Z" (vua offset vua Z) -> khong dung W3CDTF ->
+# Excel bao "Unable to get the Open property" (ca file GOC). File ra cua app luon co ngay hop le: CHI sua dung gia tri
+# ngay hong trong docProps/core.xml (doi ve UTC "...Z"); moi phan khac cua goi chep NGUYEN BYTE.
+_W3CDTF_RE = re.compile(r"^\d{4}(-\d{2}(-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2}))?)?)?$")
+_CORE_DATE_RE = re.compile(rb"(<dcterms:(created|modified)\b[^>]*>)([^<]*)(</dcterms:\2>)")
+
+
+def _w3cdtf_fix(v):
+    """Gia tri ngay W3CDTF hop le -> None (khong doi). Hong nhung doc duoc -> chuoi UTC 'YYYY-MM-DDThh:mm:ssZ'.
+    Khong doc duoc -> '' (bo gia tri)."""
+    import datetime as _dt
+
+    t = (v or "").strip()
+    if _W3CDTF_RE.match(t):
+        return None
+    c = t
+    if re.search(r"[+-]\d{2}:?\d{2}Z$", c):
+        c = c[:-1]  # "+00:00Z" -> "+00:00"
+    c = c.replace(" ", "T", 1)
+    if c.endswith("Z"):
+        c = c[:-1] + "+00:00"
+    try:
+        d = _dt.datetime.fromisoformat(c)
+    except ValueError:
+        return ""
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=_dt.timezone.utc)  # khong co mui gio: coi la UTC (W3CDTF bat buoc co TZD)
+    return d.astimezone(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+_CHART_PART_RE = re.compile(r"^(word|ppt|xl)/charts/chart\d+\.xml$", re.I)
+_DEFRPR_AFTER = ("ea", "cs", "sym", "hlinkClick", "hlinkMouseOver", "rtl", "extLst")
+_TXPR_BEFORE = ("externalData", "printSettings", "userShapes", "extLst")
+
+
+def _theme_fonts(z):
+    """(minor, major) latin cua chu de DUY NHAT trong goi; nhieu chu de khac nhau / khong co -> None (khong doan)."""
+    from lxml import etree
+
+    found = set()
+    for n in z.namelist():
+        if re.match(r"^(word|ppt|xl)/theme/theme\d+\.xml$", n, re.I):
+            try:
+                root = etree.fromstring(z.read(n), parser=etree.XMLParser(resolve_entities=False, huge_tree=True))
+            except Exception:  # noqa: BLE001
+                return None
+            mi = root.find(".//" + _NS_A + "minorFont/" + _NS_A + "latin")
+            mj = root.find(".//" + _NS_A + "majorFont/" + _NS_A + "latin")
+            if mi is None or not (mi.get("typeface") or "").strip():
+                return None
+            found.add(((mi.get("typeface") or "").strip(), ((mj.get("typeface") if mj is not None else "") or "").strip()))
+    return found.pop() if len(found) == 1 else None
+
+
+def _fix_chart_fonts(path, report=None):
+    """1.6.8.2 B3 (PC 2026-12-08 23:06: Word/Excel ve nhan strCache "Thu Tu" bang PHONG KHAC khi bieu do chi theo
+    phong chu de): bieu do co nhan danh muc/ten chuoi ngoai Latin-1 (vd. tieng Viet) ma txPr cap bieu do CHUA ghi
+    ten phong -> ghi RO ten phong minor cua chu de (cung phong Office dang dung -> khong doi dien mao). Co ten
+    phong that -> khong dung; '+mn-lt'/'+mj-lt' -> ten that. Khong ro chu de -> khong dung. Tra so bieu do da sua."""
+    import zipfile
+
+    from lxml import etree
+
+    P = etree.XMLParser(resolve_entities=False, huge_tree=True)
+    new_parts = {}
+    with zipfile.ZipFile(path) as z:
+        only = set((report or {}).get("_chart_font_parts") or []) if isinstance(report, dict) else set()
+        charts = [n for n in z.namelist() if _CHART_PART_RE.match(n) and (not only or n in only)]
+        if not charts:
+            return 0
+        tf = None
+        for part in charts:
+            try:
+                data = z.read(part)
+                root = etree.fromstring(data, parser=P)
+            except Exception:  # noqa: BLE001
+                continue
+            labs = [v.text or "" for v in root.iter(_NS_C + "v") if _is_chart_label_v(v)]
+            if not any(any(ord(ch) > 0xFF for ch in t) for t in labs):
+                continue
+            if tf is None:
+                tf = _theme_fonts(z) or ("", "")
+            if not tf[0]:
+                return 0
+            txpr = root.find(_NS_C + "txPr")
+            if txpr is None:
+                txpr = etree.Element(_NS_C + "txPr")
+                etree.SubElement(txpr, _NS_A + "bodyPr")
+                etree.SubElement(txpr, _NS_A + "lstStyle")
+                ap = etree.SubElement(txpr, _NS_A + "p")
+                etree.SubElement(etree.SubElement(ap, _NS_A + "pPr"), _NS_A + "defRPr")
+                etree.SubElement(ap, _NS_A + "endParaRPr", lang="en-US")
+                pos = None
+                for i, ch in enumerate(root):
+                    if isinstance(ch.tag, str) and ch.tag.rsplit("}", 1)[-1] in _TXPR_BEFORE:
+                        pos = i
+                        break
+                if pos is None:
+                    root.append(txpr)
+                else:
+                    root.insert(pos, txpr)
+            ap = txpr.find(_NS_A + "p")
+            if ap is None:
+                continue
+            ppr = ap.find(_NS_A + "pPr")
+            if ppr is None:
+                ppr = etree.Element(_NS_A + "pPr")
+                ap.insert(0, ppr)
+            d = ppr.find(_NS_A + "defRPr")
+            if d is None:
+                d = etree.SubElement(ppr, _NS_A + "defRPr")
+            lat = d.find(_NS_A + "latin")
+            if lat is not None:
+                face = (lat.get("typeface") or "").strip()
+                if face.startswith("+mn"):
+                    lat.set("typeface", tf[0])
+                elif face.startswith("+mj") and tf[1]:
+                    lat.set("typeface", tf[1])
+                else:
+                    continue  # da co ten phong cu the -> khong dung
+            else:
+                lat = etree.Element(_NS_A + "latin", typeface=tf[0])
+                pos = None
+                for i, ch in enumerate(d):
+                    if isinstance(ch.tag, str) and ch.tag.rsplit("}", 1)[-1] in _DEFRPR_AFTER:
+                        pos = i
+                        break
+                if pos is None:
+                    d.append(lat)
+                else:
+                    d.insert(pos, lat)
+                if d.find(_NS_A + "cs") is None:
+                    cs = etree.Element(_NS_A + "cs", typeface=tf[0])
+                    lat.addnext(cs) if d.find(_NS_A + "ea") is None else d.find(_NS_A + "ea").addnext(cs)
+            new_parts[part] = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+    if not new_parts:
+        return 0
+    tmp = path + ".cf"
+    try:
+        with zipfile.ZipFile(path) as zin, zipfile.ZipFile(tmp, "w") as zout:
+            for info in zin.infolist():
+                buf = new_parts.get(info.filename)
+                zout.writestr(info, buf if buf is not None else zin.read(info.filename), compress_type=info.compress_type)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    if isinstance(report, dict):
+        report["chart_font_fixed"] = int(report.get("chart_font_fixed", 0) or 0) + len(new_parts)
+    return len(new_parts)
+
+
+def _fix_core_dates(path, report=None):
+    """Sua ngay hong trong docProps/core.xml cua goi `path` tai cho. Tra so gia tri da sua."""
+    import zipfile
+
+    with zipfile.ZipFile(path) as z:
+        if "docProps/core.xml" not in z.namelist():
+            return 0
+        data = z.read("docProps/core.xml")
+    n = [0]
+
+    def _sub(m):
+        try:
+            val = m.group(3).decode("utf-8")
+        except UnicodeDecodeError:
+            return m.group(0)
+        new = _w3cdtf_fix(val)
+        if new is None:
+            return m.group(0)
+        n[0] += 1
+        if new == "":
+            return b""  # khong doc duoc ngay -> bo ca phan tu (khong bia ngay)
+        return m.group(1) + new.encode("ascii") + m.group(4)
+
+    fixed = _CORE_DATE_RE.sub(_sub, data)
+    if not n[0]:
+        return 0
+    tmp = path + ".cd"
+    try:
+        with zipfile.ZipFile(path) as zin, zipfile.ZipFile(tmp, "w") as zout:
+            for info in zin.infolist():
+                buf = fixed if info.filename == "docProps/core.xml" else zin.read(info.filename)
+                zout.writestr(info, buf, compress_type=info.compress_type)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    if isinstance(report, dict):
+        report["core_dates_fixed"] = int(report.get("core_dates_fixed", 0) or 0) + n[0]
+    return n[0]
+
+
 def translate_office(src_path, dst_path, translator, opts, progress=None):
     """Dich file Office theo duoi. Tra ve bao cao."""
     ext = os.path.splitext(src_path)[1].lower()
+    from . import office_pdf as _opdf
+
+    if ext in _opdf.LEGACY_EXTS:
+        return _translate_legacy(src_path, dst_path, translator, opts, progress)
     fn = _TRANSLATORS.get(ext)
     if fn is None:
         raise ValueError(f"Không hỗ trợ định dạng Office: {ext} (chỉ .docx/.xlsx/.pptx)")
@@ -3315,6 +3907,10 @@ def translate_office(src_path, dst_path, translator, opts, progress=None):
         report = fn(src_path, _tmp, translator, dict(opts, _g_sink=sink), progress)
         # FIXP: SmartArt / bieu do DOCX / binh luan PPTX - truoc day giu tieng goc im lang.
         _translate_extra_parts(_tmp, ext, translator, dict(opts, _g_sink=sink), report, progress)
+        try:  # 1.6.8.2 B2: bang du lieu nhung cua bieu do theo nhan da dich
+            _chart_embed_pass(_tmp, report)
+        except Exception as _sd_e:  # noqa: BLE001
+            _sd_note("office._chart_embed_pass", _sd_e)
         # FIXP: chot cuoi - ban dich khong duoc MAT hay SAI gi ngoai vung chu
         # (so doi tuong + vi tri/kich thuoc + noi dung anh + khung XML tung phan).
         _lost = _office_lost(src_path, _tmp) + _office_skeleton_diff(src_path, _tmp)
@@ -3362,6 +3958,16 @@ def translate_office(src_path, dst_path, translator, opts, progress=None):
                 from .warn_i18n import wmsg as _wm
 
                 report.setdefault("warnings", []).append(_wm("pc_pic_err"))
+        try:  # 1.6.8.2 B5: ngay trong docProps/core.xml phai dung W3CDTF (goc hong -> Excel khong mo duoc)
+            _fix_core_dates(_tmp, report)
+        except Exception as _sd_e:  # noqa: BLE001
+            _sd_note("office._fix_core_dates", _sd_e)
+        try:  # 1.6.8.2 B3: nhan bieu do tieng Viet -> ghi ro ten phong chu de (Office het tu doi phong "Thu Tu")
+            if (report or {}).get("_chart_font_parts"):
+                _fix_chart_fonts(_tmp, report)
+        except Exception as _sd_e:  # noqa: BLE001
+            _sd_note("office._fix_chart_fonts", _sd_e)
+        (report or {}).pop("_chart_font_parts", None)
         os.replace(_tmp, dst_path)
         outdest.verify_written(dst_path)  # FIXJ-P2
     finally:
@@ -3428,7 +4034,10 @@ def translate_office(src_path, dst_path, translator, opts, progress=None):
                 _mode = "offline_only"
             if _mode not in ("offline_only", "unknown"):
                 _opts = {k: v for k, v in (opts or {}).items() if k != "_g_sink"}
-                PendingUpgrades().record(src_path, dst_path, _opts, report, mode=_mode)
+                _opts.pop("_legacy_src", None)
+                # B6: file .doc/.xls/.ppt -> viec nang cap ghi file GOC (ban doi tam bi xoa; nang cap doi lai)
+                PendingUpgrades().record((opts or {}).get("_legacy_src") or src_path, dst_path, _opts, report,
+                                         mode=_mode)
         except Exception as _sd_e:
             _sd_note("office.translate_office", _sd_e)
     # realfix G (P-F2/P-F3): doan "cần kiểm tra" ky hieu + doan lech so - noi ro.
@@ -3462,6 +4071,42 @@ def translate_office(src_path, dst_path, translator, opts, progress=None):
     return report
 
 
+class LegacyConvertError(RuntimeError):
+    """B6: khong doi duoc file .doc/.xls/.ppt sang dinh dang moi (cau tieng Viet 1 dong cho nguoi dung)."""
+
+
+def _translate_legacy(src_path, dst_path, translator, opts, progress=None):
+    """1.6.8.2 B6: .doc/.xls/.ppt -> doi sang .docx/.xlsx/.pptx bang Office tren may (thu muc tam rieng) -> dich nhu
+    file moi -> file dich DANG MOI (dst phai co duoi moi). Ban doi tam luon bi xoa. Khong co Office -> loi 1 dong."""
+    import shutil
+    import tempfile
+
+    from . import office_pdf as _opdf
+    from .warn_i18n import wmsg
+
+    ext = os.path.splitext(src_path)[1].lower()
+    new_ext = _opdf.LEGACY_EXTS[ext]
+    if os.path.splitext(dst_path)[1].lower() != new_ext:
+        dst_path = os.path.splitext(dst_path)[0] + new_ext
+    work = tempfile.mkdtemp(prefix="sd_legacy_")
+    try:
+        st, res = _opdf.convert_legacy(src_path, work)
+        if st == "no_office":
+            raise LegacyConvertError(wmsg("legacy_no_office", x=ext, y=new_ext))
+        if st != "ok":
+            raise LegacyConvertError(wmsg("legacy_conv_failed", x=ext, e=res))
+        o2 = dict(opts or {})
+        o2["_legacy_src"] = (opts or {}).get("_legacy_src") or src_path
+        rep = translate_office(res, dst_path, translator, o2, progress)
+        rep["file"] = os.path.basename(src_path)
+        rep["legacy_from"] = ext
+        rep["dst_path"] = dst_path
+        rep.setdefault("warnings", []).insert(0, wmsg("legacy_converted", x=ext, y=new_ext))
+        return rep
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def _offline_count(translator):
     n = getattr(translator, "offline_count", 0) or 0
     fb = getattr(translator, "fallback", None)
@@ -3471,9 +4116,12 @@ def _offline_count(translator):
 
 
 def office_output_path(src_path, output_dir=""):
-    """Duong dan file dich: <ten>-vi.<ext> trong thu muc xuat (neu co)."""
+    """Duong dan file dich: <ten>-vi.<ext> trong thu muc xuat (neu co). .doc/.xls/.ppt -> duoi MOI (B6)."""
     base = os.path.basename(src_path)
     stem, ext = os.path.splitext(base)
+    from .office_pdf import legacy_target_ext
+
+    ext = legacy_target_ext(base)
     folder = output_dir if output_dir else os.path.dirname(src_path)
     from .config import win_safe_filename  # realfix C: ten an toan Windows
 

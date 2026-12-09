@@ -80,7 +80,9 @@ pg = fitz.open(out)[0]
 anns = [(a.rect, a.info.get("content", "")) for a in (pg.annots() or [])]
 txt = pg.get_text()
 check("K0 cau giu goc van con nguyen van tren trang dich", " ".join(BAD.split()) in " ".join(txt.split()), txt[:200])
-check("K0b cac cau khac da dich", txt.count("Bản dịch tiếng Việt") >= 3, txt[:200])
+# 1.6.8.2 N4: dem tren chu DA GOP khoang trang (nhu K0): tren Windows phong khac -> xuong dong roi vao giua
+# "Bản dịch\ntiếng Việt" (log PC 2026-12-09: 2 cau dem duoc + 1 cau bi ngat dong) -> test cu dem sai, khong phai mat chu.
+check("K0b cac cau khac da dich", " ".join(txt.split()).count("Bản dịch tiếng Việt") >= 3, txt[:200])
 
 
 def _under(rect):
