@@ -342,6 +342,29 @@ def _guard(tess_toks, lens_toks, prev_tok=""):
     return ""
 
 
+_NUMTOK = re.compile(r"\d+(?:[.,/]\d+)*")
+
+
+def _xcell_reorder(tt, lt, i1, i2, j1, j2):
+    """1.6.8.2 A6: True khi doan 'replace' co so CHI do lech thu tu qua ke o bang: doan may doc chua token ke doc '|'
+    (khoi Tesseract trai qua 2 o), va MOI so trong doan may co trong chu Lens CA KHOI, MOI so trong doan Lens co trong chu
+    may CA KHOI (dem so lan, so so nguyen van). Khong ke '|' hoac co so chi 1 ben thay -> False (van vang nhu cu)."""
+    try:
+        from collections import Counter
+
+        if not any(str(t).strip() in ("|", "||", "¦") for t in tt[i1:i2]):
+            return False
+        nt = Counter(n for t in tt[i1:i2] for n in _NUMTOK.findall(str(t)))
+        nl = Counter(n for t in lt[j1:j2] for n in _NUMTOK.findall(str(t)))
+        if not nt and not nl:
+            return False
+        all_l = Counter(n for t in lt for n in _NUMTOK.findall(str(t)))
+        all_t = Counter(n for t in tt for n in _NUMTOK.findall(str(t)))
+        return not (nt - all_l) and not (nl - all_t)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _flag_word(w, other, tag):
     try:
         c = float(w.get("conf"))
@@ -852,6 +875,12 @@ def merge_pure(res, lines, page_size=None, picture=False):
             st["replaced" if op == "replace" else ("lens_added" if op == "insert" else "app_only")] += max(i2 - i1, j2 - j1)
             if op == "replace":
                 g = _guard(tt[i1:i2], lt[j1:j2], tt[i1 - 1] if i1 > 0 else "")
+                if g == "number" and _xcell_reorder(tt, lt, i1, i2, j1, j2):
+                    # 1.6.8.2 A6 (PC laneA d_old2 G2 p3 that: khoi Tesseract trai 2 O BANG - may doc ca ke doc '|' - nen
+                    # chu Lens o nay bi ghep voi chu so o ben ('tiêm' vs '| Ceftriaxon: 2g/lần,') -> vang 'number' oan
+                    # 5 tu / 9 dong o): chi la LECH THU TU qua ke o - MOI chu so 2 ben deu co mat ben kia -> khong vang.
+                    st["xcell_reorder"] = st.get("xcell_reorder", 0) + 1
+                    continue
                 if g in _PURE_FLAG_GUARDS:
                     for w in nws[j1:j2]:
                         if _ALNUM.search(w["text"]):
@@ -972,6 +1001,87 @@ def merge_pure(res, lines, page_size=None, picture=False):
         res["failed_regions"] = failed
     res["ocr_by"] = "lens"
     return st
+
+
+def merge_standalone(res, raw, page_size):
+    """FIXLIVE L3 (UNDERSTAND §17-L3): Quet nhanh che do Chi Lens - CHI Lens (khong doc may truoc): chu = DUNG chu Lens,
+    thu tu = thu tu khoi / dong Lens tra ve (moi khoi Lens = 1 doan). Vang (chi danh dau): chu co dau tieng Viet khong
+    phai am tiet hop le (nhu merge_pure). Tra stats cung khoa nhu merge_pure."""
+    from .layout import blocks_to_text
+
+    W, H = page_size
+    st = {"pairs": 0, "resid_px": None, "pure": True, "standalone": True, "lens_words": 0, "assigned": 0, "agree": 0,
+          "flagged": 0, "flags": {}, "lens_only_lines": 0, "lens_missed_kept": 0, "tess_junk_dropped": 0,
+          "replaced": 0, "kept_app": 0, "app_only": 0, "lens_added": 0, "changes": []}
+    try:
+        from .vi_syllable import is_syllable as _is_syl
+    except Exception:  # noqa: BLE001
+        _is_syl = None
+    flagged = []
+    out_blocks, texts = [], []
+    for blk in (raw or {}).get("detailed_blocks") or []:
+        lines = parse_lines({"detailed_blocks": [blk]}, W, H)
+        if not lines:
+            continue
+        ws = []
+        for ln in lines:
+            for w in ln["words"]:
+                ws.append({"text": w["text"], "conf": LENS_WORD_CONF, "engine": "lens",
+                           "box": tuple(round(v, 1) for v in w["box"])})
+        _vil = any(_VI_CH.search(str(x["text"])) for x in ws)
+        for w in ws:
+            if _lens_vi_nonsyllable(w["text"], _is_syl) or (_vil and str(w["text"]).strip(".,;:()") == "Cat"):
+                _flag_word(w, "(chu?)", "lens_vi_syllable")
+                st["flagged"] += 1
+                st["flags"]["lens_vi_syllable"] = st["flags"].get("lens_vi_syllable", 0) + 1
+                if w["text"] not in flagged:
+                    flagged.append(w["text"])
+        st["lens_words"] += len(ws)
+        box = (min(ln["box"][0] for ln in lines), min(ln["box"][1] for ln in lines),
+               max(ln["box"][2] for ln in lines), max(ln["box"][3] for ln in lines))
+        t = blocks_to_text([{"text": ln["text"]} for ln in lines])
+        if not t.strip():
+            continue
+        texts.append(t)
+        out_blocks.append({"text": "\n".join(ln["text"] for ln in lines), "bbox": tuple(round(v) for v in box),
+                           "conf": LENS_WORD_CONF, "engine": "lens", "lens_only": True, "lens_seen": True, "words": ws})
+        st["lens_only_lines"] += len(lines)
+    res["blocks"] = out_blocks
+    res["text"] = "\n\n".join(texts)
+    res["low_conf_words"] = list(flagged)
+    res["low_sticky"] = list(flagged)
+    res["ocr_by"] = "lens"
+    res["engine"] = "lens"
+    res["avg_conf"] = LENS_WORD_CONF if out_blocks else 0.0
+    return st
+
+
+def quick_page(img, src_lang, settings, machine_read, fetcher=None):
+    """FIXLIVE L3: Quet nhanh o che do Chi Lens -> gui Lens NGAY (khong doc may truoc ~2-3 phut). Lens khong dung duoc
+    -> CHO + bao nhu apply_lens (the cho / o chu / thanh trang thai); bam Dung -> LensWaitStopped. Lens khong doc duoc
+    (tra la 2 lan / thieu thu vien) -> bo doc may machine_read(settings_khong_Lens) + TO VANG CA O + bao (nhu trang scan).
+    User doi che do trong luc cho / chu khong La-tinh -> bo doc may (khong vang) + bao nhu apply_lens."""
+    res = {"blocks": [], "text": "", "low_conf_words": [], "low_sticky": [], "failed_regions": [], "warnings": [],
+           "_lens_standalone": True, "engine": "lens", "avg_conf": 0.0}
+    out = apply_lens(img, res, src_lang, settings, fetcher=fetcher)
+    out.pop("_lens_standalone", None)
+    if out.get("ocr_by") == "lens":
+        return out
+    o2 = dict(settings or {})
+    o2["ocr_lens"] = False  # khong gui Lens lan 2 tu bo doc may
+    r = machine_read(o2)
+    r["lens"] = out.get("lens") or {"used": False}
+    r["ocr_by"] = "machine"
+    if "lens_failed_yellow" in out:
+        n = _yellow_all(r, "lens_failed")
+        r["lens_failed_yellow"] = n
+        why = (out.get("lens") or {}).get("why") or "error"
+        r.setdefault("warnings", []).append(_wmsg("ocr_lens_only_bad", why=_why_text(why), n=n))
+    else:
+        r.setdefault("warnings", []).extend(w for w in (out.get("warnings") or []) if w not in (r.get("warnings") or []))
+        if out.get("lens_pending"):
+            r["lens_pending"] = out["lens_pending"]
+    return r
 
 
 def lens_words_of(raw, W=1000, H=1000):
@@ -1408,7 +1518,10 @@ def _finish(res, raw, src, t0, cached, picture=False):
     from .warn_i18n import wmsg
 
     lines = parse_lines(raw, src.size[0], src.size[1])
-    st = merge_pure(res, lines, page_size=src.size, picture=picture)
+    if res.get("_lens_standalone"):
+        st = merge_standalone(res, raw, src.size)  # FIXLIVE L3: Quet nhanh Chi Lens - khong co khoi may
+    else:
+        st = merge_pure(res, lines, page_size=src.size, picture=picture)
     _drop_machine_warnings(res)
     st["seconds"] = round(_now() - t0, 1) if t0 else 0.0
     st["used"] = True

@@ -113,25 +113,31 @@ def _lead_dash_one(g, W, H, rules, blocks, b, x0, y0, x1, y1, h, bh, cv2, reach=
 
 
 def diacritic_above(img, bbox, others=(), rules=None):
-    """y (px) dinh cua DAU THANH / mu chu nam NGAY TREN hop dong OCR (hop da 'snap' sat than chu -> dau hoi cua 'ẩ'
-    nam ngoai hop, khong vao vung xoa -> con vet sau khi ve ban dich, PC G2 p10 'Chẩn đoán' 06/12). None = khong co.
+    """y (px) dinh cua dau tren hop dong (xem diacritic_marks_above). None = khong co."""
+    m = diacritic_marks_above(img, bbox, others, rules)
+    return min(v[1] for v in m) if m else None
+
+
+def diacritic_marks_above(img, bbox, others=(), rules=None):
+    """[(x0, y0, x1, y1) px] cac net DAU THANH / mu chu nam NGAY TREN hop dong OCR (hop da 'snap' sat than chu -> dau hoi cua 'ẩ'
+    nam ngoai hop, khong vao vung xoa -> con vet sau khi ve ban dich, PC G2 p10 'Chẩn đoán' 06/12). [] = khong co.
     Chi nhan net NHO (cao <= 0.45 dong, rong <= 0.8 dong), day net cach dinh hop <= 0.35 dong, khong cham hop OCR khac."""
     try:
         import cv2
         import numpy as np
     except Exception:  # noqa: BLE001
-        return None
+        return []
     try:
         x0, y0, x1, y1 = (float(v) for v in bbox)
         h = y1 - y0
         if h <= 6:
-            return None
+            return []
         g = np.asarray(img.convert("L"))
         H, W = g.shape
         sx0, sx1 = int(max(0, x0)), int(min(W, x1))
         sy0, sy1 = int(max(0, y0 - 0.6 * h)), int(min(H, y0 + 1))
         if sx1 - sx0 < 4 or sy1 - sy0 < 3:
-            return None
+            return []
         ink = _ink(g[sy0:sy1, sx0:sx1])
         if rules is not None:
             try:
@@ -139,7 +145,7 @@ def diacritic_above(img, bbox, others=(), rules=None):
             except Exception:  # noqa: BLE001
                 pass
         n, _lab, st, _c = cv2.connectedComponentsWithStats(ink, 8)
-        top = None
+        marks = []
         pad = 0.15 * h
         for k in range(1, n):
             cx, cy, cw, chh, ca = (int(v) for v in st[k])
@@ -153,10 +159,10 @@ def diacritic_above(img, bbox, others=(), rules=None):
             if any(o and float(o[2]) + pad > gx0 and float(o[0]) - pad < gx1 and float(o[3]) + pad > gy0
                    and float(o[1]) - pad < gy1 for o in others):
                 continue
-            top = gy0 if top is None else min(top, gy0)
-        return None if top is None else float(top)
+            marks.append((float(gx0), float(gy0), float(gx1), float(gy1)))
+        return marks
     except Exception:  # noqa: BLE001
-        return None
+        return []
 
 
 def leftover(img, covered, accounted, rules=None, regions=(), bh=None):

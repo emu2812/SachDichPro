@@ -6606,7 +6606,129 @@ def _strict_script_flags(blocks):
     return out
 
 
+# ------------------------------------------------------------------ FIXC5B §20.7 (c5g: dot nang cap OCR lai anh 74-95 s/trang)
+# Ket qua OCR CUOI cung (sau Lens / bo phieu / to vang) cua 1 trang duoc NHO trong bo nho theo khoa trang cua
+# ocr_lens.page_key (duong dan + so trang + kich thuoc + mtime file) + kich thuoc anh + ngon ngu + cai dat OCR. CHI dung
+# lai trong pham vi `reuse_scope()` (app mo pham vi nay cho DOT NANG CAP len Google: dich lai doan offline + lam lai file)
+# -> dot nang cap KHONG quet lai (luat user "không quét lại khi nâng cấp"). Dot dich thuong: nhu cu (khong dung lai).
+# Khong nho ket qua chua chac: Lens loi/cho doc lai (lens_pending), Ky nhat do dang, het thoi gian trang, lop loi.
+import collections as _collections  # noqa: E402
+import copy as _copy  # noqa: E402
+
+_RES_MEMO = _collections.OrderedDict()
+_RES_MEMO_MAX = 48
+_RES_MEMO_LOCK = threading.Lock()
+_REUSE = [0]
+_OCR_OPT_KEY = re.compile(r"(?i)ocr|lens|tess|scan|dpi|column|careful|vlm|deskew|prep|reader|psm|engine")
+
+
+class reuse_scope:
+    """with ocr_engine.reuse_scope(): ... - ket qua OCR da nho cua trang duoc dung lai (khong quet lai)."""
+
+    def __enter__(self):
+        with _RES_MEMO_LOCK:
+            _REUSE[0] += 1
+        return self
+
+    def __exit__(self, *a):
+        with _RES_MEMO_LOCK:
+            _REUSE[0] = max(0, _REUSE[0] - 1)
+        return False
+
+
+def reuse_active():
+    return _REUSE[0] > 0
+
+
+def _eff_tess(tesseract_cmd):
+    """Duong Tesseract thuc dung cho 1 lan OCR: truyen ro -> duong do; None -> duong pytesseract dang dung."""
+    try:
+        t = tesseract_cmd
+        if not t:
+            import pytesseract as _pt
+
+            t = getattr(_pt.pytesseract, "tesseract_cmd", "") or ""
+        t = str(t)
+        if t and not os.path.isabs(t):
+            import shutil as _sh
+
+            t = _sh.which(t) or t
+        return os.path.normcase(os.path.abspath(t)) if t else ""
+    except Exception:  # noqa: BLE001
+        return str(tesseract_cmd or "")
+
+
+def _memo_key(img, src_lang, settings, tesseract_cmd):
+    try:
+        from . import ocr_lens as _ol
+
+        pk = getattr(_ol._TL, "key", None)
+        if pk is None or pk[0] == "img":
+            return None
+        # c5m (PC 2026-12-09 19:14/19:17): dot nang cap kho (upgrade_all) goi voi opts DA LUU cua viec (PendingUpgrades
+        # chi giu gia tri don) + tesseract_cmd=None, con luc dich/xuat GUI truyen duong Tesseract that -> khoa lech, OCR
+        # lai 103 s + 75 s. Khoa chi gom gia tri don (nhu kho luu) + duong Tesseract THUC DUNG (None -> duong dang cai).
+        opt = tuple(sorted((str(k), repr(v)) for k, v in (settings or {}).items()
+                           if _OCR_OPT_KEY.search(str(k)) and isinstance(v, (str, int, float, bool, type(None)))))
+        try:
+            lens_ok = bool(_ol.lens_allowed(settings)[0])
+        except Exception:  # noqa: BLE001
+            lens_ok = None
+        return (pk, tuple(img.size), str(src_lang), opt, _eff_tess(tesseract_cmd), lens_ok,
+                str(config.ocr_reader_of(settings)))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _memo_ok(res):
+    if not isinstance(res, dict):
+        return False
+    if res.get("lens_pending") or res.get("ocr_vlm_incomplete") or res.get("budget_hit"):
+        return False
+    if int(res.get("degraded_layers") or 0) or res.get("layer_error"):
+        return False
+    return True
+
+
+def memo_get(img, src_lang, settings, tesseract_cmd=None):
+    """Trong reuse_scope(): ban sao ket qua OCR da nho cua trang dang danh dau (ocr_lens.page_key); khong co -> None."""
+    if not reuse_active():
+        return None
+    key = _memo_key(img, canon_lang(src_lang), settings, tesseract_cmd)
+    if key is None:
+        return None
+    with _RES_MEMO_LOCK:
+        hit = _RES_MEMO.get(key)
+        if hit is not None:
+            _RES_MEMO.move_to_end(key)
+    if hit is None:
+        return None
+    _log_event("INFO", "E-OCR-REUSE", "Dùng lại kết quả nhận dạng chữ đã có của trang (không quét lại khi nâng cấp)",
+               {"page": key[0][1], "file": os.path.basename(str(key[0][0]))})
+    return _copy.deepcopy(hit)
+
+
 def ocr_page(img, src_lang, settings, tesseract_cmd=None, progress=None):
+    """FIXC5B §20.7: ocr_page that + nho ket qua; trong reuse_scope() tra ban sao ket qua da nho (khong quet lai)."""
+    hit = memo_get(img, src_lang, settings, tesseract_cmd)
+    if hit is not None:
+        return hit
+    key = _memo_key(img, canon_lang(src_lang), settings, tesseract_cmd)
+    res = _ocr_page_core(img, src_lang, settings, tesseract_cmd, progress)
+    if key is not None and _memo_ok(res):
+        try:
+            snap = _copy.deepcopy(res)
+            with _RES_MEMO_LOCK:
+                _RES_MEMO[key] = snap
+                _RES_MEMO.move_to_end(key)
+                while len(_RES_MEMO) > _RES_MEMO_MAX:
+                    _RES_MEMO.popitem(last=False)
+        except Exception as _e:  # noqa: BLE001 - nho ket qua chi la phu tro
+            _sd_note("ocr_engine.ocr_page.memo", _e)
+    return res
+
+
+def _ocr_page_core(img, src_lang, settings, tesseract_cmd=None, progress=None):
     """OCR 1 trang (xem _ocr_page_impl). fix44: them "degraded_layers" (so
     lan lop nang cao bi loi), "layer_error" (loi dau tien) va "tess_lang"
     (ngon ngu OCR da dung) de bao cao noi that voi nguoi dung."""

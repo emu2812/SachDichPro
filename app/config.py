@@ -433,6 +433,14 @@ DEFAULT_SETTINGS = {
     # 1.6.8 0b (PREP-9): xuat Word giu bo cuc kieu chay (app/word_flow.py). V168-NEXT-2: gan vao giao dien -
     # "off" (MAC DINH: chi PDF) | "translation" | "bilingual"; ban cu luu False/True -> gui.word_flow_mode doi
     "word_flow_export": "off",
+    # 1.6.8 0b (j)(k)(l) (app/word_extras.py): kieu file Word - MAC DINH = nhu cu (Times New Roman 11, gian dong va
+    # kho giay cua mau Word, khong bang phu). Font chi la font co san tren moi Windows, du dau tieng Viet.
+    "word_font": "Times New Roman",
+    "word_font_size": 0,
+    "word_line_spacing": "default",
+    "word_paper": "default",
+    "word_glossary_table": False,
+    "word_dose_table": False,
     "office_pdf": False,  # R0 CUOI (user 2026-12-07 11:09): mac dinh CHI cung dinh dang; bat tay trong Cai dat
     # (1.6.8.1 R0: tuy chon them ban PDF bang Office tren may - giu lam lua chon, khong bat san)
     "keep_numbers": True,
