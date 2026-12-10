@@ -356,6 +356,14 @@ def _page_mode3(page):
     return bool(page.get("offline_only_mode"))
 
 
+def _ncpath(p):
+    """FIX-UPG2 §23: so sanh duong dan nguon (Windows khong phan biet hoa/thuong)."""
+    try:
+        return os.path.normcase(os.path.abspath(str(p or "")))
+    except Exception:  # noqa: BLE001
+        return str(p or "")
+
+
 def _mode3_sources(pages):
     """FIXN (G3l M-2): file (source) co it nhat 1 trang dich offline o che do (3). Khoi offline
     DU PHONG cua (2) trong file nay KHONG tu nang cap: PendingUpgrades ghi ca file "offline_only"
@@ -2814,6 +2822,11 @@ class App(_BASE_TK):
         if _srcs is None:
             _srcs = self._upgrade_pending_sources = set()
         _srcs.add("store")
+        # FIX-UPG2 §23: chup danh sach nguon trong kho TRUOC luot -> luot xong biet nguon nao da nang cap xong
+        try:
+            self._store_upg_srcs = {_ncpath(j.get("src")) for j in (self.translator.pending_offline_upgrades() or [])}
+        except Exception:  # noqa: BLE001
+            self._store_upg_srcs = set()
         try:
             r = fn(lambda k=0, *a: _q.put(("pending_upgrade_done", k)))
         except Exception as e:  # noqa: BLE001
@@ -2959,6 +2972,10 @@ class App(_BASE_TK):
             left = _upgrade_count(self.translator.pending_offline_upgrades())
         except Exception:
             left = 0
+        try:  # FIX-UPG2 §23: kho vua lam xong file -> huy hen 'offline_job' cu, chi cap nhat bang trang (khong chay lai dot)
+            self._after_store_upgrade()
+        except Exception:  # noqa: BLE001
+            pass
         if not left:
             self._pending_upgrade_attempts = 0
             return
@@ -2967,6 +2984,184 @@ class App(_BASE_TK):
         k = 0 if _total else getattr(self, "_pending_upgrade_attempts", 0) + 1
         self._pending_upgrade_attempts = k
         self._schedule_pending_upgrade(min(3600, 60 * (2 ** min(k + 1, 6))))
+
+    # ------------------------------------------------------------------ FIX-UPG2 §23 (ALL-11 2026-12-10)
+    # PC c5r 09:02: kho (PendingUpgrades) da nang cap + thay MOI file, bao "Da nang cap 75" -> 25 s sau hen
+    # 'offline_job' cu (dat cuoi pha 1, khong ai huy) chay ca dot _start_job(resume=True): OCR dung lai, gui lai
+    # ~44 doan Google, khong ghi file nao, ket "Chua xong hoan toan" + bao "Da nang cap" lan 2. Dung la: nguon nao
+    # kho da lam xong -> huy hen do, chi cap nhat BANG TRANG (khong OCR, khong ghi file, khong tom tat, khong bao lai).
+    _OFFICE_EXTS = (".docx", ".xlsx", ".pptx", ".doc", ".xls", ".ppt")
+
+    def _upgrade_left_pages(self):
+        """Trang trong bang trang con doan offline / that bai DUOC tu nang cap (khong tinh che do (3))."""
+        m3 = _mode3_sources(self.pages)
+        return [p for p in (self.pages or [])
+                if (p.get("offline") or p.get("failed_paras")) and not p.get("offline_only_mode")
+                and p.get("source") not in m3]
+
+    def _after_store_upgrade(self):
+        snap = getattr(self, "_store_upg_srcs", None)
+        self._store_upg_srcs = None
+        if snap is None:
+            return  # bao nay khong phai cua 1 luot kho (vd chi trang anh)
+        if getattr(self, "_auto_resume_action", None) != "offline_job" or self.settings.get("offline_only"):
+            return
+        try:
+            still = {_ncpath(j.get("src")) for j in (self.translator.pending_offline_upgrades() or [])}
+        except Exception:  # noqa: BLE001
+            return  # khong biet kho con gi -> giu cach cu (hen van chay)
+        done = set(snap) - still
+        pages = self._upgrade_left_pages()
+        if any(_ncpath(p.get("source")) not in done for p in pages):
+            return  # con nguon kho CHUA lam xong / khong co trong kho -> giu hen cu (dot GUI van can)
+        self._cancel_auto_resume()
+        if pages:
+            self._table_refresh_try(pages, 0)
+
+    def _table_refresh_try(self, pages, k):
+        if getattr(self, "_destroying", False):
+            return
+        th = getattr(self, "job_thread", None)
+        if th is not None and th.is_alive():
+            return  # user vua bam Dich: dot moi lam bang trang moi -> bo
+        _ith = getattr(self, "_image_upgrade_thread", None)
+        if self._gui_busy() or (_ith is not None and _ith.is_alive()):
+            if k < 120:  # luong kho goi on_done TRUOC khi ket thuc -> cho no thoat (toi da 2 phut)
+                self.after(1000, lambda: self._table_refresh_try(pages, k + 1))
+            return
+        pages = [p for p in pages if any(p is q for q in (self.pages or []))]
+        if not pages:
+            return
+        _opts = self._current_options()
+        _reps = dict(getattr(self.translator, "last_upgrade_reports", None) or {})
+        _th = threading.Thread(target=self._table_refresh_run, args=(pages, _opts, _reps),
+                               daemon=True, name="sachdich-table-refresh")
+        self._image_upgrade_thread = _th  # chan dot nang cap trang anh song song
+        _th.start()
+
+    def _strip_translate_warnings(self, page, src, dst):
+        """Bo canh bao cua BUOC DICH cu (offline / loi dich / lech so doan / ky hieu / goi y QA tinh tren ban
+        cu) - giu canh bao OCR. Dich lai se them canh bao moi dung ban moi."""
+        from collections import Counter
+
+        ws = list(page.get("warnings") or [])
+        n_off = page.get("offline")
+        kill = set()
+        if n_off:
+            for key in ("warn_offline_block", "warn_mode3_offline_block", "warn_offline_block_manual"):
+                try:
+                    kill.add(self.t(key, n=n_off))
+                except Exception:  # noqa: BLE001
+                    pass
+        if page.get("needs_review"):
+            try:
+                kill.add(self.t("warn_symbol_review", n=page.get("needs_review")))
+            except Exception:  # noqa: BLE001
+                pass
+        pref = []
+        if page.get("failed_paras"):
+            try:
+                pref.append(self.t("warn_partial_failed", n=page.get("failed_paras"), e="").rsplit(" - ", 1)[0])
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            _pm = self.t("warn_para_mismatch", a="\x00", b="\x00").split("\x00", 1)[0]
+            if len(_pm) >= 4:
+                pref.append(_pm)
+        except Exception:  # noqa: BLE001
+            pass
+        qa = Counter()
+        try:
+            o_p = [x for x in re.split(r"\n\s*\n", page.get("orig") or "") if x.strip()]
+            t_p = [x for x in re.split(r"\n\s*\n", page.get("trans") or "") if x.strip()]
+            for o, t_ in zip(o_p, t_p):
+                qa.update(check_paragraph(o, t_, src, dst))
+        except Exception:  # noqa: BLE001
+            qa = Counter()
+        out = []
+        for w in ws:
+            if w in kill or any(p_ and isinstance(w, str) and w.startswith(p_) for p_ in pref):
+                continue
+            if qa.get(w, 0) > 0:
+                qa[w] -= 1
+                continue
+            out.append(w)
+        page["warnings"] = out
+
+    def _table_refresh_office(self, p, reps):
+        it = reps.get(_ncpath(p.get("source")))
+        if not it:
+            return 0
+        dst, rep = it
+        if pending_blocks_of(rep) > 0:
+            return 0
+        before = int(p.get("offline") or 0) + int(p.get("failed_paras") or 0)
+        p["trans"] = self._office_report_text(rep) + "\n" + self.t("page_office_saved", path=dst)
+        p["office_src_chars"] = int(rep.get("src_chars") or 0)
+        p["office_ok_chars"] = int(rep.get("ok_chars") or 0)
+        p["failed_paras"] = int(rep.get("failed_blocks") or 0)
+        p["failure_reasons"] = dict(rep.get("failure_reasons") or {})
+        p["offline_missing"] = bool(rep.get("offline_missing"))
+        p["warnings"] = list(rep.get("warnings") or [])
+        p["offline"] = 0
+        p.pop("translate_error", None)
+        return before
+
+    def _table_refresh_run(self, pages, opts, reps):
+        n = 0
+        touched = set()
+        try:
+            for p in pages:
+                try:
+                    if p.get("office") or str(p.get("source") or "").lower().endswith(self._OFFICE_EXTS):
+                        k = self._table_refresh_office(p, reps)
+                        if k:
+                            n += k
+                            touched.add(p.get("source"))
+                        continue
+                    if not (p.get("orig") or "").strip():
+                        continue
+                    before = int(p.get("offline") or 0) + int(p.get("failed_paras") or 0)
+                    _keep = {k_: (list(v) if isinstance(v, list) else v) for k_, v in p.items()}
+                    self._strip_translate_warnings(p, opts.get("src_lang"), opts.get("dst_lang"))
+                    try:
+                        self._translate_page_data(p, opts)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if not (p.get("trans") or "").strip():
+                        p.clear()
+                        p.update(_keep)  # loi giua chung: GIU nguyen ban cu + co cu (khong mat ban dich)
+                        continue
+                    after = int(p.get("offline") or 0) + int(p.get("failed_paras") or 0)
+                    n += max(0, before - after)
+                    touched.add(p.get("source"))
+                    self.job_queue.put(("page", None))
+                except Exception:  # noqa: BLE001
+                    continue
+        finally:
+            self.job_queue.put(("table_refresh_done", (n, sorted(str(s) for s in touched if s))))
+
+    def _on_table_refresh_done(self, payload):
+        try:
+            n, srcs = payload
+        except (TypeError, ValueError):
+            n, srcs = 0, []
+        for s in srcs:
+            try:
+                self._set_file_status(s, self._file_status_for(s))
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            self._refresh_tree()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from .error_codes import log_event
+
+            log_event("INFO", "E-NET-03", "Bảng trang đã cập nhật bản Google sau nâng cấp (không chạy lại đợt)",
+                      {"paras": n, "files": len(srcs)})
+        except Exception:  # noqa: BLE001
+            pass
 
     def _on_upgrade_skipped(self, notice):
         """MAJOR-3: file ket qua user da sua -> khong ghi de, bao 1 cau."""
@@ -9323,6 +9518,12 @@ class App(_BASE_TK):
         # den khi het thoi gian cho) + reset co E27.
         if not resume:
             self._maybe_end_ocr_reuse(force=True)  # FIXC5B §20.7: dot bam tay moi -> OCR moi nhu thuong
+            try:  # C6-PDF (ALL-9): dot moi bo ket qua OCR cu cua cac dot truoc
+                from .ocr_engine import memo_clear as _memo_clear
+
+                _memo_clear()
+            except Exception:  # noqa: BLE001
+                pass
             self._clear_provider_notice()
             self._verified_once = False
             self._auto_resume_attempts = 0
@@ -9441,6 +9642,9 @@ class App(_BASE_TK):
         self._set_running_locked(True)
         _args = (self._run_files_now(), opts) if not restored else (self._run_files_now(), opts, restored)
         self._cancel_idle_release()  # PERF G3: dot moi -> giu mo hinh
+        # C6-PDF (ALL-9 2026-12-10, PC d12f2P: trang scan doc 2 lan - luc dich 146 s + luc xuat 130 s): ca dot (dich ->
+        # xuat -> tu dich tiep) dung lai ket qua OCR cua chinh trang do (cung anh, cung cai dat) - 1 trang chi doc 1 lan.
+        self._begin_ocr_reuse()
         self.job_thread = threading.Thread(target=self._run_job, args=_args, daemon=True)
         self.job_thread.start()
         self._speed_tick(force=True)  # P5: muc uu tien cua dot ap ngay tu dau
@@ -10933,6 +11137,21 @@ class App(_BASE_TK):
                 self.translator._upgrade_attempt = True
             except Exception:  # noqa: BLE001
                 pass
+            if action == "offline_job" and not self._upgrade_left_pages():
+                # FIX-UPG2 §23: bang trang khong con doan offline / that bai nao (kho da lam xong file) -> khong chay
+                # dot vo ich (OCR dung lai + gui lai Google + tom tat "Chua xong hoan toan").
+                try:
+                    _left = _upgrade_count(self.translator.pending_offline_upgrades())
+                except Exception:  # noqa: BLE001
+                    _left = 1
+                if not _left:
+                    self._upg_ran = False
+                    try:
+                        self.translator._upgrade_attempt = False
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self._refresh_run_buttons()
+                    return
             self._begin_ocr_reuse()  # FIXC5B §20.7: dot nang cap dung lai ket qua OCR da co (khong quet lai)
             self.log(self.t("log_offline_upgrade_start", n=n))
             if action == "offline_layout":
@@ -11066,6 +11285,8 @@ class App(_BASE_TK):
                     self._on_offline_upgraded(payload)
                 elif kind == "pending_upgrade_done":
                     self._on_pending_upgrade_done(payload)
+                elif kind == "table_refresh_done":
+                    self._on_table_refresh_done(payload)  # FIX-UPG2 §23
                 elif kind == "upgrade_skipped":
                     self._on_upgrade_skipped(payload)
                 elif kind == "offline_dl":

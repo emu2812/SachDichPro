@@ -56,6 +56,8 @@ còn nếu không được mới sang pdf cơ mà".)
   → app làm thêm từ bản dịch đã lưu (không OCR lại, không gọi Google/Lens); **không bao giờ xóa file đã giao**.
 - Nâng cấp online (đoạn chờ Google dịch sau) → làm lại MỌI dạng đã giao của file đó (PDF, Word, PDF gộp ảnh) từ bản
   dịch mới; file người dùng đã sửa/xóa thì không đụng tới.
+  PDF gộp nhiều ảnh: thay trang của từng ảnh (file do chính app vừa ghi lại không bị coi là "người dùng đã sửa").
+  Dịch bù xong → không chạy thêm lượt dịch tiếp; chỉ cập nhật bảng trang, báo "Đã nâng cấp" một lần.
 - Word giữ bố cục mà dựng lỗi = lỗi của app phải sửa tận gốc; PDF thay thế chỉ là lưới an toàn cuối để không mất bản dịch.
 
 ## R1 — Hiểu cấu trúc trước

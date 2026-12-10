@@ -6690,6 +6690,13 @@ def _memo_ok(res):
     return True
 
 
+def memo_clear():
+    """C6-PDF (ALL-9 2026-12-10): dot bam tay MOI -> bo ket qua OCR da nho cua cac dot truoc (dot moi doc lai tu dau,
+    nhu nguoi dung mong khi dich lai). Trong 1 dot (dich -> xuat -> tu dich tiep/nang cap) ket qua van dung lai."""
+    with _RES_MEMO_LOCK:
+        _RES_MEMO.clear()
+
+
 def memo_get(img, src_lang, settings, tesseract_cmd=None):
     """Trong reuse_scope(): ban sao ket qua OCR da nho cua trang dang danh dau (ocr_lens.page_key); khong co -> None."""
     if not reuse_active():
@@ -6703,7 +6710,7 @@ def memo_get(img, src_lang, settings, tesseract_cmd=None):
             _RES_MEMO.move_to_end(key)
     if hit is None:
         return None
-    _log_event("INFO", "E-OCR-REUSE", "Dùng lại kết quả nhận dạng chữ đã có của trang (không quét lại khi nâng cấp)",
+    _log_event("INFO", "E-OCR-REUSE", "Dùng lại kết quả nhận dạng chữ đã có của trang (không quét lại)",
                {"page": key[0][1], "file": os.path.basename(str(key[0][0]))})
     return _copy.deepcopy(hit)
 

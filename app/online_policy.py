@@ -860,6 +860,29 @@ class PendingUpgrades:
             if data.pop(key, None) is not None:
                 self._save(data)
 
+    def follow_merged(self, path, old_sha, new_fp):
+        """1.6.8.2 FIX-MERGE2 (c5q PC 2026-12-10: PDF gop 2 anh, nang cap online thay trang anh 1 -> dau van tay file gop
+        doi -> viec cua anh 2 tuong user da sua file -> KHONG thay trang anh 2, ban Google cua anh 2 bi bo). PDF gop la 1
+        file CHUNG cua nhieu viec: app vua tu thay trang cua 1 anh -> cap nhat dau van tay moi cho cac viec khac tro toi
+        CUNG file VA dang giu dung dau van tay cu (ban truoc khi app thay). File user da sua -> dau van tay khac -> khong
+        dong. Tra ve so viec da cap nhat."""
+        if not path or not old_sha or not isinstance(new_fp, dict):
+            return 0
+        n = 0
+        with self._lock:
+            data = self._load()
+            for job in data.values():
+                mg = job.get("extra_merged") if isinstance(job, dict) else None
+                if not isinstance(mg, dict) or os.path.normcase(os.path.abspath(mg.get("path") or "")) != \
+                        os.path.normcase(os.path.abspath(path)):
+                    continue
+                if (mg.get("fp") or {}).get("sha256") == old_sha:
+                    mg["fp"] = dict(new_fp)
+                    n += 1
+            if n:
+                self._save(data)
+        return n
+
     def note_error(self, key, err):
         """B2: 1 lan nang cap viec nay bi loi (exception) -> ghi lai (so lan +
         loi gan nhat), GIU viec de thu lai luot sau. Khong doi gi khac."""
@@ -1182,6 +1205,10 @@ def _upgrade_all_impl(translator, store=None, tesseract_cmd=None, translate_fn=N
 
     store = store or PendingUpgrades()
     total = 0
+    try:  # FIX-UPG2 §23: bao cao cua LUOT nay (GUI doc sau khi luot xong)
+        translator.last_upgrade_reports = {}
+    except Exception:  # noqa: BLE001
+        pass
     jobs = store.list()
     if not jobs:
         return 0
@@ -1235,6 +1262,27 @@ def _upgrade_all_impl(translator, store=None, tesseract_cmd=None, translate_fn=N
                 pass
             continue
         total += n
+        # FIX-UPG2 §23: bao cao lan nang cap THANH CONG cua tung nguon -> GUI cap nhat bang trang (trang Office
+        # = bao cao file) ma KHONG chay lai ca dot (truoc day: hen 'offline_job' cu chay lai _start_job).
+        if n and isinstance(rep, dict):
+            try:
+                _ur = getattr(translator, "last_upgrade_reports", None)
+                if not isinstance(_ur, dict):
+                    _ur = translator.last_upgrade_reports = {}
+                _ur[os.path.normcase(os.path.abspath(job.get("src") or ""))] = (job.get("dst"), rep)
+            except Exception:  # noqa: BLE001
+                pass
+        _mgd = (rep or {}).get("extra_merged_done") if isinstance(rep, dict) else None
+        if _mgd and isinstance(rep.get("extra_merged"), dict):
+            # FIX-MERGE2: file gop chung -> cac viec sau (cung file) nhan dau van tay app vua tao (ca ban trong bo nho).
+            _old = ((job.get("extra_merged") or {}).get("fp") or {}).get("sha256")
+            _new = rep["extra_merged"].get("fp")
+            store.follow_merged(_mgd, _old, _new)
+            for _j in jobs:
+                _m = _j.get("extra_merged") if _j is not job else None
+                if isinstance(_m, dict) and os.path.normcase(os.path.abspath(_m.get("path") or "")) == \
+                        os.path.normcase(os.path.abspath(_mgd)) and (_m.get("fp") or {}).get("sha256") == _old:
+                    _m["fp"] = dict(_new)
         skip = (rep or {}).get("upgrade_skip")
         if skip == "missing":
             # User da xoa file ket qua: bo viec khoi danh sach, KHONG tao lai.
