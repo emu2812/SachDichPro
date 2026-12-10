@@ -131,6 +131,7 @@ STRINGS = {
         "warn_symbol_review": "{n} đoạn cần kiểm tra: ký hiệu y khoa (< > ≤ ≥ ± ° %) trong bản dịch lệch so với bản gốc",
         "queue_symbol_review": "{n} đoạn cần kiểm tra ký hiệu",
         "batch_symbol_review": " · {n} đoạn cần kiểm tra ký hiệu y khoa",
+        "batch_file_notes": " · {n} file có lưu ý (xem cột Trạng thái)",
         "log_symbol_review": "{n} đoạn có ký hiệu y khoa (< > ≤ ≥ ± ° %) lệch so với bản gốc — hãy đối chiếu bản gốc trước khi dùng (xem bảng trang).",
         "report_symbol_review_line": "⚑ {n} đoạn cần kiểm tra ký hiệu y khoa (< > ≤ ≥ ± ° %) — bản dịch lệch so với bản gốc: trang {pages}. Hãy đối chiếu bản gốc trước khi dùng.",
         # realfix G (P-F3/P-F2): canh bao so / ky hieu trong bao cao (khong ma loi).
@@ -1376,6 +1377,7 @@ STRINGS = {
         "warn_symbol_review": "{n} paragraph(s) need review: medical symbols (< > ≤ ≥ ± ° %) differ from the original",
         "queue_symbol_review": "{n} paragraph(s) to check: symbols",
         "batch_symbol_review": " · {n} paragraph(s) to check: medical symbols",
+        "batch_file_notes": " · {n} file(s) with notes (see Status column)",
         "log_symbol_review": "{n} paragraph(s) have medical symbols (< > ≤ ≥ ± ° %) that differ from the original — compare with the original before use (see the page table).",
         "report_symbol_review_line": "⚑ {n} paragraph(s) need a check of medical symbols (< > ≤ ≥ ± ° %) — the translation differs from the original: page {pages}. Compare with the original before use.",
         "warn_num_ambiguous": "Number may change value because the decimal point/comma is read differently in the two languages: {p} — compare with the original",
@@ -2627,6 +2629,7 @@ STRINGS = {
         "warn_symbol_review": "{n} paragraphe(s) à vérifier\u00a0: symboles médicaux (< > ≤ ≥ ± ° %) différents de l’original",
         "queue_symbol_review": "{n} paragraphe(s) à vérifier\u00a0: symboles",
         "batch_symbol_review": " · {n} paragraphe(s) à vérifier\u00a0: symboles médicaux",
+        "batch_file_notes": " · {n} fichier(s) avec remarques (voir colonne Statut)",
         "log_symbol_review": "{n} paragraphe(s) contiennent des symboles médicaux (< > ≤ ≥ ± ° %) différents de l’original — comparez avec l’original avant utilisation (voir le tableau des pages).",
         "report_symbol_review_line": "⚑ {n} paragraphe(s) à vérifier\u00a0: symboles médicaux (< > ≤ ≥ ± ° %) différents de l’original, page {pages}. Comparez avec l’original avant utilisation.",
         "warn_num_ambiguous": "Un nombre peut changer de valeur car le point et la virgule se lisent différemment dans les deux langues\u00a0: {p} — comparez avec l’original",

@@ -66,6 +66,11 @@ def load_project(path):
     for i, entry in enumerate(pages):
         if not isinstance(entry, dict):
             raise ValueError(f"File project hong: muc trang {i} khong phai object")
+        # 1.6.8.2 (E3 D14 PC 2026-12-10 20:16: project thieu 'page_no' -> _refresh_review_pages KeyError, E-APP-03
+        # giua luc mo, tab Doc sach khong nap trang): 'page_no' la so thu tu trang trong project (cac duong ghi cua app
+        # deu dat = vi tri) -> thieu / khong phai so nguyen thi dien = vi tri (nhu cac field mac dinh khac).
+        if not isinstance(entry.get("page_no"), int) or isinstance(entry.get("page_no"), bool):
+            entry["page_no"] = i
     data["pages"] = pages
     bookmarks = data.get("bookmarks", [])
     if not isinstance(bookmarks, list):

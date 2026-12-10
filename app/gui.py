@@ -8751,6 +8751,25 @@ class App(_BASE_TK):
                 return False
         return True
 
+    def _file_fully_translated(self, path):
+        """1.6.8.2 (E3 H_vi PC 2026-12-10: real.docx / real.xlsx DICH DU 875/875, 899/899 ky tu, canh bao DUY NHAT la
+        luu y thong tin - "bang so lieu nhung cua bieu do van tieng goc", "1 o da bat Thu nho cho vua o" - van bi dem
+        \"còn phần chưa dịch\"): True khi MOI trang cua file da dich xong, KHONG con doan nao giu goc cho dich lai
+        (loi dich/OCR, doan offline, doan loi, doan bi kiem tra loai giu goc, Office thieu ky tu) - canh bao con lai
+        chi la LUU Y (file van giao, cot Trang thai van hien canh bao)."""
+        pages = [p for p in (self.pages or []) if p.get("source") == path]
+        if not pages:
+            return False
+        for p in pages:
+            if (p.get("translate_error") or p.get("ocr_error") or p.get("offline") or p.get("failed_paras")
+                    or p.get("rejected") or p.get("offline_missing")):
+                return False
+            if not (p.get("trans") or p.get("blank")):
+                return False
+            if p.get("office") and int(p.get("office_ok_chars") or 0) < int(p.get("office_src_chars") or 0):
+                return False
+        return True
+
     def _file_status_for(self, path):
         """Trang thai tong hop cua 1 file tu cac trang cua no (A-15)."""
         return file_status_key_for_pages([p for p in self.pages if p.get("source") == path])
@@ -11530,8 +11549,14 @@ class App(_BASE_TK):
                         1 for f, s in self.file_statuses.items()
                         if s == FILE_STATUS_WARNING and self._file_review_only(f)
                     )
-                    _done_n += _rv_only
-                    _part_n -= _rv_only
+                    # 1.6.8.2: file DICH DU, canh bao chi la luu y (giu goc + vang dung quy tac, Excel thu nho o, bang
+                    # so lieu bieu do...) -> tinh XONG + ghi "N file có lưu ý" (khong phai "còn phần chưa dịch").
+                    _note_n = sum(
+                        1 for f, s in self.file_statuses.items()
+                        if s == FILE_STATUS_WARNING and not self._file_review_only(f) and self._file_fully_translated(f)
+                    )
+                    _done_n += _rv_only + _note_n
+                    _part_n -= _rv_only + _note_n
                     _err_n = sum(
                         1
                         for s in self.file_statuses.values()
@@ -11561,8 +11586,9 @@ class App(_BASE_TK):
                         self.set_status(_rtxt)
                     elif _part_n + _err_n + _pw_n == 0:
                         self.progress["value"] = self.progress["maximum"]
-                        self.progress_label.config(text="100% — " + self.t("status_done"))
-                        self.set_status(self.t("status_done"))
+                        _nt = self.t("batch_file_notes", n=_note_n) if _note_n else ""
+                        self.progress_label.config(text="100% — " + self.t("status_done") + _nt)
+                        self.set_status(self.t("status_done") + _nt)
                     else:
                         _not_done_txt = self.t(
                             "batch_not_complete",
@@ -15302,7 +15328,8 @@ class App(_BASE_TK):
                 src = rev.get(os.path.normcase(os.path.abspath(o)), "")
                 fs = (getattr(self, "file_statuses", None) or {}).get(src)
                 st = "error" if fs in (FILE_STATUS_OCR_ERROR, FILE_STATUS_TRANSLATE_ERROR) else (
-                    "partial" if fs in (FILE_STATUS_WARNING, FILE_STATUS_WAIT_ONLINE, FILE_STATUS_PAUSED) else "ok")
+                    "partial" if (fs in (FILE_STATUS_WAIT_ONLINE, FILE_STATUS_PAUSED) or (
+                        fs == FILE_STATUS_WARNING and not self._file_fully_translated(src))) else "ok")
                 ent.append((src, o, st))
             return history.add(ent)
         except Exception:  # noqa: BLE001 - lich su khong bao gio lam hong ket thuc dot
