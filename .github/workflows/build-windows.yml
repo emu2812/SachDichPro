@@ -122,19 +122,6 @@ jobs:
         python scripts/fetch_rapidocr_models.py
         if ($LASTEXITCODE -ne 0) { exit 1 }
       shell: powershell
-    - name: Tai llama-server cho muc OCR Ky nhat (llama.cpp b12722, doi chieu SHA-256)
-      run: |
-        python scripts/fetch_llama_server.py
-        if ($LASTEXITCODE -ne 0) { exit 1 }
-      shell: powershell
-    - name: Kem VC++ runtime canh llama-server.exe (may sach khong co VC++ redist van chay Ky nhat)
-      run: |
-        python scripts/vcrt_bundle.py bundle --dest llama
-        if ($LASTEXITCODE -ne 0) { exit 1 }
-        Get-Content llama\VCRUNTIME-SOURCE.txt
-        python scripts/vcrt_bundle.py check --dir llama --require-vcrt
-        if ($LASTEXITCODE -ne 0) { exit 1 }
-      shell: powershell
     - name: Tai mo hinh bo cuc DocLayout-YOLO (doi chieu SHA-256)
       run: |
         python scripts/fetch_layout_model.py
@@ -260,8 +247,8 @@ jobs:
     - name: Dang len muc Releases
       uses: softprops/action-gh-release@v2
       with:
-        tag_name: v1.6.8.2
-        name: SachDich Pro v1.6.8.2 (Windows)
+        tag_name: v1.6.8.3
+        name: SachDich Pro v1.6.8.3 (Windows)
         body: |
           ## Tải về
           - **SachDichPro-Setup.exe** (khuyên dùng): file cài đặt thật. Bấm đúp → chọn ngôn ngữ (Tiếng Việt / English / Français) → đồng ý giấy phép AGPL-3.0 → Cài đặt. Mặc định cài riêng cho tài khoản của bạn vào `%LOCALAPPDATA%\Programs\SachDichPro`, KHÔNG cần quyền quản trị; có tùy chọn cài cho mọi người dùng. Tạo lối tắt trong Start menu (và ngoài Desktop nếu bạn chọn), có mục gỡ cài đặt trong Settings → Apps.
@@ -288,7 +275,7 @@ jobs:
           CertUtil -hashfile .\SachDichPro-Setup.exe SHA256
           ```
           Khớp → file nguyên vẹn. Không khớp → ĐỪNG chạy, tải lại từ trang này.
-          Windows Defender chặn nhầm file (thường là `llama-server.exe` của OCR "Kỹ nhất")? Kiểm mã như trên; khớp thì vào Bảo mật Windows → Bảo vệ khỏi vi-rút và mối đe dọa → Lịch sử bảo vệ → chọn mục bị chặn → Khôi phục.
+          Windows Defender chặn nhầm file? Kiểm mã như trên; khớp thì vào Bảo mật Windows → Bảo vệ khỏi vi-rút và mối đe dọa → Lịch sử bảo vệ → chọn mục bị chặn → Khôi phục.
 
           ## Cài đè / cập nhật / gỡ
           - Đã có bản cài: chạy Setup mới để nâng cấp, giữ nguyên cài đặt, bộ nhớ dịch, từ vựng, dự án và mô hình offline đã tải. Từ bản cài đặt, app tự cập nhật bằng Setup mới (im lặng, tự mở lại).
