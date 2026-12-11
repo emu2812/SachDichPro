@@ -202,73 +202,31 @@ try:
         _has_gui = False
         print(f"  (bo qua test GUI: khong co man hinh: {_e})")
     if _has_gui:
-        check("GUI en: tieu de cua so tieng Anh", "Translate books in any language" in _app_en.title(), _app_en.title())
+        # 1.6.8.3 DON: giao dien CO DINH tieng Viet (ui_lang cu "en" van ra tieng Viet).
+        check("GUI en->vi 1.6.8.3: tieu de cua so tieng Viet", "Dịch sách" in _app_en.title(), _app_en.title())
         check(
-            "GUI en: tab 1 tieng Anh",
-            "Translate books" in _app_en.nb.tab(_app_en.tab_translate, "text"),
+            "GUI en->vi 1.6.8.3: tab 1 tieng Viet",
+            "Dịch sách" in _app_en.nb.tab(_app_en.tab_translate, "text"),
             _app_en.nb.tab(_app_en.tab_translate, "text"),
         )
         check(
-            "GUI en: nut bat dau tieng Anh",
-            "START SCAN" in _app_en.btn_start.cget("text"),
+            "GUI en->vi 1.6.8.3: nut bat dau tieng Viet",
+            "BẮT ĐẦU" in _app_en.btn_start.cget("text"),
             _app_en.btn_start.cget("text"),
         )
+        # 1.6.8.3 DON: bo o "Ngon ngu giao dien" - giao dien CO DINH tieng Viet (ca khi settings cu ui_lang=en/fr).
+        check("GUI 1.6.8.3: khong con o chon ngon ngu giao dien", not hasattr(_app_en, "ui_lang_combo"))
         check(
-            "GUI en: nhan cai dat ngon ngu giao dien",
-            _app_en.ui_lang_combo.cget("values") == ("vi - Tiếng Việt", "en - English", "fr - Français"),
-            str(_app_en.ui_lang_combo.cget("values")),
-        )
-        check("GUI en: combo ngon ngu dang chon en", _app_en.ui_lang_combo.get().startswith("en - "))
-        check(
-            "GUI en: tab cai dat tieng Anh",
-            "Settings" in _app_en.nb.tab(_app_en.tab_settings, "text"),
+            "GUI en->vi 1.6.8.3: tab cai dat tieng Viet",
+            "Cài đặt" in _app_en.nb.tab(_app_en.tab_settings, "text"),
             _app_en.nb.tab(_app_en.tab_settings, "text"),
         )
-        # Doi sang fr + luu -> ghi ui_lang=fr, bao khoi dong lai (bang tieng Anh hien tai).
-        _app_en.ui_lang_combo.set("fr - Français")
-        with mock.patch.object(_gui.messagebox, "showinfo") as _mi:
-            _app_en._save_settings()
-        with open(os.path.join(TMPHOME, "SachDichPro", "settings.json"), encoding="utf-8") as _f:
-            _saved = json.load(_f)
-        check("GUI: _save_settings luu ui_lang=fr", _saved.get("ui_lang") == "fr", str(_saved.get("ui_lang")))
-        _title = _mi.call_args[0][0] if _mi.call_args else ""
-        check(
-            "GUI: doi ngon ngu bao khoi dong lai (bang ngon ngu hien tai)",
-            "restart" in _title.lower(),
-            _title,
-        )
         _app_en.destroy()
-
         _app_fr = _run_gui("fr")
         check(
-            "GUI fr: tab 1 tieng Phap",
-            "Traduire un livre" in _app_fr.nb.tab(_app_fr.tab_translate, "text"),
+            "GUI fr->vi 1.6.8.3: tab 1 tieng Viet",
+            "Dịch sách" in _app_fr.nb.tab(_app_fr.tab_translate, "text"),
             _app_fr.nb.tab(_app_fr.tab_translate, "text"),
-        )
-        check(
-            "GUI fr: nut bat dau tieng Phap",
-            "LANCER LE SCAN" in _app_fr.btn_start.cget("text"),
-            _app_fr.btn_start.cget("text"),
-        )
-        check(
-            "GUI fr: tab cai dat tieng Phap",
-            "Paramètres" in _app_fr.nb.tab(_app_fr.tab_settings, "text"),
-            _app_fr.nb.tab(_app_fr.tab_settings, "text"),
-        )
-        check("GUI fr: combo ngon ngu dang chon fr", _app_fr.ui_lang_combo.get().startswith("fr - "))
-        check(
-            "GUI fr: trang thai san sang tieng Phap",
-            _app_fr.status_var.get() == "Prêt",
-            _app_fr.status_var.get(),
-        )
-        # Luu ma khong doi ngon ngu -> thong bao "da luu" thuong, khong bao khoi dong lai.
-        with mock.patch.object(_gui.messagebox, "showinfo") as _mi2:
-            _app_fr._save_settings()
-        _title2 = _mi2.call_args[0][0] if _mi2.call_args else ""
-        check(
-            "GUI fr: luu khong doi ngon ngu thi khong bao khoi dong lai",
-            "redémarrage" not in _title2.lower(),
-            _title2,
         )
         _app_fr.destroy()
 

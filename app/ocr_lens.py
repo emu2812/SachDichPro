@@ -1056,6 +1056,247 @@ def merge_standalone(res, raw, page_size):
     return st
 
 
+# ------------------------------------------------------------------ 1.6.8.3 R1/R2: CHI LENS dung bo cuc tu Lens
+# User 2026-12-11 10:08 "chỉ len là mỗi len đọc thôi chứ" + 10:12 "đừng có gọi thử ... nữa, việc ai thì người đó làm":
+# che do Chi Lens KHONG co luot Tesseract nao truoc Lens. Bo cuc = dong Lens (moi dong Lens = 1 khoi, nhu khoi Tesseract
+# cu = 1 dong; lop sau tu gom dong thanh doan). Cot = phep DIEM ANH (ocr_engine._ocr_page_lens -> res['_lens_cols']).
+# Vang: chi luat tren CHU LENS (vi_syllable / 'Cat' / ky hieu trong anh / dong xoay); Q90 (flag_standard) chay sau o
+# ocr_engine nhu moi che do. Cho muc Lens bo sot: pha xuat _scan_leftover_ink (diem anh + Lens doc lai, khong may).
+# NAM DIEM CHUA CHUNG MINH (do o cong PC qua res['lens_layout'] + log OCR-LENS-LAYOUT): thu tu doc trang 2 cot
+# (cols/cross_split), o bang (G2_p3: lines_in_table?), trang xoay (angle_dominant/rotated_lines), vang nham do mat na
+# muc (pha xuat - dem unread/unread_lens), chu Ba Tu (script).
+LENS_ROT_FLAG_DEG = 20.0  # dong Lens nghieng > 20 do (va < 160) -> ve chu ngang vao khung dung se lech -> TO VANG
+LENS_COL_SPLIT_MIN_WORDS = 1
+
+
+class LensModeChanged(Exception):
+    """Chi Lens: user doi che do OCR (Tu dong / Chi may / Chi offline) trong luc CHO Lens -> ocr_engine doc lai trang
+    theo che do MOI (duong cu). Khong phai loi."""
+
+
+class LensPictureFailed(RuntimeError):
+    """Chi Lens, chu trong ANH: Lens khong doc duoc anh (tra la / thieu thu vien / doc nen) -> lop tren (redraw ->
+    'loi:LensPictureFailed') GIU anh goc + TO VANG + bao. Khong bao gio dung chu may."""
+
+
+_LMSG = {
+    "page_bad": "Chế độ OCR «Chỉ Lens»: Google Lens không đọc được trang này ({why}) - giữ nguyên ảnh gốc của trang và "
+                "TÔ VÀNG để bạn đối chiếu (không dùng bộ đọc trong máy)",
+    "page_pending": "Chế độ OCR «Chỉ Lens»: Google Lens tạm không dùng được ({why}) - trang này giữ nguyên ảnh gốc và TÔ "
+                    "VÀNG; khi Google Lens dùng lại được, hãy dịch lại trang này",
+    "quick_bad": "Lens không đọc được ảnh này ({why}) - giữ nguyên ảnh, không dùng bộ đọc trong máy",
+    "page_backup": "Mất mạng quá lâu: trang này tạm đọc bằng bộ đọc dự phòng trong máy (1 lượt) - TÔ VÀNG toàn bộ {n} "
+                   "chữ, cần soát; khi có mạng Google Lens sẽ đọc lại",
+    "rotated": "{n} dòng chữ trên trang nằm nghiêng/xoay - giữ chữ Google Lens đọc nhưng TÔ VÀNG để bạn kiểm tra vị trí",
+}
+
+
+def _lmsg(key, **kw):
+    try:
+        return _LMSG[key].format(**kw)
+    except Exception:  # noqa: BLE001
+        return _LMSG.get(key, key)
+
+
+def _line_angle(ln_raw):
+    """Goc (do) cua 1 dong Lens = trung vi angle_deg cua cac chu (Lens tra angle_deg o moi geometry)."""
+    angs = []
+    for w in ln_raw.get("words") or []:
+        g = w.get("geometry") or {}
+        try:
+            if g and str(w.get("text") or "").strip():
+                angs.append(float(g.get("angle_deg") or 0.0))
+        except (TypeError, ValueError):
+            continue
+    if not angs:
+        g = ln_raw.get("geometry") or {}
+        try:
+            return float(g.get("angle_deg") or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+    angs.sort()
+    return angs[len(angs) // 2]
+
+
+def _col_index(x, cols):
+    for k, (a, b) in enumerate(cols):
+        if a <= x < b:
+            return k
+    # trong ranh: cot gan nhat
+    return min(range(len(cols)), key=lambda k: min(abs(x - cols[k][0]), abs(x - cols[k][1])))
+
+
+def split_cross_gutter(line, cols):
+    """Dong Lens vat qua RANH COT (chu co tam o 2 cot khac nhau) -> tach thanh cac doan theo cot (tam chu). Tra list
+    dong (moi dong: text/box/words/column). 1 cot / khong vat -> [line] (gan column)."""
+    ws = line["words"]
+    if len(cols) <= 1 or not ws:
+        line["column"] = 0
+        return [line]
+    parts = []
+    for w in ws:
+        ci = _col_index((w["box"][0] + w["box"][2]) / 2.0, cols)
+        if parts and parts[-1][0] == ci:
+            parts[-1][1].append(w)
+        else:
+            parts.append((ci, [w]))
+    if len(parts) == 1:
+        line["column"] = parts[0][0]
+        return [line]
+    out = []
+    for ci, pw in parts:
+        box = (min(w["box"][0] for w in pw), min(w["box"][1] for w in pw),
+               max(w["box"][2] for w in pw), max(w["box"][3] for w in pw))
+        out.append(dict(line, text=" ".join(w["text"] for w in pw), box=box, words=pw, column=ci, cross_split=True))
+    return out
+
+
+def merge_layout(res, raw, page_size, picture=False):
+    """1.6.8.3 R1/R2 - Chi Lens: bo cuc + chu CHI tu Lens (khong khoi Tesseract). Sua res TAI CHO, tra stats (cung khoa
+    nhu merge_pure de bao cao / log cu dung duoc). res['_lens_cols'] = cot diem anh (toa do anh, co the thieu)."""
+    from .layout import blocks_to_text, filter_header_footer, sort_reading_order
+    from .ocr_engine import join_ocr_words
+
+    W, H = page_size
+    st = {"pairs": 0, "resid_px": None, "pure": True, "layout": True, "lens_words": 0, "assigned": 0, "agree": 0,
+          "flagged": 0, "flags": {}, "lens_only_lines": 0, "lens_missed_kept": 0, "tess_junk_dropped": 0,
+          "replaced": 0, "kept_app": 0, "app_only": 0, "lens_added": 0, "changes": [], "cross_split": 0,
+          "rotated_lines": 0, "paragraphs": 0}
+    cols = [tuple(c) for c in (res.get("_lens_cols") or []) if c and c[1] > c[0]] or [(0, W)]
+    if picture:
+        cols = [(0, W)]
+    try:
+        from .vi_syllable import is_syllable as _is_syl
+    except Exception:  # noqa: BLE001
+        _is_syl = None
+    flagged = []
+
+    def _flag(w, other, tag):
+        _flag_word(w, other, tag)
+        st["flagged"] += 1
+        st["flags"][tag] = st["flags"].get(tag, 0) + 1
+        if w["text"] not in flagged:
+            flagged.append(w["text"])
+
+    lines, angles = [], []
+    for bi, blk in enumerate((raw or {}).get("detailed_blocks") or []):
+        n_in = 0
+        for ln_raw in blk.get("lines") or []:
+            pl = parse_lines({"detailed_blocks": [{"lines": [ln_raw]}]}, W, H)
+            if not pl:
+                continue
+            ln = pl[0]
+            ang = _line_angle(ln_raw)
+            ln["angle"] = ang
+            ln["para"] = bi
+            angles.append(ang)
+            lines.extend(split_cross_gutter(ln, cols))
+            n_in += 1
+        if n_in:
+            st["paragraphs"] += 1
+    st["cross_split"] = sum(1 for ln in lines if ln.get("cross_split"))
+    if picture:
+        for ln in lines:
+            for j in lens_line_suspects([w.get("text") for w in ln["words"]]):
+                ln["words"][j]["lens_sym"] = True
+    blocks = []
+    for ln in lines:
+        ws = []
+        for w in ln["words"]:
+            d = {"text": w["text"], "conf": LENS_WORD_CONF, "engine": "lens", "box": tuple(round(v, 1) for v in w["box"])}
+            if w.get("lens_sym"):
+                d["lens_sym"] = True
+            ws.append(d)
+        if not any(str(x["text"]).strip() for x in ws):
+            continue
+        st["lens_words"] += len(ws)
+        b = {"text": join_ocr_words([x["text"] for x in ws]), "bbox": tuple(round(v) for v in ln["box"]),
+             "conf": LENS_WORD_CONF, "engine": "lens", "lens_only": True, "lens_seen": True, "words": ws,
+             "column": int(ln.get("column", 0)), "lens_para": int(ln.get("para", 0)),
+             "lens_angle": round(float(ln.get("angle", 0.0)), 1)}
+        if ln.get("cross_split"):
+            b["lens_cross_split"] = True
+        a = abs(float(ln.get("angle", 0.0))) % 180.0
+        if LENS_ROT_FLAG_DEG < a < 180.0 - LENS_ROT_FLAG_DEG:
+            b["lens_rotated"] = True
+            st["rotated_lines"] += 1
+        blocks.append(b)
+    removed = []
+    if not picture and blocks:
+        blocks = sort_reading_order(blocks, cols, page_w=W, page_h=H)
+        blocks, removed = filter_header_footer(blocks, H, True)
+        _keep_page_numbers(res, removed, prefer=True)
+        st["page_numbers_dropped"] = len(removed)
+    elif picture:
+        blocks.sort(key=lambda b: (b["bbox"][1], b["bbox"][0]))
+    _vi = False
+    for b in blocks:
+        _ws = b["words"]
+        _vil = any(_VI_CH.search(str(x.get("text") or "")) for x in _ws)
+        _vi = _vi or _vil
+        for w in _ws:
+            if picture and (lens_symbol_suspect(w.get("text")) or w.get("lens_sym")):
+                _flag(w, "(ky hieu?)", "lens_symbol")
+            elif _lens_vi_nonsyllable(w.get("text"), _is_syl) or (_vil and str(w.get("text") or "").strip(".,;:()") == "Cat"):
+                _flag(w, "(chu?)", "lens_vi_syllable")
+            elif b.get("lens_rotated") and _ALNUM.search(str(w.get("text") or "")):
+                _flag(w, "(dong xoay)", "lens_rotated")
+            w.pop("lens_sym", None)
+    st["lens_only_lines"] = len(blocks)
+    res["blocks"] = blocks
+    res["text"] = blocks_to_text(blocks)
+    res["low_conf_words"] = list(flagged)
+    res["low_sticky"] = list(flagged)
+    res["ocr_by"] = "lens"
+    res["engine"] = "lens"
+    res["engines_used"] = ["lens"]
+    res["avg_conf"] = LENS_WORD_CONF if blocks else 0.0
+    res["columns"] = len(cols)
+    srt = sorted(angles)
+    dom = srt[len(srt) // 2] if srt else 0.0
+    res["lens_layout"] = {"cols": [list(c) for c in cols], "lines": len(blocks), "paragraphs": st["paragraphs"],
+                          "cross_split": st["cross_split"], "angle_dominant": round(dom, 1),
+                          "rotated_lines": st["rotated_lines"], "page_numbers": len(removed),
+                          "script": str(res.get("_lens_script") or ""), "picture": bool(picture)}
+    if st["rotated_lines"] and not picture:
+        res.setdefault("warnings", []).append(_lmsg("rotated", n=st["rotated_lines"]))
+    try:
+        from .error_codes import log_event
+
+        log_event("INFO", "OCR-LENS-LAYOUT", f"Chi Lens - bo cuc tu Lens: {len(blocks)} dong, {st['paragraphs']} doan, "
+                  f"{len(cols)} cot, {st['cross_split']} dong tach qua ranh cot, goc {dom:.1f} do, "
+                  f"{st['rotated_lines']} dong xoay, {st['flagged']} vang", dict(res["lens_layout"]))
+    except Exception:  # noqa: BLE001
+        pass
+    return st
+
+
+def lens_keep_page(res, why, page_size, pending=False, picture=False):
+    """1.6.8.3 R2 - Chi Lens ma Lens KHONG doc duoc trang (tra la / trong / thieu thu vien / doc nen khong cho):
+    GIU NGUYEN anh goc ca trang (failed_regions toan trang -> pha xuat giu anh + TO VANG 'kept' + trang chua 100%).
+    KHONG chu may, KHONG thu lai cung dau vao."""
+    W, H = page_size
+    res["blocks"], res["text"] = [], ""
+    res["low_conf_words"], res["low_sticky"] = [], []
+    res["failed_regions"] = [{"bbox": [0, 0, int(W), int(H)], "column": None, "reason": "lens_" + str(why)}]
+    res["lens"] = {"used": False, "why": why, "mode": "lens_only", "kept_page": True}
+    res["ocr_by"] = "lens"
+    res["engine"] = "lens"
+    res["avg_conf"] = 0.0
+    if pending:
+        res["lens_pending"] = why
+    if not picture:
+        res.setdefault("warnings", []).append(_lmsg("page_pending" if pending else "page_bad", why=_why_text(why)))
+    try:
+        from .error_codes import log_event
+
+        log_event("WARNING", "E-OCR-LENS", f"Chi Lens: Lens khong doc duoc trang ({why}) - giu anh goc ca trang + vang",
+                  {"why": why, "pending": bool(pending)})
+    except Exception:  # noqa: BLE001
+        pass
+    return res
+
+
 def quick_page(img, src_lang, settings, machine_read, fetcher=None):
     """FIXLIVE L3: Quet nhanh o che do Chi Lens -> gui Lens NGAY (khong doc may truoc ~2-3 phut). Lens khong dung duoc
     -> CHO + bao nhu apply_lens (the cho / o chu / thanh trang thai); bam Dung -> LensWaitStopped. Lens khong doc duoc
@@ -1063,6 +1304,27 @@ def quick_page(img, src_lang, settings, machine_read, fetcher=None):
     User doi che do trong luc cho / chu khong La-tinh -> bo doc may (khong vang) + bao nhu apply_lens."""
     res = {"blocks": [], "text": "", "low_conf_words": [], "low_sticky": [], "failed_regions": [], "warnings": [],
            "_lens_standalone": True, "engine": "lens", "avg_conf": 0.0}
+    if config.ocr_reader_of(settings) == "lens_only" and lens_allowed(settings)[0]:
+        # 1.6.8.3 R4 (user 10:12 "việc ai thì người đó làm"): Chi Lens -> KHONG bo doc may du phong. Lens khong doc duoc
+        # -> bao "Lens không đọc được ảnh này", giu anh, khong chu. Doi che do trong luc cho -> doc theo che do moi.
+        res["_lens_pure"] = True
+        try:
+            out = apply_lens(img, res, src_lang, settings, fetcher=fetcher)
+        except LensModeChanged:
+            out = None
+        if out is not None:
+            out.pop("_lens_standalone", None)
+            out.pop("_lens_pure", None)
+            if (out.get("lens") or {}).get("kept_page"):
+                why = (out.get("lens") or {}).get("why") or "error"
+                out["failed_regions"] = []
+                out["warnings"] = [_lmsg("quick_bad", why=_why_text(why))]
+            return out
+        res.pop("_lens_pure", None)
+        o2 = dict(settings or {})
+        if config.ocr_reader_of(settings) == "machine" or not lens_allowed(settings)[0]:
+            o2["ocr_lens"] = False
+        return machine_read(o2)
     out = apply_lens(img, res, src_lang, settings, fetcher=fetcher)
     out.pop("_lens_standalone", None)
     if out.get("ocr_by") == "lens":
@@ -1165,7 +1427,8 @@ def _try_once(img, res, src, lang, settings, fetcher, picture, key):
         raw = (fetcher or fetch)(src, lang)
         if not isinstance(raw, dict):
             raise LensUnavailable("bad_reply", type(raw).__name__)
-        if not picture and not parse_lines(raw, src.size[0], src.size[1]) and (res.get("text") or "").strip():
+        if not picture and not res.get("_lens_layout") and not parse_lines(raw, src.size[0], src.size[1]) and (
+                res.get("text") or "").strip():
             raise LensUnavailable("empty", "Lens tra ve trang trong")
         backup = copy.deepcopy({k: res.get(k) for k in ("blocks", "text", "low_conf_words", "low_sticky", "failed_regions")})
         try:
@@ -1311,7 +1574,11 @@ def apply_lens(img, res, src_lang, settings, fetcher=None, picture=False):
     picture=True: Lens tra 'khong co chu' la hop le (anh chup / so do khong chu)."""
     mode = config.ocr_reader_of(settings)
     ok, why = lens_allowed(settings)
+    # 1.6.8.3 R1: Chi Lens, khong co khoi may (bo cuc tu Lens / Quet nhanh _lens_pure) -> khong bao gio chu may
+    layout = bool(res.get("_lens_layout") or res.get("_lens_pure"))
     if not ok:
+        if layout:
+            raise LensModeChanged(why)
         return _machine(res, why, mode, picture)
     lang = str(res.get("ocr_lang_detected") or src_lang or "")
     try:
@@ -1322,8 +1589,13 @@ def apply_lens(img, res, src_lang, settings, fetcher=None, picture=False):
     except Exception:  # noqa: BLE001
         script_bad = False
     if script_bad or str(lang) in ("zh-CN", "zh-TW", "ja", "ko"):
-        # chua do Lens voi chu khong phai La-tinh -> bo doc trong may + bao that (ca che do Chi Lens)
-        return _machine(res, "script", mode, picture, "ocr_lens_script" if not picture else None)
+        if layout:
+            # 1.6.8.3 R2 (10:08/10:12): Chi Lens -> VAN gui Lens (khong co bo doc may de chuyen sang). Chu khong La-tinh
+            # (Ba Tu...) = diem CHUA CHUNG MINH -> ghi vao lens_layout['script'] de cong PC do.
+            res["_lens_script"] = str(lang)
+        else:
+            # chua do Lens voi chu khong phai La-tinh -> bo doc trong may + bao that (Tu dong)
+            return _machine(res, "script", mode, picture, "ocr_lens_script" if not picture else None)
     rot = _rot_from_prep(res)
     src = img.rotate(rot, expand=True) if rot else img
     key = getattr(_TL, "key", None)
@@ -1342,6 +1614,7 @@ def apply_lens(img, res, src_lang, settings, fetcher=None, picture=False):
     while True:
         okk, out = _try_once(img, res, src, lang, settings, fetcher, picture, key)
         if okk:
+            _net_ok()
             if waited:
                 with _LOCK:
                     _WAIT_STATE.update(waiting=False)
@@ -1354,10 +1627,20 @@ def apply_lens(img, res, src_lang, settings, fetcher=None, picture=False):
                 with _LOCK:
                     _WAIT_STATE.update(waiting=False)
                 _hook("on_ok", {"why": "mode"})
+            if layout:
+                raise LensModeChanged(why.split(":", 1)[1])
             return _machine(res, why.split(":", 1)[1], config.ocr_reader_of(settings), picture)
         mode = config.ocr_reader_of(settings)
         if mode == "lens_only" and getattr(_TL, "no_wait", False):
+            if layout:  # 1.6.8.3 R2: doc nen khong CHO va KHONG chu may -> giu anh goc + vang, de doc lai sau
+                return lens_keep_page(res, why, src.size, pending=True, picture=picture)
             mode = "auto"  # doc lai nen (nang cap) khong bao gio CHO
+        if mode != "lens_only" and layout:
+            if waited:
+                with _LOCK:
+                    _WAIT_STATE.update(waiting=False)
+                _hook("on_ok", {"why": "mode"})
+            raise LensModeChanged(mode)
         if mode != "lens_only":
             # Tu dong: bo doc trong may cho trang/anh nay + bao; ghi de doc lai bang Lens khi dung lai duoc
             if waited:
@@ -1370,6 +1653,14 @@ def apply_lens(img, res, src_lang, settings, fetcher=None, picture=False):
                 if not picture:
                     r.setdefault("warnings", []).append(_wmsg("ocr_lens_auto_fb", why=_why_text(why)))
             return r
+        if why in ("bad_reply", "empty") and layout:
+            # 1.6.8.3 R2: Lens tra la / trong -> KHONG thu lai cung dau vao (cung anh -> cung ket qua), KHONG chu may:
+            # giu anh goc ca trang + TO VANG + bao
+            if waited:
+                with _LOCK:
+                    _WAIT_STATE.update(waiting=False)
+                _hook("on_ok", {"why": "bad_reply"})
+            return lens_keep_page(res, why, src.size, picture=picture)
         if why in ("bad_reply", "empty"):
             bad += 1
             if bad >= BAD_REPLY_TRIES:
@@ -1383,6 +1674,8 @@ def apply_lens(img, res, src_lang, settings, fetcher=None, picture=False):
                     _hook("on_ok", {"why": "bad_reply"})
                 return r
         perm = why in PERMANENT_WHY
+        if perm and not callable(WAIT_HOOKS.get("on_wait")) and layout:
+            return lens_keep_page(res, why, src.size, picture=picture)
         if perm and not callable(WAIT_HOOKS.get("on_wait")):
             r = _machine(res, why, mode, picture)
             n = _yellow_all(res, "lens_failed")
@@ -1390,11 +1683,28 @@ def apply_lens(img, res, src_lang, settings, fetcher=None, picture=False):
             r.setdefault("warnings", []).append(_wmsg("ocr_lens_only_bad", why=_why_text(why), n=n))
             return r
         # ---- CHO Lens (che do Chi Lens)
+        net_gap = None
+        if why == "network":
+            # 1.6.8.3 (user 11:20/11:21): mat mang THAT -> lich 5-10-20-40-60 s; du phong 1 luot Tesseract CHI khi user
+            # bat offline_fallback_on_no_network VA mat mang lien tuc >= NO_NET_FALLBACK_AFTER_S
+            from . import engine_plan as _ep
+
+            v, net_gap = _ep.NET.fail(settings)
+            if v == "backup":
+                if waited:
+                    with _LOCK:
+                        _WAIT_STATE.update(waiting=False)
+                    _hook("on_ok", {"why": "offline_backup"})
+                return backup_ocr(res, src, picture=picture)
+        elif why not in ("paused",):
+            _net_other()
         if perm:
             gap = PERMANENT_WAIT_S  # chi thu lai khi user bam Tiep tuc / doi che do
         elif why == "paused":
             with _LOCK:
                 gap = max(WAIT_TICK_S, _STATE["paused_until"] - _now())
+        elif net_gap is not None:
+            gap = float(net_gap)
         else:
             gap = WAIT_GAP_S.get(why, 120.0)
         retry_at = time.time() + gap
@@ -1440,12 +1750,82 @@ def apply_lens(img, res, src_lang, settings, fetcher=None, picture=False):
             with _LOCK:
                 _WAIT_STATE.update(waiting=False)
             _hook("on_ok", {"why": "mode"})
+            if layout:
+                raise LensModeChanged(m2 if ok2 else w2)
             r = _machine(res, why if ok2 else w2, m2, picture)
             if m2 == "auto" and ok2:
                 r["lens_pending"] = why
             if not picture:
                 r.setdefault("warnings", []).append(_wmsg("ocr_lens_switched"))
             return r
+
+
+def _net_ok():
+    try:
+        from . import engine_plan as _ep
+
+        _ep.NET.ok()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _net_other():
+    try:
+        from . import engine_plan as _ep
+
+        _ep.NET.other_fail()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def backup_ocr(res, img, picture=False):
+    """1.6.8.3 DU PHONG MAT MANG (user bat offline_fallback_on_no_network, mat mang that >= 120 s): MOT luot Tesseract
+    don gian (psm 11, khong bo phieu, khong doc lai, khong dau thanh theo muc) -> dong chu dua qua CUNG duong bo cuc
+    Lens (merge_layout) -> TO VANG CA TRANG/ANH ("offline_backup") + lens_pending (Lens doc lai khi co mang).
+    Loi -> giu anh goc + vang (lens_keep_page). Tesseract chi duoc nap TAI DAY."""
+    try:
+        from .picture_text import ocr_lines
+
+        lines = ocr_lines(img.convert("RGB"))
+        W, H = img.size
+        blocks = []
+        for L in lines:
+            x0, y0, x1, y1 = (float(v) for v in L["bbox"])
+            words = []
+            toks = [w for w, _c in L.get("words") or []] or str(L["text"]).split()
+            n = sum(len(t) + 1 for t in toks) or 1
+            x = x0
+            for t in toks:
+                w = (x1 - x0) * len(t) / n
+                words.append({"text": t, "separator": " ", "geometry": {
+                    "center_x": (x + w / 2) / W, "center_y": (y0 + y1) / 2 / H, "width": w / W,
+                    "height": max(1.0, y1 - y0) / H, "angle_deg": 0.0}})
+                x += w + (x1 - x0) / n
+            blocks.append({"text": L["text"], "lines": [{"text": L["text"], "words": words}]})
+        raw = {"detailed_blocks": blocks, "image_size": [W, H]}
+        res["_lens_layout"] = True
+        out = _finish(res, raw, img, _now(), cached=False, picture=picture)
+    except Exception as e:  # noqa: BLE001
+        r = lens_keep_page(res, "network", img.size, pending=True, picture=picture)
+        r["offline_backup"] = {"ok": False, "error": f"{type(e).__name__}: {e}"[:200]}
+        return r
+    n = _yellow_all(out, "offline_backup")
+    out["ocr_by"] = "offline_backup"
+    out["lens_pending"] = "network"
+    out["offline_backup"] = {"ok": True, "lines": len(blocks), "yellow": n}
+    lay = out.get("lens_layout")
+    if isinstance(lay, dict):
+        lay["source"] = "offline_backup"
+    if not picture:
+        out.setdefault("warnings", []).append(_lmsg("page_backup", n=n))
+    try:
+        from .error_codes import log_event
+
+        log_event("WARNING", "E-OCR-LENS", f"Mat mang: doc du phong 1 luot Tesseract ({len(blocks)} dong) - TO VANG, "
+                  "Lens doc lai khi co mang", {"lines": len(blocks), "picture": bool(picture)})
+    except Exception:  # noqa: BLE001
+        pass
+    return out
 
 
 def probe(settings, fetcher=None):
@@ -1518,7 +1898,9 @@ def _finish(res, raw, src, t0, cached, picture=False):
     from .warn_i18n import wmsg
 
     lines = parse_lines(raw, src.size[0], src.size[1])
-    if res.get("_lens_standalone"):
+    if res.get("_lens_layout"):
+        st = merge_layout(res, raw, src.size, picture=picture)  # 1.6.8.3 R1: Chi Lens - bo cuc tu Lens
+    elif res.get("_lens_standalone"):
         st = merge_standalone(res, raw, src.size)  # FIXLIVE L3: Quet nhanh Chi Lens - khong co khoi may
     else:
         st = merge_pure(res, lines, page_size=src.size, picture=picture)
@@ -1529,7 +1911,9 @@ def _finish(res, raw, src, t0, cached, picture=False):
     res["lens"] = st
     if not picture:  # anh: picture_text gom 1 thong bao cho ca file
         if st["flagged"]:
-            res.setdefault("warnings", []).append(wmsg("ocr_lens_pure", f=st["flagged"]))
+            # 1.6.8.3: Chi Lens (bo cuc tu Lens) khong co bo doc may -> thong bao dung su that (vang do luat)
+            res.setdefault("warnings", []).append(wmsg("ocr_lens_rule" if st.get("layout") else "ocr_lens_pure",
+                                                       f=st["flagged"]))
         if st["lens_missed_kept"]:
             res.setdefault("warnings", []).append(wmsg("ocr_lens_missed", n=st["lens_missed_kept"]))
     try:

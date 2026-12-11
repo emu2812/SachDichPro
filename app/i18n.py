@@ -3947,6 +3947,136 @@ _LAYOUT_REPORT = {
 for _lg, _tbl in _LAYOUT_REPORT.items():
     STRINGS[_lg].update(_tbl)
 
+
+# 1.6.8.3 LANE B (user 2026-12-11 10:09-10:15): thong bao tung dot ro rang, gon; Dung han / Tam dung / ✕ ro rang hieu qua.
+# Chi giao dien tieng Viet can (user 2026-12-08 22:55): khoa MOI -> en/fr chep ban tieng Viet; khoa CU doi chu -> en/fr
+# giu nguyen (tru khi doi placeholder -> chep tieng Viet de placeholder giong nhau o 3 ngon ngu).
+_V1683_NEW = {
+    "status_file_exporting": "Đang xuất",
+    "status_file_saved": "Đã lưu",
+    "status_file_stopped": "Đã dừng",
+    "stage_ocr_lens": "Lens đang đọc chữ",
+    "stage_page_of": "{f}: trang {p}/{n}",
+    "stage_saving_fmt": "Đang xuất {fmt}",
+    "status_saved_short": "Đã lưu bản dịch",
+    "status_pausing": "Đang tạm dừng… (chờ xong hình / đoạn đang làm)",
+    "status_paused_export": "Đã tạm dừng ghi {name} — bấm «Tiếp tục» để ghi tiếp.",
+    "export_progress_head": "Đang ghi",
+    "export_progress": "Đang ghi {f}: trang {p}/{n}",
+    "export_progress_nopage": "Đang ghi {f}",
+    "export_progress_pic": " · chữ trong hình {i}/{n}",
+    "export_progress_save": "Đang ghi {f}: đang lưu file…",
+    "export_busy_same": "Đang ghi file này — chờ ghi xong rồi hãy «Xuất thêm».",
+    "export_fail": "Chưa ghi được bản dịch: {name} — {why}",
+    "export_fail_see_report": "bấm «Báo cáo» để xem lý do",
+    "notify_title_export_fail": "SachDich Pro — Chưa ghi được bản dịch",
+    "save_ask_cancel_after": "Đã dịch xong nhưng chưa lưu: bạn chưa chọn thư mục — bấm «Xuất thêm» để lưu (bản dịch vẫn giữ).",
+    "will_out": "Sẽ ra: {what} · {where}",
+    "will_out_beside": "cạnh file gốc",
+    "will_out_in": "thư mục {d}",
+    "will_out_ask": "hỏi thư mục khi lưu",
+    "will_out_n": "{n} file",
+    "finish_saved_one": "Đã lưu: {name} ({fmt}) — {d}",
+    "finish_saved_many": "Đã lưu {n} file: {groups} — {d}",
+    "finish_many_dirs": "{n} thư mục",
+    "finish_flagged": " · còn {n} chỗ tô vàng (giữ gốc / cần soát)",
+    "finish_no_office_head": "Chưa tạo PDF",
+    "finish_no_office": "Chưa tạo PDF cho {n} file Office: máy chưa có Microsoft Office (file như gốc vẫn đã lưu)",
+    "btn_finish_open_file": "Mở file",
+    "btn_finish_open_folder": "Mở thư mục",
+    "ask_stop_title": "Dừng hẳn?",
+    "ask_stop_body": "Dừng hẳn đợt dịch?\n\nFile đã dịch xong vẫn được lưu. {n} file chưa xong sẽ dừng lại: không tự dịch tiếp, không tạo file.\n\nMuốn làm tiếp sau thì bấm «Tạm dừng» thay vì Dừng hẳn.",
+    "stopped_line": "Đã dừng. Đã lưu: {saved} / Chưa xong: {unfinished} (không tạo file)",
+    "stopped_none": "không có",
+    "stopped_export": "Đã dừng ghi {name} — chưa tạo file; bản dịch vẫn giữ, bấm «Xuất thêm» khi cần.",
+    "stopped_idle": "Đã dừng: huỷ tự dịch tiếp / nâng cấp đã hẹn.",
+    "log_removed": "Đã bỏ {name} khỏi danh sách (file gốc và bản dịch đã lưu không bị xoá)",
+    "log_removed_running": " — đã dừng riêng file này",
+    "log_removed_all": "Đã bỏ {n} file khỏi danh sách và huỷ mọi việc hẹn của chúng (file gốc và bản dịch đã lưu không bị xoá)",
+    "conflict_title": "«Chỉ dịch offline» và «Chỉ Lens» không đi cùng nhau",
+    "conflict_body": "Bạn đang chọn «Chỉ dịch offline» (không dùng mạng) cùng «Chỉ Lens» (Lens cần mạng) — hai lựa chọn này mâu thuẫn. Ứng dụng KHÔNG tự đổi thay bạn.\n\nCó = đọc chữ bằng máy («Chỉ máy») và dịch offline.\nKhông = giữ «Chỉ Lens» và dịch bằng Google («Chỉ dịch online»).\nHủy = chưa dịch.",
+    "conflict_status": "«Chỉ dịch offline» + «Chỉ Lens» mâu thuẫn (Lens cần mạng) — hãy đổi 1 trong 2 trước khi dịch.",
+    "conflict_chose_machine": "Đã đổi bộ đọc chữ sang «Chỉ máy» theo lựa chọn của bạn (dịch offline).",
+    "conflict_chose_online": "Đã đổi chế độ dịch sang «Chỉ dịch online» theo lựa chọn của bạn (giữ «Chỉ Lens»).",
+    "status_quick_translated": "Quét nhanh: đã dịch xong chữ trong ảnh — bản dịch ở ô bên phải.",
+    "quick_translating": "Quét nhanh: đang dịch chữ trong ô…",
+    "notify_title_wait_net": "SachDich Pro — Đang chờ mạng / Google",
+    "notify_body_wait_net": "Đã chờ khoảng {m} phút: {msg} Đợt dịch tự chạy tiếp khi có lại, không cần làm gì.",
+    # 1.6.8.3 DON (DON_MENU_CAIDAT.md) + du phong offline (user 11:17-11:22)
+    "engine_label": "Lens đọc · Google dịch",
+    "engine_label_offline": "mất mạng: dịch tạm offline",
+    "chk_notify_any": "Báo khi dịch xong hoặc khi cần bạn (thông báo nổi + tiếng)",
+    "chk_offline_fallback": "Dịch tạm offline khi mất mạng",
+    "hint_offline_fallback": "Mặc định TẮT — chỉ là dự phòng. Khi TẮT: mất mạng thì ứng dụng tạm dừng, giữ nguyên phần đã dịch, có mạng lại tự dịch tiếp bằng Lens/Google. Khi BẬT: chỉ sau khoảng 2 phút mất mạng thật (không phải khi Google đòi xác minh hay chặn) máy mới đọc và dịch tạm một lượt; phần đó tô vàng + Cần soát và tự được Google dịch lại khi có mạng. Cần Tesseract và bộ dịch offline (tải ở dưới).",
+    "btn_ms_show": "Xem / tải bộ dịch offline…",
+    "btn_forget_all_fixes": "Quên mọi chỗ đã sửa…",
+    "forget_all_none": "Không có chỗ sửa nào đang được nhớ.",
+    "forget_all_ask": "Quên {a} chữ đã sửa trong ứng dụng và {b} chỗ đã sửa nhập từ file Word? File bản dịch không bị đụng tới.",
+    "forget_all_done": "Đã quên {a} chữ đã sửa trong ứng dụng và {b} chỗ sửa nhập từ Word.",
+    "log_offline_fallback_on": "Đã BẬT «Dịch tạm offline khi mất mạng» — chỉ dùng sau khoảng 2 phút mất mạng thật.",
+    "log_offline_fallback_off": "Đã TẮT «Dịch tạm offline khi mất mạng» — mất mạng thì ứng dụng tạm dừng và tự dịch tiếp khi có mạng.",
+    "status_settings_saved": "Đã lưu cài đặt — áp dụng ngay cho phần chưa dịch.",
+    "net_page": "trang {i}/{n}",
+    "net_picture": "hình {i}/{n}",
+    "net_retry_line": "Mất mạng — đang thử lại Google/Lens (lần {n}, thử lại sau {s} giây) — {where}",
+    "net_paused_line": "Mất mạng — đã tạm dừng, có mạng sẽ tự dịch tiếp — {where}",
+    "close_export_title": "Đang ghi bản dịch",
+    "close_export_body": "Đang ghi bản dịch {f}{where}. Đóng bây giờ sẽ không có file.",
+    "close_export_wait": "Chờ ghi xong",
+    "close_export_close": "Đóng, bỏ file này",
+    "close_export_waiting": "Đang ghi {f} — chờ ghi xong rồi hãy đóng ứng dụng.",
+    "page_recheck_line": "Đang kiểm tra lại trang vừa dịch (lần {k}/{m}) — chỗ nào lỗi sẽ giữ nguyên bản gốc, tô vàng — {where}",
+    "net_backup_line": "Mất mạng — đang dịch tạm offline {where}, phần này sẽ tô vàng và tự dịch lại bằng Google khi có mạng",
+    "net_back_line": "Đã có mạng lại — tiếp tục bằng Lens/Google.",
+    "net_back_line_backup": "Đã có mạng lại — tiếp tục bằng Lens/Google; các phần dịch tạm sẽ được dịch lại.",
+}
+_V1683_CHANGED = {
+    "btn_stop": "■ Dừng hẳn",
+    "status_layout": "Đang ghi file…",
+    "stage_saving": "Đang ghi file bản dịch",
+    "status_stopping": "Đang dừng hẳn… (file đã dịch xong vẫn được lưu)",
+    "info_layout_done_title": "Đã ghi xong bản dịch",
+    "queue_no_output": "Chưa có file bản dịch trên đĩa để mở — chờ ghi xong hoặc bấm «Xuất thêm».",
+    "status_paused": "Đã tạm dừng — trang {done}/{total}. Đã lưu tiến độ.",
+    "stage_request": "{provider} đang dịch…",
+    "hint_out_format": "Chọn dạng file bản dịch cho từng loại file. Đổi khi đã dịch xong → làm thêm dạng mới từ bản dịch đã lưu, không dịch lại.",
+    "log_auto_export": "Đang ghi bản dịch ({fmt}) cho {n} file…",
+    # 1.6.8.3 user 11:15 "cần có thông báo mọi thứ cụ thể": viet lai cau mo ho (bang trong LANE_B.md)
+    "status_reocr_done": "Đã đọc lại chữ trang {n} (chế độ đọc kỹ) — xem ô bản gốc / bản dịch.",
+    "status_retrans_done": "Đã dịch lại trang {n} theo chữ bạn sửa.",
+    "status_quick_done": "Quét nhanh: {e} đã đọc xong chữ trong ảnh — đang dịch…",
+    "status_quick_error": "Quét nhanh: chưa đọc được chữ trong ảnh — {e}",
+    "hint_page_live": "Trang {n} đang được đọc chữ và dịch — nội dung hiện ở đây khi trang này xong.",
+    "batch_summary": "Đã dịch đủ {x}/{t} file · {p} file còn đoạn chưa dịch (giữ gốc, tô vàng) · {e} file lỗi — bấm «Báo cáo» để xem lý do",
+    "state_warnings": " · {n} chỗ cần soát",
+    "status_file_warning": "Xong · có chỗ cần soát",
+    "stage_preparing": "Đang mở file và đếm trang",
+    "stage_ocr": "Bộ đọc trên máy đang đọc chữ",
+    "stage_layout": "Đang tách cột / đoạn theo bố cục trang",
+    "stage_translating": "Đang gửi các đoạn của trang đi dịch",
+    "stage_waiting": "Mất kết nối tới Google — đang chờ mạng để dịch tiếp (tự thử lại, không cần làm gì)",
+    "log_layout_done": "Đã ghi file bản dịch: {path}",
+    "log_office_done": "Đã ghi file Office đã dịch: {path}",
+    "info_done_title": "Đã xuất file",
+    "pause_card_lead": "Đã lưu tiến độ — dịch tiếp đúng chỗ dừng:",
+}
+import string as _str_v1683
+
+
+def _ph_v1683(v):
+    return {f[1] for f in _str_v1683.Formatter().parse(str(v)) if f[1]}
+
+
+for _k, _v in _V1683_NEW.items():
+    for _lg in STRINGS:
+        STRINGS[_lg].setdefault(_k, _v)
+    STRINGS["vi"][_k] = _v
+for _k, _v in _V1683_CHANGED.items():
+    STRINGS["vi"][_k] = _v
+    for _lg in STRINGS:
+        if _lg != "vi" and _ph_v1683(STRINGS[_lg].get(_k, "")) != _ph_v1683(_v):
+            STRINGS[_lg][_k] = _v
+
 UI_LANGS = {"vi": "Tiếng Việt", "en": "English", "fr": "Français"}
 
 # Cac ngon ngu giao dien ho tro (ma, ten hien thi).
@@ -3957,7 +4087,7 @@ def get(lang, key, **kw):
     """Lay chuoi giao dien theo ngon ngu.
 
     Khoa chua co o ngon ngu do -> roi ve tieng Viet; chua co ca o tieng
-    Viet -> tra lai chinh khoa (khong bao gio vo app vi thieu chuoi).
+    Viet -> tra lai chinh khoa (khong bao gio vo ứng dụng vi thieu chuoi).
     """
     table = STRINGS.get(lang) or STRINGS["vi"]
     s = table.get(key)

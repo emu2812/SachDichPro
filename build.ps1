@@ -132,14 +132,6 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host "      Da co goi dich offline Anh<->Viet."
 }
 
-Write-Host "      Tai llama-server (llama.cpp b12722, cho muc OCR Ky nhat, doi chieu SHA-256)..."
-python scripts\fetch_llama_server.py 2>&1 | Out-File $logFile -Append -Encoding utf8
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "      [CANH BAO] Chua tai duoc llama-server (xem build.log). EXE van dong goi; muc OCR Ky nhat se tu lui ve Chuan va bao nguoi dung." -ForegroundColor Yellow
-} else {
-    Write-Host "      Da co llama-server."
-}
-
 Write-Host "[5/8] Dong goi EXE (co the mat 2-5 phut)..."
 python -m PyInstaller --clean --noconfirm SachDichPro.spec 2>&1 | Out-File $logFile -Append -Encoding utf8
 if ($LASTEXITCODE -ne 0) {

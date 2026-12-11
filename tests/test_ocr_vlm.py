@@ -928,23 +928,13 @@ check("H khong bao gio hien do tin cay 100% gia: chu thay giu nguyen conf goc",
 import subprocess  # noqa: E402
 import zipfile  # noqa: E402
 
-FL = os.path.join(ROOT, "scripts", "fetch_llama_server.py")
-bad_zip = os.path.join(TMP, "bad.zip")
-with zipfile.ZipFile(bad_zip, "w") as z:
-    z.writestr("llama-server.exe", b"not the pinned file")
-dest_bad = os.path.join(TMP, "llama_bad")
-r = subprocess.run([sys.executable, FL, "--zip", bad_zip, "--dest", dest_bad], capture_output=True, text=True)
-check("I ZIP llama sai SHA-256 -> exit 1, KHONG tao thu muc llama", r.returncode == 1 and not os.path.exists(dest_bad),
-      r.stderr.strip()[-120:])
-r = subprocess.run([sys.executable, FL, "--verify", "--dest", os.path.join(TMP, "khong_co")], capture_output=True)
-check("I --verify thu muc thieu -> exit 1", r.returncode == 1)
+# 1.6.8.3 DON (user 11:19 giao quyen, DON_MENU_CAIDAT.md): "Ky nhat" + llama-server BO khoi goi cai.
 spec = open(os.path.join(ROOT, "SachDichPro.spec"), encoding="utf-8").read()
-check("I spec gom llama/ vao _internal/llama", "_llama_datas" in spec and '"llama")' in spec
-      and "+ _llama_datas" in spec)
-notices = open(os.path.join(ROOT, "THIRD_PARTY_NOTICES.md"), encoding="utf-8").read()
-check("I THIRD_PARTY_NOTICES: llama.cpp MIT + LLVM OpenMP + 2 mo hinh Apache-2.0",
-      all(x in notices for x in ("llama.cpp", "b12722", "LLVM OpenMP", "LightOnOCR-3 1B", "PaddleOCR-VL 1.6",
-                                 ocr_vlm.MODELS["lighton1b"]["hf_commit"], ocr_vlm.MODELS["paddle"]["hf_commit"])))
+check("I 1.6.8.3: spec KHONG gom llama/ (llama-server bo khoi goi)", "_llama_datas = []" in spec
+      and 'os.listdir("llama")' not in spec)
+check("I 1.6.8.3: scripts/fetch_llama_server.py + vcrt_bundle.py + ci_ocr_vlm_smoke.py da bo",
+      not any(os.path.exists(os.path.join(ROOT, "scripts", _n))
+              for _n in ("fetch_llama_server.py", "vcrt_bundle.py", "ci_ocr_vlm_smoke.py")))
 ocr_vlm.end_job()
 a0 = ocr_vlm.job_active()
 ocr_vlm.begin_job(None)

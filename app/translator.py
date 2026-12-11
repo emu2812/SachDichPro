@@ -984,6 +984,9 @@ def _looks_like_names(text):
         lower, med = _common_med_vocab()
         if lower and all(w in lower for w in long_ws) and any(w in med for w in long_ws):
             return False
+        # 1.6.8.3 M3: KHONG doi luat ten rieng (thu doi -> 'JOHN SMITH' / 'MARY P. JONES' thanh tu thuong vi tu dien
+        # Tesseract eng co ca ten: hoi quy test_fix44 T5 / test_final_s4 G5d tren PC). Ban Google tra y nguyen duoc chap
+        # nhan nhu cu; lop PDF (_same_block_has_word, src auto -> tu dien Viet + Anh) TO VANG 'giu goc' cho chu co tu that.
     return True
 
 
@@ -1163,6 +1166,8 @@ _PROVIDER_LABEL = {"google": "Google", "libretranslate": "LibreTranslate", "argo
 def _offline_engine_text(used=None, tried=None):
     """fix45 final S1 (R2 realpc2 (a)): nhan doc duoc cho lop offline KEM engine
     that: "Dịch offline (VinAI)" / "Dịch offline (đã thử VinAI, M2M100)"."""
+    if not used and not tried:
+        return "Dịch offline"  # 1.6.8.3: khong import offline_mt chi de lay nhan (mat mang o Chi online)
     from .offline_mt import ENGINE_LABELS
 
     def _nm(lbl):
@@ -3031,7 +3036,33 @@ class Translator:
         if verdict == "online":
             self._offline_announced = False
             return out
+        if verdict == "backup":
+            self._backup_now = True  # 1.6.8.3: mat mang that >= NO_NET_FALLBACK_AFTER_S + user bat du phong
         return None
+
+    def _backup_translate(self, text, src, dst):
+        """1.6.8.3 du phong mat mang (user 11:20/11:21): 1 LUOT dich offline don gian (khong thu lai vi chat luong, khong
+        dich nguoc, khong cuu tung cau). Ban dich danh dau offline (lop tren TO VANG + Can soat + ghi cho Google dich
+        lai). Bo dich offline chi duoc NAP o day - lan dau that su mat mang du lau."""
+        hint = getattr(self, "_offline_hint", None) or (None, None, None, None)
+        terms = hint[2] if len(hint) > 2 else None
+        try:
+            from . import offline_mt
+
+            out = offline_mt.translate(text, src, dst, terms=terms, allow_download=False, single_pass=True,
+                                       backup=True)
+        except Exception as e:  # noqa: BLE001
+            log_event("WARNING", "E-NET-03", f"Du phong offline khong dich duoc doan: {type(e).__name__}: {e}"[:300], {})
+            raise AllProvidersBlocked(
+                "Mất mạng - bản dịch offline dự phòng không dùng được cho đoạn này: giữ nguyên bản gốc (tô vàng)",
+                blocked=["google"],
+            ) from e
+        if not out or not str(out).strip():
+            raise AllProvidersBlocked("Mất mạng - bản dịch offline dự phòng trống: giữ nguyên bản gốc", blocked=["google"])
+        self.last_provider = "argos"
+        self.stats["backup_offline"] = self.stats.get("backup_offline", 0) + 1
+        self._mark_offline()
+        return out
 
     def _online_only_raw(self, text, src, dst):
         """1 lan thu CHI dich vu online (bo offline), thu that ca dich vu dang
@@ -3277,6 +3308,14 @@ class Translator:
                 decided = self._online_decision(chain, text, src, dst, errors)
                 if decided is not None:
                     return decided
+            if provider == "argos" and offline_disabled(self.settings):
+                # 1.6.8.3 R6 (user 2026-12-11 10:08 "chỉ google dịch là mỗi google dịch thôi", 10:12 "đừng có gọi thử"):
+                # "argos" o cuoi chuoi Chi online CHI la moc cho cong cho Google (N3) o tren - KHONG BAO GIO goi bo dich
+                # offline (truoc day: goi -> raise "Chế độ chỉ dịch online" + log WARNING + nghi 0,5 s moi doan).
+                if getattr(self, "_backup_now", False):
+                    self._backup_now = False
+                    return self._backup_translate(text, src, dst)
+                break
             if provider == "google":
                 # Google da duoc goi that trong dot nay -> cooldown sau do la
                 # MOI (khong phai tu lan chay truoc): khong thu lai qua phien
@@ -3284,6 +3323,14 @@ class Translator:
                 self._google_session_probe_used = True
             try:
                 out = self._call_provider(provider, text, src, dst)
+                if provider != "argos":
+                    self._net_fail_exc = False
+                    try:
+                        from . import engine_plan as _ep
+
+                        _ep.NET.ok()  # 1.6.8.3: Google tra loi -> co mang (dang cho / du phong -> "network_back")
+                    except Exception:  # noqa: BLE001
+                        pass
                 # Loai ky tu dieu khien khoi ban dich truoc khi ghi
                 # (A-18): ky tu dieu khien lam hong file EPUB/PDF.
                 out = strip_control_chars(out)
@@ -3400,6 +3447,13 @@ class Translator:
                 raise  # FIXT: het tran request them - khong phai loi dich vu
             except Exception as e:  # noqa
                 code, _reason = classify_exception(e)
+                if provider != "argos":
+                    try:
+                        from . import engine_plan as _ep
+
+                        self._net_fail_exc = _ep.is_no_network(e)  # 1.6.8.3: chi loi KHONG CO MANG that
+                    except Exception:  # noqa: BLE001
+                        self._net_fail_exc = False
                 if provider != "argos" and (
                     isinstance(e, SegmentRejectedError) or str(code).startswith(("E-TR", "E-NUM", "E-PLACE"))
                 ):
@@ -3628,7 +3682,8 @@ class Translator:
             # ve) loai; offline tat (chi online) -> KHONG phai "Tất cả nhà cung cấp miễn phí đều lỗi" (cau
             # do lam nguoi dung tuong mat mang / Google hong). Bao DUNG: doan giu goc + to vang, ly do kiem tra.
             log_event("WARNING", "E-TR-05", "Google đã trả lời nhưng bản dịch không qua kiểm tra (số / thuật ngữ) "
-                      "- giữ nguyên bản gốc đoạn này và tô vàng", {"providers": ",".join(active)})
+                      "- giữ nguyên bản gốc đoạn này và tô vàng",
+                      {"providers": ",".join(active)})
             _exc = AllProvidersBlocked(
                 "Google đã trả lời nhưng bản dịch không qua kiểm tra (số / thuật ngữ): "
                 + " | ".join(self._user_errors(errors)),
@@ -3759,6 +3814,8 @@ class Translator:
         chua URL) - chi ma loi + ly do ngan."""
         results = []
         order = ["google", "argos"]  # UIC: LibreTranslate da an
+        if offline_disabled(self.settings):
+            order = ["google"]  # 1.6.8.3 R6: Chi online -> khong do bo dich offline
         for provider in order:
             item = {
                 "provider": provider,
@@ -4200,10 +4257,14 @@ class Translator:
         _mode0 = config.translate_mode_of(self.settings)
         # 1.6.8.2 §10b: ghi GOC cua doan cho bo nho tu choi offline (bien the cong thuc
         # noi dong cua cung khoi khong gui bo offline lan nua).
-        from . import offline_mt as _om_scope
-
-        with _om_scope.origin_scope(para):
+        if offline_disabled(self.settings):
+            # 1.6.8.3 R6: Chi online -> khong import / mo pham vi bo dich offline
             out = self._translate_paragraph_out(para, src, dst, glossary, specialty)
+        else:
+            from . import offline_mt as _om_scope
+
+            with _om_scope.origin_scope(para):
+                out = self._translate_paragraph_out(para, src, dst, glossary, specialty)
         if (
             isinstance(out, str)
             and getattr(self, "last_was_offline", False)
@@ -4429,6 +4490,11 @@ class Translator:
                     "Bản dịch bị loại vì số không khớp bản gốc - chuyển sang dịch vụ kế tiếp",
                     {"provider": bad},
                 )
+            if not [p for p in self._provider_chain() if p not in (bad, "argos")] and offline_disabled(self.settings):
+                # 1.6.8.3 R6 (user 10:12 "đừng có gọi thử", PC 2026-12-11 18:34 o02: sau E-PLACE-01 cua Google lai thu
+                # chuoi con lai = chi moc "argos" -> log 'Tất cả nhà cung cấp miễn phí đều lỗi | providers=argos'):
+                # khong con dich vu nao khac -> giu loi kiem tra goc (doan giu goc + vang), khong thu ai nua.
+                raise bad_exc from None
             self._exclude_providers = {bad}
             self._offline_hint = (text, pre_gloss, terms, slots)
             try:

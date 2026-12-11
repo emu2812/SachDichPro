@@ -16,7 +16,7 @@ import re
 import sys
 
 APP_NAME = "SachDich Pro"
-VERSION = "1.6.8.2"
+VERSION = "1.6.8.3"
 
 
 # ---------------------------------------------------------------- duong dan
@@ -453,6 +453,8 @@ DEFAULT_SETTINGS = {
     # mang, mat mang -> bo doc trong may + bao, co mang lai -> doc lai bang Lens), "machine" (Chi may / offline).
     # Khoa phan chieu "ocr_lens" = (ocr_reader != "machine") cho code cu.
     "ocr_reader": "lens_only",
+    # 1.6.8.3 (user 11:17-11:21): du phong offline CHI khi mat mang that >= 120 s; mac dinh TAT ("thuc su toi khong muon dung no")
+    "offline_fallback_on_no_network": False,
     # 1.6.8: huong dan lan dau (chi cai MOI; nguoi nang cap co file cai dat cu -> coi nhu da xem)
     "first_run_guide_done": False,
     # 1.6.8: bieu tuong khay he thong (Windows); thu nho xuong khay mac dinh TAT

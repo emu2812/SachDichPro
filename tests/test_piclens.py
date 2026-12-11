@@ -217,13 +217,15 @@ FAKE.by_size[(W, H)] = {"detailed_blocks": [], "image_size": [W, H]}
 le = lines_of(PNG_A, "vi", ON)
 check("E1 Lens tra rong tren anh: khong tinh la loi (khong tam ngung Lens)", OL._STATE["fails"] == 0 and
       OL._STATE["paused_until"] == 0.0, dict(OL._STATE))
-check("E2 Lens khong doc chu nao -> dong chu that GIU GOC (keep_orig) + VANG",
-      le and all(L.get("doubt") is True and L.get("keep_orig") for L in le), [(L["text"], L.get("doubt"), L.get("keep_orig")) for L in le])
+# 1.6.8.3 (user 2026-12-11 10:08 "chi len la moi len doc"): Chi Lens KHONG chay bo doc may -> Lens tra rong thi app
+# KHONG co dong chu nao (khong tu doan dong bang Tesseract); hinh giu nguyen nhu goc (gioi han Lens da neu).
+check("E2 Chi Lens, Lens khong doc chu nao -> KHONG co dong do may doc (0 dong, khong Tesseract)",
+      le == [], [(L["text"], L.get("doubt"), L.get("keep_orig")) for L in le])
 check("E3 khong co thong bao 'Lens loi' cho anh tra rong",
       not getattr(PX, "lens_stats", lambda: {"fb": {"x": 1}})()["fb"])
 _dw = PX.drain_warnings() if hasattr(PX, "drain_warnings") else []
-check("E4 co 1 thong bao 'Lens khong doc duoc dong chu - giu goc + vang' (khong im lang)",
-      sum("không đọc được" in w and "TÔ VÀNG" in w for w in _dw) == 1, _dw)
+check("E4 khong co thong bao nhac 'bo doc trong may' o Chi Lens (thong bao dung su that)",
+      not any("bộ đọc trong máy" in w for w in _dw), _dw)
 fresh()
 FAKE.by_size[(W, H)] = {"detailed_blocks": [], "image_size": [W, H]}
 SEEN.clear()
@@ -231,9 +233,8 @@ try:
     nbE, infoE = PX.redraw(PNG_A, tl, None, dst="en", src="vi", settings=ON)
 except TypeError:
     nbE, infoE = PX.redraw(PNG_A, tl, None, dst="en")
-check("E5 redraw: dong Lens khong doc KHONG duoc dich bang chu may, giu goc + o vang",
-      not SEEN and isinstance(infoE, dict) and infoE.get("kept_lines", 0) >= 1 and infoE.get("lines", 0) == 0,
-      (SEEN, infoE if not isinstance(infoE, dict) else {k: infoE.get(k) for k in ("lines", "kept_lines", "yellow")}))
+check("E5 redraw Chi Lens, Lens rong: KHONG dich bang chu may, hinh KHONG ve lai (giu nguyen goc)",
+      not SEEN and nbE is None, (SEEN, infoE if not isinstance(infoE, dict) else {k: infoE.get(k) for k in ("lines", "kept_lines", "yellow")}))
 
 # ================================================================ F/G/H: duong Word that
 import docx  # noqa: E402

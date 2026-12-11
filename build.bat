@@ -179,15 +179,6 @@ if errorlevel 1 (
   echo       Da co goi dich offline Anh-Viet.
 )
 
-echo       Tai llama-server (llama.cpp b12722, cho muc OCR Ky nhat, doi chieu SHA-256)...
-python scripts\fetch_llama_server.py >> "%LOGFILE%" 2>&1
-if errorlevel 1 (
-  echo       [CANH BAO] Chua tai duoc llama-server (xem build.log).
-  echo       EXE van dong goi; muc OCR Ky nhat se tu lui ve Chuan va bao nguoi dung.
-) else (
-  echo       Da co llama-server.
-)
-
 echo [5/8] Dong goi EXE (co the mat 2-5 phut, dung tat cua so)...
 python -m PyInstaller --clean --noconfirm SachDichPro.spec >> "%LOGFILE%" 2>&1
 if errorlevel 1 (

@@ -378,6 +378,19 @@ class OnlinePolicy:
             pass
         return True
 
+    def _net_step(self):
+        """1.6.8.3: lan thu Google vua roi loi KHONG CO MANG that (translator._net_fail_exc) -> engine_plan.NET.fail
+        -> ('retry', giay) | ('backup', 0). Loi khac -> mang khong duoc xac nhan mat (dem lai) -> None."""
+        try:
+            from . import engine_plan
+
+            if getattr(self.tr, "_net_fail_exc", False):
+                return engine_plan.NET.fail(self.tr.settings or {})
+            engine_plan.NET.other_fail()
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
     def classify(self, errors):
         joined = " | ".join(str(e) for e in (errors or ())).lower()
         if getattr(self.tr, "verification_deferred", False) or "xác minh" in joined or "xac minh" in joined:
@@ -488,6 +501,12 @@ class OnlinePolicy:
             )
         if self.effective() == "offline":
             return self._offline_verdict(probe)
+        # 1.6.8.3 (user 11:20/11:21): mat mang THAT -> lich 5-10-20-40-60 s; du phong offline chi khi user bat
+        # offline_fallback_on_no_network VA mat mang lien tuc >= engine_plan.NO_NET_FALLBACK_AFTER_S. CAPTCHA / 429 /
+        # bi chan -> lich cu (cho, khong offline).
+        nv = self._net_step()
+        if nv is not None and nv[0] == "backup":
+            return "backup", None
         reason = self.classify(errors)
         self.waits += 1
         self.waiting = True
@@ -495,12 +514,12 @@ class OnlinePolicy:
         self._choice_event.clear()
         blocked_at_start = set(self._blocked_online())
         sched_at = self.now()  # HARDEN G6: gio luc hen (dong ho lui -> thu ngay)
-        retry_at = sched_at + self.next_probe_gap()
+        retry_at = sched_at + (nv[1] if nv is not None else self.next_probe_gap())
         self.retry_at = retry_at
         log_event(
             "WARNING",
             "E-NET-03",
-            "Dịch vụ online tạm không dùng được - chờ Google, không tự chuyển offline",
+            "Dịch vụ online tạm không dùng được - chờ Google rồi tự dịch tiếp",
             {"reason": reason, "policy": self.effective()},
         )
         self._emit_status("waiting", reason, retry_at)
@@ -559,6 +578,11 @@ class OnlinePolicy:
                     except Exception as e:  # noqa
                         out = None
                         reason = self.classify([str(e)])
+                    nv = None
+                    if not out:
+                        nv = self._net_step()
+                        if nv is not None and nv[0] == "backup":
+                            return "backup", None
                     if out:
                         self._emit_status("resumed")
                         self.reset_outage()
@@ -566,7 +590,7 @@ class OnlinePolicy:
                         return "online", out
                     blocked_at_start = set(self._blocked_online())
                     sched_at = self.now()
-                    retry_at = sched_at + self.next_probe_gap()
+                    retry_at = sched_at + (nv[1] if nv is not None else self.next_probe_gap())
                     self.retry_at = retry_at
                     self.wait_reason = reason
                     self._emit_status("waiting", reason, retry_at)

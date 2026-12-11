@@ -108,7 +108,7 @@ def ocr_lines(rgb):
 PIC_MIN_LENS_PX = 16  # anh nho hon (bieu tuong, gach dau dong) khong gui Lens
 _MEMO = {}
 _MEMO_MAX = 256
-_WARN = {"fb": {}, "diff": [0, 0, 0], "pics": 0, "pending": 0, "lens_pics": 0, "missed": [0, 0]}
+_WARN = {"fb": {}, "diff": [0, 0, 0], "rule": [0, 0], "pics": 0, "pending": 0, "lens_pics": 0, "missed": [0, 0]}
 _FLAG_KEYS = ("crosscheck", "flag_lens", "ink_gap", "flag_noguess", "tone_ctx", "tone_medical", "tone_suggest")
 
 
@@ -194,6 +194,10 @@ def drain_warnings():
     n, l, k = _WARN["diff"]
     if k:
         out.append(wmsg("pc_pic_lens_diff", k=k, n=n, l=l))
+    nr, kr = _WARN.get("rule") or [0, 0]
+    if kr:
+        out.append(wmsg("pc_pic_lens_rule", k=kr, n=nr))
+    _WARN["rule"] = [0, 0]
     if _WARN["pending"]:
         out.append(wmsg("pc_pic_lens_pending", k=_WARN["pending"]))
     nm, km = _WARN.get("missed") or [0, 0]
@@ -210,7 +214,7 @@ def drain_warnings():
 
 def lens_stats():
     """So lieu cho bo do (khong xoa): {'fb': {why: so anh}, 'diff': [cho khac, dong chi Lens, so anh]}."""
-    return {"fb": dict(_WARN["fb"]), "diff": list(_WARN["diff"]), "pending": int(_WARN["pending"]),
+    return {"fb": dict(_WARN["fb"]), "diff": list(_WARN["diff"]), "rule": list(_WARN.get("rule") or [0, 0]), "pending": int(_WARN["pending"]),
             "lens_pics": int(_WARN["lens_pics"]), "missed": list(_WARN.get("missed") or [0, 0])}
 
 
@@ -232,6 +236,131 @@ def _old_match(bb, old):
     return (best >= 0.3), (bmin if best >= 0.3 else None)
 
 
+def _grow_to_ink(ink, bb):
+    """1.6.8.3 R3 (PHEP DIEM ANH): khung dong Lens -> no ra phu NET MUC LIEN KE (dau thanh / chan chu / chu cuoi Lens cat
+    hut). Truoc day khung lay tu Tesseract; khung Lens hep hon muc -> xoa sot net -> 'khong_xoa_duoc_net_chu' (bong ma).
+    No tung cot/hang ke canh khi con muc trong dai cua khung, toi da 0.6 x cao (ngang) / 0.35 x cao (doc); gap khoang
+    trong > max(2, 0.2 x cao) px thi dung (khong nuot chu / net ve ben canh)."""
+    H, W = ink.shape
+    x0, y0, x1, y1 = (int(round(v)) for v in bb)
+    x0, y0, x1, y1 = max(0, x0), max(0, y0), min(W, x1), min(H, y1)
+    if x1 - x0 < 2 or y1 - y0 < 2:
+        return bb
+    h = y1 - y0
+    gapmax = max(2, int(0.2 * h))
+
+    def grow(edge, step, limit, strip):
+        last, gap, e = edge, 0, edge
+        for _ in range(limit):
+            e += step
+            if not (0 <= e < (W if strip == "x" else H)):
+                break
+            has = bool(ink[y0:y1, e].any()) if strip == "x" else bool(ink[e, x0:x1].any())
+            if has:
+                last, gap = e, 0
+            else:
+                gap += 1
+                if gap > gapmax:
+                    break
+        return last
+
+    hx, vy = max(2, int(0.6 * h)), max(2, int(0.35 * h))
+    nx0 = grow(x0, -1, hx, "x")
+    nx1 = grow(x1 - 1, 1, hx, "x") + 1
+    x0, x1 = nx0, nx1
+    ny0 = grow(y0, -1, vy, "y")
+    ny1 = grow(y1 - 1, 1, vy, "y") + 1
+    return [float(x0), float(ny0), float(x1), float(ny1)]
+
+
+def _lens_only_lines(rgb, src, st, dig):
+    """1.6.8.3 R3 (user 2026-12-11 10:08 "chỉ len là mỗi len đọc thôi chứ"): chu trong anh o che do Chi Lens = DUNG dong
+    Lens (ocr_lens.merge_layout, picture=True). KHONG Tesseract (khong ocr_tesseract / ocr_lines / bo phieu / lop sua may).
+    Vang: luat tren chu Lens (ky hieu, am tiet tieng Viet) + Q90 flag_standard. Lens khong doc duoc anh -> nem
+    LensPictureFailed (redraw -> 'loi:LensPictureFailed' -> lop tren giu anh goc + TO VANG + bao). Doi che do khi cho ->
+    None (lop goi doc theo che do moi). Anh qua nho (< PIC_MIN_LENS_PX) -> [] (khong gui, nhu truoc: bieu tuong)."""
+    from . import ocr_lens
+    from . import ocr_engine as OE
+
+    if min(rgb.size) < PIC_MIN_LENS_PX:
+        return []
+    res = {"blocks": [], "text": "", "low_conf_words": [], "low_sticky": [], "warnings": [], "failed_regions": [],
+           "_lens_layout": True}
+    try:
+        with ocr_lens.image_key(dig):
+            res = ocr_lens.apply_lens(rgb, res, src, st, picture=True)
+    except ocr_lens.LensModeChanged:
+        return None
+    lz = res.get("lens") or {}
+    _WARN["pics"] += 1
+    _bk = res.get("ocr_by") == "offline_backup" and (res.get("offline_backup") or {}).get("ok")
+    if _bk:
+        # 1.6.8.3 du phong mat mang: 1 luot Tesseract, moi chu da TO VANG (offline_backup) -> van ve ban dich (vang);
+        # dem 'pending' de Lens doc lai khi co mang; KHONG nho vao _MEMO (xem duoi)
+        _WARN["pending"] += 1
+        res["_no_memo"] = True
+    elif lz.get("kept_page") or res.get("lens_pending") or not lz.get("used"):
+        w = str(lz.get("why") or "error")
+        _WARN["fb"][w] = _WARN["fb"].get(w, 0) + 1
+        raise ocr_lens.LensPictureFailed(w)
+    _WARN["lens_pics"] += 1
+    n = int(lz.get("flagged", 0) or 0)
+    if n and lz.get("layout"):  # 1.6.8.3: Chi Lens - vang do LUAT tren chu Lens (khong co bo doc may)
+        _WARN.setdefault("rule", [0, 0])
+        _WARN["rule"][0] += n
+        _WARN["rule"][1] += 1
+    elif n:
+        _WARN["diff"][0] += n
+        _WARN["diff"][1] += int(lz.get("lens_only_lines", 0) or 0)
+        _WARN["diff"][2] += 1
+    fl = src if src and src != "auto" else "auto"
+    extra = []
+    try:
+        from . import ocr_vlm
+
+        extra = list(ocr_vlm.flag_standard(res["blocks"], fl) or [])
+        if fl == "auto":
+            extra += list(OE._strict_script_flags(res["blocks"]) or [])
+    except Exception as e:  # noqa: BLE001
+        try:
+            from .silent_log import note
+
+            note("picture_text._lens_only_lines.q90", e)
+        except Exception:  # noqa: BLE001
+            pass
+    low_set = set(list(res.get("low_conf_words") or []) + extra)
+    out = []
+    try:
+        import numpy as np
+
+        _ink = _bg_and_ink(np.asarray(rgb.convert("RGB")).astype(int))[1]
+    except Exception:  # noqa: BLE001
+        _ink = None
+    for b in res.get("blocks") or []:
+        ws = [w for w in (b.get("words") or []) if str(w.get("text") or "").strip()]
+        bb = b.get("bbox")
+        if not ws or not bb:
+            continue
+        txt = OE.join_ocr_words([str(w["text"]) for w in ws])
+        if sum(ch.isalpha() for ch in txt) < 2:
+            continue
+        bbf = [float(v) for v in bb]
+        if _ink is not None:
+            bbf = _grow_to_ink(_ink, bbf)
+        L = {"text": txt, "bbox": bbf, "words": [(str(w["text"]), _conf(w)) for w in ws],
+             "wd": ws, "lens": True, "lens_only": True, "old_min_conf": None, "lens_bbox": [float(v) for v in bb]}
+        dw, whole = _line_doubt_words(L, low_set, src)
+        L["doubt_words"] = dw
+        L["doubt"] = bool(dw or whole)
+        if _bk:
+            L["doubt"], L["offline_backup"] = True, True
+        out.append(L)
+    out.sort(key=lambda L: (L["bbox"][1], L["bbox"][0]))
+    if _bk and out:
+        out[0]["_no_memo"] = True
+    return out
+
+
 def ocr_lines_checked(rgb, src="auto", settings=None):
     """PICLENS: dong chu tren anh RGB, doc NHU TRANG SCAN (xem tren). Tra [{'text','bbox'(px anh),'words':[(w,conf)],
     'wd':[dict tu], 'doubt', 'doubt_words', 'lens'}]. Moi loi lop phu -> giu ket qua lop truoc (fail soft); loi
@@ -246,7 +375,7 @@ def ocr_lines_checked(rgb, src="auto", settings=None):
     try:
         ok_lens, _why = ocr_lens.lens_allowed(st)
     except Exception:  # noqa: BLE001
-        ok_lens = False
+        ok_lens, _why = False, "error"
     dig = hashlib.sha1(rgb.tobytes() + repr(rgb.size).encode()).hexdigest()
     try:
         from . import config as _cfg
@@ -254,9 +383,30 @@ def ocr_lines_checked(rgb, src="auto", settings=None):
         _mode = _cfg.ocr_reader_of(st)
     except Exception:  # noqa: BLE001
         _mode = "machine"
+    if not ok_lens and _mode != "machine" and str(_why) not in ("test_off", "off"):
+        # 1.6.8.3 (user 11:13): Lens tam khong duoc phep (cai dat khong doc duoc...) -> KHONG doc bang Tesseract
+        raise ocr_lens.LensPictureFailed(str(_why or "mode"))
     mkey = (dig, str(src or "auto"), bool(ok_lens), _mode)
     if mkey in _MEMO:
         return copy.deepcopy(_MEMO[mkey])
+    if ok_lens and _mode == "lens_only":
+        out = _lens_only_lines(rgb, src, st, dig)
+        if out is not None and out and out[0].get("_no_memo"):
+            return out  # 1.6.8.3: ket qua du phong mat mang khong nho (co mang -> Lens doc lai)
+        if out is not None:
+            if len(_MEMO) >= _MEMO_MAX:
+                _MEMO.pop(next(iter(_MEMO)))
+            _MEMO[mkey] = copy.deepcopy(out)
+            return out
+        # out None = user doi che do trong luc cho Lens -> doc theo che do MOI (duong duoi)
+        try:
+            _mode = _cfg.ocr_reader_of(st)
+            ok_lens = bool(ocr_lens.lens_allowed(st)[0])
+        except Exception:  # noqa: BLE001
+            _mode, ok_lens = "machine", False
+        if _mode != "machine":
+            # 1.6.8.3 (user 11:13): khong bao gio roi xuong bo doc may khi chua chon Chi may TUONG MINH
+            raise ocr_lens.LensPictureFailed("mode")
     lang = _pic_tess_lang(src)
     binary, _rep, gray = imageprep.preprocess(rgb, {"ocr_deskew": False, "ocr_upscale": True, "ocr_script": "latin"},
                                               return_gray=True)
@@ -375,7 +525,11 @@ def ocr_lines_checked(rgb, src="auto", settings=None):
                 _WARN["missed"][0] += nm
                 _WARN["missed"][1] += 1
             n = int(lz.get("flagged", 0) or 0)
-            if n:
+            if n and lz.get("layout"):  # 1.6.8.3: vang do luat tren chu Lens, khong phai bo doc may
+                _WARN.setdefault("rule", [0, 0])
+                _WARN["rule"][0] += n
+                _WARN["rule"][1] += 1
+            elif n:
                 _WARN["diff"][0] += n
                 _WARN["diff"][1] += int(lz.get("lens_only_lines", 0) or 0)
                 _WARN["diff"][2] += 1

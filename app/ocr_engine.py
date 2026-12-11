@@ -323,7 +323,7 @@ def scale_ocr_result(res, sx, sy):
     return res
 
 
-def available_engines(tesseract_cmd=None, deep=None):
+def available_engines(tesseract_cmd=None, deep=None, settings=None):
     """Liet ke engine that su san dung tren may.
 
     PERF: ``deep`` None (mac dinh) = goi tu luong chinh giao dien (thong tin
@@ -333,6 +333,8 @@ def available_engines(tesseract_cmd=None, deep=None):
     if deep is None:
         deep = threading.current_thread() is not threading.main_thread()
     out = []
+    if settings is not None and not _offline_ocr_allowed(settings):
+        return out  # 1.6.8.3: Chi Lens -> khong do Tesseract / RapidOCR (khong goi thu)
     if pytesseract is not None:
         try:
             if tesseract_cmd:
@@ -345,12 +347,16 @@ def available_engines(tesseract_cmd=None, deep=None):
         import easyocr  # noqa
 
         out.append("easyocr")
+    except ModuleNotFoundError:
+        pass  # 1.6.8.3 R8: goi tuy chon KHONG cai (ban phat hanh khong kem) = binh thuong, khong phai loi (E-INT-02 moi lan mo app)
     except Exception as _sd_e:
         _sd_note("ocr_engine.available_engines", _sd_e)
     try:
         import paddleocr  # noqa
 
         out.append("paddleocr")
+    except ModuleNotFoundError:
+        pass  # 1.6.8.3 R8: goi tuy chon KHONG cai (ban phat hanh khong kem) = binh thuong, khong phai loi (E-INT-02 moi lan mo app)
     except Exception as _sd_e:
         _sd_note("ocr_engine.available_engines", _sd_e)
     if rapidocr_available() if deep else rapidocr_available(deep=False):
@@ -3551,13 +3557,28 @@ def rapidocr_available(deep=True):
     return bool(ok) and rapidocr_models_dir() is not None
 
 
-def prewarm_async(src_lang=None, delay=2.0):
+def _offline_ocr_allowed(settings=None):
+    """1.6.8.3 (user 2026-12-11 11:13 "OCR len và google dịch đã là tốt nhất rồi nên đừng để cái offline làm ảnh hưởng"):
+    bo doc may (Tesseract / RapidOCR) chi duoc khoi dong / nap / do khi che do OCR CAN no (Chi may / Tu dong).
+    Chi Lens -> False. settings None -> doc cai dat da luu (khong doc duoc -> True: khong chan Chi may)."""
+    try:
+        from . import engine_plan
+
+        s = settings if settings is not None else config.load_settings()
+        return bool(engine_plan.plan(s)["needs_tesseract"]) or engine_plan.NET.in_backup()
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def prewarm_async(src_lang=None, delay=2.0, settings=None):
     """Khoi dong am o luong nen (PERF): import san RapidOCR khi nguon la
     ja/zh/ko (hoac tu nhan dien) de lan bam Dich dau tien khong phai cho
     ~2,5 s import. CHI import thu vien (+46 MB), KHONG nap mo hinh (mo hinh
     nap o trang dau, giai phong khi ranh - perf_policy.release_idle_models).
     Khong bao gio nem loi; tra ve Thread hoac None."""
     try:
+        if not _offline_ocr_allowed(settings):
+            return None  # 1.6.8.3: Chi Lens -> KHONG khoi dong am bo doc may (RapidOCR)
         code = canon_lang(src_lang) if src_lang else "auto"
         if code != "auto" and script_of(code) != "cjk":
             return None
@@ -6674,8 +6695,11 @@ def _memo_key(img, src_lang, settings, tesseract_cmd):
             lens_ok = bool(_ol.lens_allowed(settings)[0])
         except Exception:  # noqa: BLE001
             lens_ok = None
-        return (pk, tuple(img.size), str(src_lang), opt, _eff_tess(tesseract_cmd), lens_ok,
-                str(config.ocr_reader_of(settings)))
+        _rd = str(config.ocr_reader_of(settings))
+        # 1.6.8.3 X1: Chi Lens khong dung Tesseract -> duong Tesseract KHONG nam trong khoa (pha dich / pha xuat / Word
+        # cung dot truyen duong Tesseract khac nhau -> truoc day khoa lech -> OCR lai ca trang)
+        _tk = "" if (_rd == "lens_only" and lens_ok) else _eff_tess(tesseract_cmd)
+        return (pk, tuple(img.size), str(src_lang), opt, _tk, lens_ok, _rd)
     except Exception:  # noqa: BLE001
         return None
 
@@ -6735,6 +6759,115 @@ def ocr_page(img, src_lang, settings, tesseract_cmd=None, progress=None):
     return res
 
 
+def _lens_only_active(settings):
+    """1.6.8.3 R1: True khi che do OCR = Chi Lens VA Lens duoc phep gui (khong Chi offline / cai dat doc duoc)."""
+    try:
+        if config.ocr_reader_of(settings) != "lens_only":
+            return False
+        from . import ocr_lens
+
+        return bool(ocr_lens.lens_allowed(settings)[0])
+    except Exception as e:  # noqa: BLE001
+        _sd_note("ocr_engine._lens_only_active", e)
+        return False
+
+
+def _lens_cols(img, settings):
+    """Cot van ban bang PHEP DIEM ANH (khong Tesseract): xam -> khu nen -> Otsu -> detect_columns + _merge_false_splits
+    (cung ham duong may). Toa do anh goc. Loi -> 1 cot."""
+    try:
+        if not (settings or {}).get("ocr_two_column", True):
+            return [(0, img.size[0])], 0.0
+        binary, _rep = preprocess(img, {"ocr_upscale": False, "ocr_deskew": False, "ocr_denoise": False})
+        sx = img.size[0] / max(1, binary.size[0])
+        cols = detect_columns(binary)
+        cols = _merge_false_splits(cols, binary)
+        cols = [(round(a * sx), round(b * sx)) for a, b in cols] or [(0, img.size[0])]
+        try:
+            import numpy as _np
+
+            ink = float((_np.asarray(binary.convert("L")) < 128).mean())
+        except Exception:  # noqa: BLE001
+            ink = 0.0
+        return cols, ink
+    except Exception as e:  # noqa: BLE001
+        _sd_note("ocr_engine._lens_cols", e)
+        return [(0, img.size[0])], 0.0
+
+
+def _ocr_page_lens(img, src_lang, settings):
+    """1.6.8.3 R1/R2 (user 2026-12-11 10:08 "chỉ len là mỗi len đọc thôi chứ"; 10:12 "việc ai thì người đó làm"):
+    trang scan o che do Chi Lens. KHONG mot luot Tesseract nao (khong available_engines / OSD / detect_ocr_lang / 4 view /
+    bo phieu / doc lai hang / o bang / muc ngoai dong). Chi phep diem anh (cot) + 1 lan Lens (ocr_lens.apply_lens ->
+    merge_layout). Lens khong doc duoc -> giu anh goc ca trang + vang (lens_keep_page), khong chu may. User doi che do
+    trong luc cho -> LensModeChanged (lop goi doc lai theo che do moi)."""
+    from . import ocr_lens
+
+    t0 = _now()
+    cols, ink = _lens_cols(img, settings)
+    res = {"text": "", "blocks": [], "avg_conf": 0.0, "engine": "lens", "engines_used": ["lens"], "columns": len(cols),
+           "low_conf_words": [], "prep": {"steps": [], "angle": 0.0, "scale": 1.0, "threshold": None}, "warnings": [],
+           "tess_lang": tess_lang_for(src_lang), "ocr_lang_detected": None, "noise_lines": 0, "noise_words": 0,
+           "low_sticky": [], "failed_regions": [], "page_numbers": [], "_lens_layout": True, "_lens_cols": cols,
+           "budget_hit": 0, "degraded_layers": 0, "layer_error": None}
+    t_cols = round(_now() - t0, 2)
+    try:
+        res = ocr_lens.apply_lens(img, res, src_lang, settings)
+    except ocr_lens.LensModeChanged:
+        raise
+    except Exception as e:  # noqa: BLE001 - loi bat ngo: giu anh goc ca trang + vang (khong chu may)
+        if type(e).__name__ == "LensWaitStopped":
+            raise
+        _log_event("WARNING", "E-OCR-LENS", f"Chi Lens: lop Lens loi bat ngo ({type(e).__name__}: {e}) - giu anh goc + vang",
+                   {"layer": "ocr_lens"})
+        res = ocr_lens.lens_keep_page(res, "error", img.size)
+        res["degraded_layers"] = 1
+        res["layer_error"] = f"ocr_lens: {e}"
+    for k in ("_lens_layout", "_lens_cols", "_lens_script"):
+        res.pop(k, None)
+    if src_lang == "auto" and res.get("text"):
+        try:
+            from .translator import detect_language
+
+            _d = detect_language(res["text"])
+            if _d:
+                res["ocr_lang_detected"] = _d
+        except Exception as e:  # noqa: BLE001
+            _sd_note("ocr_engine._ocr_page_lens.lang", e)
+    ll = res.setdefault("lens_layout", {})
+    ll["ink_ratio"] = round(ink, 4)
+    ll["seconds_cols"] = t_cols
+    ll["seconds_total"] = round(_now() - t0, 1)
+    return res
+
+
+def _ocr_page_lens_finish(res, src_lang):
+    """1.6.8.3 R1: cac lop CHI TO VANG tren chu Lens (Q90 ocr_vlm.flag_standard + luat he chu khi 'Tu nhan dien') - cung
+    luat nhu cuoi _ocr_page_core. Khong Ky nhat (second_read) - trang Lens doc giu DUNG chu Lens."""
+    try:
+        from . import ocr_vlm
+
+        _fl = src_lang
+        if src_lang == "auto":
+            _det = res.get("ocr_lang_detected")
+            _det = canon_lang(_det) if isinstance(_det, str) and _det else None
+            if _det and _det != "auto":
+                _fl = _det
+        extra = list(ocr_vlm.flag_standard(res.get("blocks") or [], _fl) or [])
+        if _fl == "auto":
+            extra.extend(x for x in _strict_script_flags(res.get("blocks") or []) if x not in extra)
+        if extra:
+            low = list(res.get("low_conf_words") or [])
+            low.extend(x for x in extra if x not in low)
+            res["low_conf_words"] = low
+        res["ocr_read_mode"] = "standard"
+    except Exception as e:  # noqa: BLE001
+        _log_event("WARNING", "E-OCR-02", f"Lop ocr_vlm loi, giu ket qua Chuan: {e}", {"layer": "ocr_vlm"})
+        res["degraded_layers"] = int(res.get("degraded_layers", 0) or 0) + 1
+        res["layer_error"] = res.get("layer_error") or f"ocr_vlm: {e}"
+    return res
+
+
 def _ocr_page_core(img, src_lang, settings, tesseract_cmd=None, progress=None):
     """OCR 1 trang (xem _ocr_page_impl). fix44: them "degraded_layers" (so
     lan lop nang cao bi loi), "layer_error" (loi dau tien) va "tess_lang"
@@ -6755,6 +6888,26 @@ def _ocr_page_core(img, src_lang, settings, tesseract_cmd=None, progress=None):
     except (TypeError, ValueError):
         _bud = OCR_PAGE_BUDGET_S
     _t0 = _now()
+    if _lens_only_active(settings):
+        # 1.6.8.3 R1: Chi Lens -> duong thuan Lens (khong Tesseract). Doi che do trong luc cho -> duong cu ben duoi.
+        try:
+            from . import ocr_lens as _olm
+
+            return _ocr_page_lens_finish(_ocr_page_lens(img, src_lang, settings), src_lang)
+        except _olm.LensModeChanged as _mc:
+            log_event("INFO", "OCR-LENS-LAYOUT", f"Doi che do OCR trong luc cho Lens ({_mc}) - doc trang theo che do moi")
+    if not _offline_ocr_allowed(settings) and os.environ.get("SACHDICH_TEST_NO_LENS") != "1":
+        # 1.6.8.3 (user 11:13): khong chon Chi may TUONG MINH -> KHONG BAO GIO roi xuong Tesseract (vd. cai dat khong
+        # doc duoc / Lens tam khong duoc phep): giu anh goc ca trang + vang.
+        from . import ocr_lens as _olm
+
+        _why = "unknown_mode"
+        try:
+            _why = _olm.lens_allowed(settings)[1] or "mode"
+        except Exception:  # noqa: BLE001
+            pass
+        r0 = {"blocks": [], "text": "", "low_conf_words": [], "low_sticky": [], "warnings": [], "failed_regions": []}
+        return _olm.lens_keep_page(r0, _why, img.size)
     _OCR_DEADLINE.t = _t0 + max(1.0, _bud)
     _OCR_DEADLINE.hit = 0
     try:

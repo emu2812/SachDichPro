@@ -97,19 +97,10 @@ _lm = os.path.join("layout_models", "doclayout_yolo_docstructbench_imgsz1024.onn
 if os.path.isfile(_lm):
     _layout_datas.append((_lm, "layout_models"))
 
-# OCRV (v1.6.7): llama-server (llama.cpp b12722, MIT) cho muc OCR "Ky nhat"
-# (app/ocr_vlm.py tim _internal/llama/llama-server.exe). Phai co san truoc khi
-# build: python scripts/fetch_llama_server.py (ghim SHA-256 ZIP + tung file, ghi
-# vao llama/ - KHONG commit). Gom nhu DATA (khong qua phan tich DLL cua
-# PyInstaller) de giu nguyen cau truc thu muc canh llama-server.exe - ggml tu
-# nap ggml-cpu-*.dll tu chinh thu muc nay. Thieu -> exe van build, muc Ky nhat
-# lui ve Chuan + bao nguoi dung (ma 'no_exe'); buoc CI "llama-server" se FAIL nen
-# khong phat hanh ban thieu.
+# 1.6.8.3 DON (user 2026-12-11 11:19 giao quyen; DON_MENU_CAIDAT.md): muc OCR "Ky nhat" (llama-server + mo hinh doc
+# lai) BO -> KHONG gom llama/ vao goi nua (ke ca khi thu muc llama/ con tren runner: buoc tai cu chua go khoi workflow
+# thi van khong vao goi). Thieu thu muc llama/ -> build van chay binh thuong.
 _llama_datas = []
-if os.path.isdir("llama"):
-    for _f in sorted(os.listdir("llama")):
-        if os.path.isfile(os.path.join("llama", _f)):
-            _llama_datas.append((os.path.join("llama", _f), "llama"))
 
 
 try:

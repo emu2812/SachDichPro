@@ -193,6 +193,11 @@ TEMPLATES = {
         "en": 'This page was read with Google Lens: {f} word(s) MARKED IN YELLOW because the built-in reader read it differently (word, number, dose, Greek letter) - the words are kept exactly as Google Lens read them; compare with the original image',
         "fr": 'Cette page a été lue avec Google Lens : {f} mot(s) MARQUÉ(S) EN JAUNE car le lecteur intégré l’a lu différemment (mot, nombre, dose, lettre grecque) - les mots restent tels que Google Lens les a lus ; comparez avec l’image d’origine',
     },
+    "ocr_lens_rule": {
+        "vi": 'Trang này đọc bằng Google Lens: {f} chữ TÔ VÀNG vì chữ Google Lens trả về có dấu hiệu nghi (ký hiệu lạ, không thành âm tiết tiếng Việt, hoặc dòng chữ xoay) - chữ giữ nguyên như Google Lens đọc, bạn đối chiếu với ảnh gốc',
+        "en": 'This page was read with Google Lens: {f} word(s) MARKED IN YELLOW because the text Google Lens returned looks doubtful (odd symbol, not a valid Vietnamese syllable, or rotated line) - the words are kept exactly as Google Lens read them; compare with the original image',
+        "fr": 'Cette page a été lue avec Google Lens : {f} mot(s) MARQUÉ(S) EN JAUNE car le texte renvoyé par Google Lens paraît douteux (symbole inhabituel, syllabe vietnamienne invalide ou ligne pivotée) - les mots restent tels que Google Lens les a lus ; comparez avec l’image d’origine',
+    },
     "ocr_lens_missed": {
         "vi": '{n} dòng trên trang Google Lens không đọc được chữ nào - giữ nguyên ảnh gốc ở đó và TÔ VÀNG để bạn kiểm tra',
         "en": '{n} line(s) on the page Google Lens could not read at all - the original image is kept there and MARKED IN YELLOW for you to check',
@@ -1744,6 +1749,11 @@ TEMPLATES.update({
         "vi": "Chữ trong ảnh đọc bằng Google Lens: {n} chữ trong {k} ảnh được TÔ VÀNG vì bộ đọc trong máy đọc khác (chữ, số, liều, chữ Hy Lạp) - chữ giữ nguyên như Google Lens đọc, bạn đối chiếu với ảnh gốc",
         "en": "Text in pictures was read with Google Lens: {n} word(s) in {k} picture(s) are MARKED IN YELLOW because the built-in reader read it differently (word, number, dose, Greek letter) - the words are kept exactly as Google Lens read them; compare with the original picture",
         "fr": "Le texte des images a été lu avec Google Lens : {n} mot(s) dans {k} image(s) sont MARQUÉS EN JAUNE car le lecteur intégré l’a lu différemment (mot, nombre, dose, lettre grecque) - les mots restent tels que Google Lens les a lus ; comparez avec l’image d’origine",
+    },
+    "pc_pic_lens_rule": {
+        "vi": "Chữ trong ảnh đọc bằng Google Lens: {n} chữ trong {k} ảnh được TÔ VÀNG vì chữ Google Lens trả về có dấu hiệu nghi (ký hiệu lạ, không thành âm tiết tiếng Việt, hoặc dòng chữ xoay) - chữ giữ nguyên như Google Lens đọc, bạn đối chiếu với ảnh gốc",
+        "en": "Text in pictures was read with Google Lens: {n} word(s) in {k} picture(s) are MARKED IN YELLOW because the text Google Lens returned looks doubtful (odd symbol, not a valid Vietnamese syllable, or rotated line) - the words are kept exactly as Google Lens read them; compare with the original picture",
+        "fr": "Le texte des images a été lu avec Google Lens : {n} mot(s) dans {k} image(s) sont MARQUÉS EN JAUNE car le texte renvoyé par Google Lens paraît douteux (symbole inhabituel, syllabe vietnamienne invalide ou ligne pivotée) - les mots restent tels que Google Lens les a lus ; comparez avec l’image d’origine",
     },
     "pc_pic_lens_missed": {
         "vi": "Chữ trong ảnh đọc bằng Google Lens: {n} dòng chữ trong {k} ảnh Google Lens không đọc được - giữ nguyên chữ gốc trong ảnh và TÔ VÀNG để bạn kiểm tra (không dịch)",

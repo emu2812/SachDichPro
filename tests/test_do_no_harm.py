@@ -700,7 +700,18 @@ def h1_pixel_fine_hit():
     dclean = fitz.open()
     dclean.insert_pdf(sd)
     fb = P._dnh_blocks_hit(rep, 0, [err], {}, pages=(sp, dclean[0]))
-    check("H1 khong khoi nao co pixel doi -> giu cach cu (khong bo sot loi)", len(fb) == 4, fb)
+    # 1.6.8.3 (phan loai 1 lan, khong vong lap): khong co pixel nao doi ngoai khung chu -> khong quy loi cho khoi nao
+    check("H1 khong pixel nao doi (ngoai khung chu) -> 0 khoi bi giu goc (1.6.8.3)", len(fb) == 0, fb)
+    # hong THAT: hinh bi phu trang o cho KHONG co chu nao, khong khoi nao co pixel doi trong khung -> cach cu (cham khung bao)
+    dw = fitz.open()
+    dw.insert_pdf(sd)
+    dw[0].draw_rect(fitz.Rect(420, 360, 520, 660), color=(1, 1, 1), fill=(1, 1, 1))
+    errw = {"code": "E-IMAGE-DAMAGED", "page": 1, "rects": [(250, 355, 520, 675)]}
+    fw = P._dnh_blocks_hit(rep, 0, [errw], {}, pages=(sp, dw[0]))
+    check("H1 hinh bi phu trang ngoai moi khung chu -> van giu goc cac khoi cham vung (khong bo sot hong that)",
+          len(fw) == 4, fw)
+    check("H1 trang scan: pixel doi ngoai moi don vi = nhieu render -> 0 khoi",
+          len(P._dnh_blocks_hit(rep, 0, [errw], {}, pages=(sp, dw[0]), scan=True)) == 0)
 
 
 def h2_ocr_failed_region():

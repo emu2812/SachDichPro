@@ -616,7 +616,8 @@ def save_struct(report, out_path, opts=None):
     p = os.path.join(d, os.path.splitext(os.path.basename(out_path or "out"))[0] + ".sdstruct.json")
     tmp = p + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"version": 1, "source": "SachDich Pro 1.6.8 translate_pdf_layout", "pages": pages}, f,
+        json.dump({"version": 1, "source": "SachDich Pro 1.6.8 translate_pdf_layout", "pages": pages,
+                   "src_pdf": report.get("_src_pdf")}, f,
                   ensure_ascii=False, indent=0)
     os.replace(tmp, p)
     return p
@@ -650,6 +651,9 @@ def _caps_line(src):
     return len(letters) >= 10 and sum(1 for c in letters if c.isupper()) >= 0.8 * len(letters)
 
 
+SCAN_FULLPAGE_FIG_FILL = 0.25  # 1.6.8.3 M1: vung >= 97 % trang co >= 25 % diem muc = anh tran le
+
+
 def _scan_figures(img, units_pt, page_w, page_h, tables_pt):
     """Vung HINH tren anh scan: muc (xam < 140) con lai sau khi xoa khung cac don vi chu (+ dem) -> noi net
     (gian 9 px) -> thanh phan lien thong. Giu vung >= 1.5% trang, canh >= 40 pt, khong trung bang (>= 50%).
@@ -661,10 +665,24 @@ def _scan_figures(img, units_pt, page_w, page_h, tables_pt):
     H, W = g.shape
     sx, sy = W / float(page_w), H / float(page_h)
     ink = (g < 140).astype(np.uint8)
+    # 1.6.8.3 M1 (AUDIT 1: Word Roitt mat anh bia + bang tieu de): anh MAU / NHAT (bang mau xanh nhat, anh bia) co xam
+    # > 140 -> truoc day khong la "muc" -> mat. Them: diem anh KHAC MAU GIAY (mau trung vi vien 2 % trang) > 60 (tong 3
+    # kenh) cung la vung hinh. Chi la phep diem anh.
+    try:
+        a = np.asarray(img.convert("RGB")).astype(np.int16)
+        bw = max(2, int(0.02 * min(H, W)))
+        border = np.concatenate([a[:bw].reshape(-1, 3), a[-bw:].reshape(-1, 3), a[:, :bw].reshape(-1, 3),
+                                 a[:, -bw:].reshape(-1, 3)])
+        paper = np.median(border, axis=0)
+        if paper.sum() >= 3 * 170:  # vien la giay sang (anh tran le: vien = anh -> chi dung muc xam nhu cu)
+            ink |= (np.abs(a - paper).sum(axis=2) > 60).astype(np.uint8)
+    except Exception:  # noqa: BLE001
+        pass
     pad = max(2, int(round(1.5 * sx)))
     for r in units_pt:
         x0, y0, x1, y1 = int(r[0] * sx) - pad, int(r[1] * sy) - pad, int(r[2] * sx) + pad, int(r[3] * sy) + pad
         ink[max(0, y0):max(0, y1), max(0, x0):max(0, x1)] = 0
+    ink0 = ink.copy()
     k = max(3, int(round(3 * sx)) | 1)
     ink = cv2.dilate(ink, np.ones((k, k), np.uint8))
     n, _lab, st, _c = cv2.connectedComponentsWithStats(ink, connectivity=8)
@@ -675,7 +693,10 @@ def _scan_figures(img, units_pt, page_w, page_h, tables_pt):
         if (b[2] - b[0]) * (b[3] - b[1]) < 0.015 * page_w * page_h or min(b[2] - b[0], b[3] - b[1]) < 40:
             continue
         if (b[2] - b[0]) >= 0.97 * page_w and (b[3] - b[1]) >= 0.97 * page_h:
-            continue  # vien / bong mep trang scan
+            # 1.6.8.3 M1: vien / bong mep scan = khung MONG (it diem muc trong vung); anh bia tran le = DAY muc -> giu
+            fill = float(ink0[y:y + h, x:x + w].mean()) if w and h else 0.0
+            if fill < SCAN_FULLPAGE_FIG_FILL:
+                continue  # vien / bong mep trang scan
         if any(_ov(b, t) >= 0.5 * _area(b) for t in tables_pt):
             continue
         out.append(b)

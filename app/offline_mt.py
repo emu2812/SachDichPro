@@ -1827,7 +1827,7 @@ def _note_tried(lbl):
         t.append(lbl)
 
 
-def translate(text, src, dst, terms=None, allow_download=True):
+def translate(text, src, dst, terms=None, allow_download=True, single_pass=False, backup=False):
     """Dich OFFLINE + CONG KIEM TRA CUOI (app/offline_quality.validate).
 
     Lan 1: dich binh thuong. Ban dich co loi (so/don vi/ma/rac/he chu...)
@@ -1838,8 +1838,13 @@ def translate(text, src, dst, terms=None, allow_download=True):
     reset_last_engine()
     from . import config as _cfg  # G3a: guard "Chỉ dịch online" (phong thu)
 
-    if _cfg.offline_disabled():
+    if _cfg.offline_disabled() and not backup:
         raise OfflineDisabledError("Chế độ chỉ dịch online: không dịch offline")
+    if single_pass:
+        # 1.6.8.3 du phong mat mang (user 11:20 "offline này làm đơn giản thôi"): 1 duong, 1 lan dich, kiem so/don vi
+        # (khong dich nguoc, khong che chat roi dich lai, khong cuu tung cau). Khong dat -> OfflineQualityError
+        # (doan giu goc + vang o lop tren).
+        return _translate_checked(text, src, dst, terms, False, modes=(_QA_MODES[0],), roundtrip=False, single=True)
     key = _refusal_key(text, src, dst, terms, allow_download)
     hit = _refusal_get(key)
     if hit is None:
@@ -2229,7 +2234,7 @@ def back_translate(out, src, dst, fwd_hops=None):
 
 
 def _translate_checked(
-    text, src, dst, terms, allow_download, modes=None, plans=None, roundtrip=True
+    text, src, dst, terms, allow_download, modes=None, plans=None, roundtrip=True, single=False
 ):
     from . import offline_quality
 
@@ -2242,6 +2247,7 @@ def _translate_checked(
         check_terms = {str(k).lower(): v for k, v in check_terms.items() if k and v}
     last_out, last_probs, unavail = None, [], []
     seen = set()
+    _tried_one = False
     verdicts = {}  # §19: cau goc -> (da dat o >=1 lan dich doan?, van de lan gan nhat)
     for plan in plans or _plans(src, dst):
         if isinstance(plan, tuple):
@@ -2267,6 +2273,9 @@ def _translate_checked(
             )
         kw = {"hops": hops} if hops is not None else {}
         lbl = _engine_label(hops, src, dst)
+        if single and _tried_one:
+            break  # 1.6.8.3 du phong: chi 1 duong dich
+        _tried_one = True
         _note_tried(lbl)
         for mode in modes or (_M2M_MODES if uses_m2m else _QA_MODES):
             strict, scaled, raw = (tuple(mode) + (False,))[:3]

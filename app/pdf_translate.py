@@ -3086,13 +3086,21 @@ def _same_block_has_word(text, src):
     except Exception:  # noqa: BLE001
         return False
     sl = str(src or "").lower()
+    both = False
+    if sl in ("", "auto"):
+        # 1.6.8.3 M3 (AUDIT 3, 2pdf "CLINICAL IMMUNOLOGY" / "SEVENTH EDITION" giu goc KHONG vang): src "auto" (mac dinh
+        # that cua app) -> truoc day khong nap tu dien nao -> chu IN HOA khong bao gio la "tu that" -> khong vang.
+        # Trang tron ngon ngu (bia 2pdf: dong dau tieng Viet, con lai tieng Anh) -> ngon ngu nhan dien cua trang khong
+        # du: tra CA tu dien Viet va Anh (tu co trong 1 trong 2 = tu that -> giu goc phai vang).
+        sl = str(_C2_SRC_HINT[0] or "").lower()
+        both = True
     vi_words = en_lower = en_cap = None
-    if sl.startswith("vi"):
+    if sl.startswith("vi") or both:
         try:
             from .vi_lexicon import VI_WORDS as vi_words
         except Exception:  # noqa: BLE001
             vi_words = None
-    elif sl.startswith("en"):
+    if sl.startswith("en") or both:
         try:
             from .en_lexicon import EN_CAP_ONLY as en_cap
             from .en_lexicon import EN_LOWER as en_lower
@@ -5435,9 +5443,7 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
                 wb = f"Trang {pno + 1}: {_block_ref(pno, ib)}"
                 n0 = len(report.get("_flag_where") or [])
                 # 1.6.8.2 §10c: ca 2 nua da bi bo offline tu choi -> ca cau khong gui bo offline lan nua
-                from . import offline_mt as _om_p
-
-                with _om_p.pair_scope([A["text"], B["text"]]):
+                with _offline_scope(translator, "pair_scope", [A["text"], B["text"]]):
                     trans = _translate_one(translator, send, src, dst, glossary, specialty, report, wa)
                 if not trans or not trans.strip():
                     return None
@@ -5636,9 +5642,7 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
                 else:
                     # 1.6.8.2 §10b: bien the o giu cho cua khoi - chu thuong da bi bo offline tu
                     # choi trong phien -> bo offline KHONG chay lai (Google van nhan binh thuong).
-                    from . import offline_mt as _om_v
-
-                    with _om_v.variant_scope(b["text"]):
+                    with _offline_scope(translator, "variant_scope", b["text"]):
                         _tph = _translate_one(
                             translator, _at[0], src, dst, glossary, specialty, report,
                             f"Trang {pno + 1}: {bref}",
@@ -7327,6 +7331,12 @@ def _scan_showthrough(page, img, report, pno, sx, sy):
             f"đã tô vàng, cần xem lại")
 
 
+# 1.6.8.3 (user 21:41, vi du "Lens re-reads of regions already read"): Lens DA doc ca trang; doc lai vung sot = cung
+# may doc doc lai (do PC: G5 6 vung 20 s -> 1 chu 'Phát do'; Roitt bia 8 vung 28 s -> 1 chu 'A') - vung sot VAN to
+# vang + Can soat nhu cu, chi bo phan chu Lens doc lai trong ghi chu. Bat lai = 1 hang so.
+LEFTOVER_LENS_REREAD = False
+
+
 def _scan_leftover_ink(page, img, blocks, opts, report, pno, sx, sy):
     """V168-NEXT-6 (G-10, gop y AI #2): kiem MUC CON SOT sau khi ve trang scan (khong phu thuoc trinh doc).
     'frag' (manh dau thanh / chan chu cua dong DA xoa nam ngoai vung xoa, vd 'ẩ' tren \"Diagnosis:\") -> xoa not
@@ -7379,12 +7389,19 @@ def _scan_leftover_ink(page, img, blocks, opts, report, pno, sx, sy):
             # L-A (V168-NEXT-8b): Lens doc lai RIENG vung sot (cat + le) - doc duoc thi ghi chu Lens doc vao ghi chu,
             # van GIU net chu goc + TO VANG (khong doan, khong doi trang); khong doc duoc -> 'khong doc duoc' nhu cu.
             _rr = None
-            if nrr < _REREAD_MAX:
+            if LEFTOVER_LENS_REREAD and nrr < _REREAD_MAX:
                 try:
                     from .ocr_lens import reread_region
 
                     nrr += 1
-                    _rr = reread_region(img, (x0, y0, x1, y1), opts.get("src_lang") or "auto", opts)
+                    # 1.6.8.3 (do PC roitt p1: 40 lan Lens doc lai = 140 s, cung 8 vung x 5 lan dung lai): cung anh + cung
+                    # vung -> Lens tra cung chu -> hoi 1 LAN / vung / trang, cac lan dung lai dung lai ket qua.
+                    _rrc = report.setdefault("_reread_cache", {})
+                    _rk = f"{pno}:{id(img)}:{round(x0)},{round(y0)},{round(x1)},{round(y1)}"
+                    if _rk in _rrc:
+                        _rr = _rrc[_rk]
+                    else:
+                        _rr = _rrc[_rk] = reread_region(img, (x0, y0, x1, y1), opts.get("src_lang") or "auto", opts)
                 except Exception:  # noqa: BLE001
                     _rr = None
             _rb = (rpt.x0 - 1, rpt.y0 - 1, rpt.x1 + 1, rpt.y1 + 1)
@@ -7395,7 +7412,8 @@ def _scan_leftover_ink(page, img, blocks, opts, report, pno, sx, sy):
             _lo = {"page": pno + 1, "bbox_pt": [round(v, 1) for v in rpt]}
             if _rr:
                 _lo["lens_reread"] = _rr
-            report.setdefault("leftover_ink", []).append(_lo)
+            if _lo not in report.setdefault("leftover_ink", []):  # 1.6.8.3: dung lai trang khong nhan doi danh sach
+                report["leftover_ink"].append(_lo)
             ntx += 1
     if nfr:
         report["leftover_frag_cleaned"] = report.get("leftover_frag_cleaned", 0) + nfr
@@ -8659,8 +8677,10 @@ def _layout_prose_groups(blocks, groups, translator, src, dst, glossary, special
         # fix45 S2b (do that interior_300: than bai 9.97 pt, goc 8.64 pt = 1.15x):
         # hop OCR co dem + nghieng trang -> 0.95 x hop lon hon chu goc. Tran co =
         # CO CHU GOC uoc tu muc that cua cac dong (trung vi), khong qua 0.95 x hop.
+        _src_med = None
         if img is not None:
             _src = sorted(_src_line_pt(blocks[i], img, sy, rules) for i in g)
+            _src_med = _src[len(_src) // 2] if _src else None
             # fix45 S5 (do that syn_twocol: goc 10.5 pt, ra 9.12 pt = 0.868; cung loi o
             # real_book_scan300 0.912, syn_table/formula/figure 0.89): hop RapidOCR SAT
             # muc (dinh chu cao -> chan chu xuong ~ 0.94 em) -> 0.95 x hop = 0.9 em lam
@@ -8681,7 +8701,8 @@ def _layout_prose_groups(blocks, groups, translator, src, dst, glossary, special
                 _cell_keep("E-FIT-01")
             continue
         plans.append({"g": g, "tr": tr, "size": size, "s_max": s_max, "fit": fit, "r_px": r_px, "geo": geo,
-                      "font": font, "size0": size})
+                      "font": font, "size0": size, "src_pt": _src_med,
+                      "cell": all(blocks[i].get("_cell_group") for i in g)})
     # fix45 p3b (do that h6 medical_p: doan 2 = 7.55pt, cac doan khac 9.8pt):
     # CUNG CO CHU GOC -> CUNG CO CHU DICH. Gom cac doan co co goc chenh
     # <= 12% thanh 1 nhom co; ca nhom dung co NHO NHAT ma moi doan vua (doan
@@ -8692,6 +8713,11 @@ def _layout_prose_groups(blocks, groups, translator, src, dst, glossary, special
         buckets = []
         for k in order:
             for bk in buckets:
+                # 1.6.8.3 (PC G5 p4 2026-12-11: hop dong Lens cao hon hop Tesseract -> nhan 2 dong TRONG HINH / o bang
+                # co s_max ~10 pt roi vao CUNG nhom co voi than bai, co rieng 8.58 cua nhan keo ca than bai xuong 8.58
+                # trong khi 1 doan khac giu 13 pt): CUNG VAI TRO moi chung nhom co - o bang/nhan o rieng, van xuoi rieng.
+                if plans[k]["cell"] != plans[bk[0]]["cell"]:
+                    continue
                 if plans[k]["s_max"] >= 0.88 * plans[bk[0]]["s_max"]:
                     bk.append(k)
                     break
@@ -8730,9 +8756,28 @@ def _layout_prose_groups(blocks, groups, translator, src, dst, glossary, special
             if _acc * 2 >= _tot:
                 _body = _s
                 break
+        # 1.6.8.3: co CHU GOC do tu MUC (src_pt) cua cac doan than bai -> doan >= 2 dong co muc goc CUNG co (<= +12%)
+        # cung la than bai du s_max uoc tu hop lon hon (hop Lens cao hon chu that: PC G5 p4 doan cuoi 13 pt / than 10.7).
+        _bsrc = sorted(p["src_pt"] for p in plans if len(p["g"]) >= 2 and not p["cell"] and p.get("src_pt")
+                       and _body and abs(p["size"] - _body) < 0.01)
+        _bsrc = _bsrc[len(_bsrc) // 2] if _bsrc else None
+
+        # BUOC DONG (tam -> tam) cua doan = thuoc do co chu on dinh hon muc 2 dong (PC G5 p4: than bai buoc 55 px, doan
+        # cuoi 57 px nhung muc do 13 pt vs 11 pt) -> doan van xuoi cung buoc dong than bai (+-10%) = cung co than bai.
+        def _pitch_of(g):
+            cy = sorted((float(blocks[i]["bbox"][1]) + float(blocks[i]["bbox"][3])) / 2 for i in g)
+            d = sorted(b - a for a, b in zip(cy, cy[1:]) if b - a > 0)
+            return d[len(d) // 2] if d else None
+
+        _bp = sorted(x for x in (_pitch_of(p["g"]) for p in plans if len(p["g"]) >= 2 and not p["cell"]
+                                 and _body and abs(p["size"] - _body) < 0.01) if x)
+        _bp = _bp[len(_bp) // 2] if _bp else None
         if _body:
             for p in plans:
-                if len(p["g"]) >= 2 and _body < p["size"] <= 1.18 * _body:
+                _pp = _pitch_of(p["g"]) if (_bp and not p["cell"]) else None
+                _same_ink = bool((_bsrc and p.get("src_pt") and not p["cell"] and p["src_pt"] <= 1.12 * _bsrc)
+                                 or (_pp and 0.9 * _bp <= _pp <= 1.1 * _bp))
+                if len(p["g"]) >= 2 and _body < p["size"] and (p["size"] <= 1.18 * _body or _same_ink):
                     _f = _fit_prose(p["font"], p["tr"], p["geo"], _body)
                     if _f is not None:
                         p["size"], p["fit"] = _body, _f
@@ -8761,7 +8806,8 @@ def _layout_prose_groups(blocks, groups, translator, src, dst, glossary, special
         # fix45 S5: chan doan co chu doan (tran goc / tu vua rieng / co chung nhom)
         report.setdefault("prose_plan", []).append(
             {"page": pno + 1, "lines": len(g), "s_max": round(p["s_max"], 2), "own": round(p["size0"], 2),
-             "final": round(size, 2), "extra": len(extra or [])})
+             "final": round(size, 2), "extra": len(extra or []),
+             "src_pt": round(p["src_pt"], 2) if p.get("src_pt") else None, "cell": p.get("cell")})
         if len(g) >= 2 and all(by is None for by in bases):
             # FIXEYE-5 (nhom 9, G5 p3: 2 dong dich de nhau): baseline tung dong uoc RIENG (do tu muc / dinh
             # hop + ascender) - hop OCR tieng Viet cao lech -> 2 dong ke nhau chi cach 7 pt voi chu 12 pt.
@@ -9607,6 +9653,7 @@ def _line_style_features(img, b, sy, rules=None, page_fg=None):
     return f
 
 
+SCAN_BOLD_RUN_WH_REL = 1.1  # 1.6.8.3: kem dieu kien net (run) - wh chi can ro hon than bai
 SCAN_BOLD_RUN_REL = 1.6  # 1.6.8.2 A2: net (px) >= 1.6 x net than bai cung trang (+ wh >= 1.2 x) -> dam
 
 
@@ -9633,7 +9680,10 @@ def _style_decide(feats, body_wh=None, body_run=None):
         if rs:
             wr = sum(f["w"] for f in rs) or 1.0
             run = sum(f["run"] * f["w"] for f in rs) / wr
-            bold = run >= SCAN_BOLD_RUN_REL * float(body_run) and wh >= SCAN_BOLD_REL * float(body_wh)
+            # 1.6.8.3 (PC G2_p3, Lens: tieu de so 4 mat dam): wh 0.0879 vs 1.2 x than bai 0.0733 = 0.0880 - le 0.0001;
+            # khung dong Lens lam than bai wh nhich 1 % la lat ket qua. Net doc la bang chung chinh (8 px vs 4.5 px);
+            # wh chi can ro hon than bai (>= 1.1 x) de khong bat nham dong than bai net day (than bai wh ~1.0 x).
+            bold = run >= SCAN_BOLD_RUN_REL * float(body_run) and wh >= SCAN_BOLD_RUN_WH_REL * float(body_wh)
     return bold, (sl >= SCAN_ITALIC_SLANT and gn >= SCAN_ITALIC_GAIN)
 
 
@@ -9822,6 +9872,47 @@ def _transparent_unchanged(img, patch_png, rect_px, rules=None):
         return patch_png
 
 
+def _progress_detail(progress, done, total, step, i=0, n=0):
+    """1.6.8.3 N4a (giao dien lane A <-> lane B, UNDERSTAND_1683 muc 1): tien do CHI TIET khi xuat.
+    Goi progress(done, total, detail={"step", "i", "n"}); cb cu chi nhan 2 doi so (TypeError) -> progress(done, total).
+    step: "pic" (chu trong hinh i/n tren trang), "ocr" (Lens doc trang), "page" (dung trang), "save" (kiem + ghi file).
+    Ngoai le khac tu cb (LayoutExportCancelled, cong tam dung) NOI LEN - khong nuot. Goi o ranh gioi hinh/trang (khong giu
+    khoa / tai nguyen ngoai)."""
+    try:  # 1.6.8.3: vi tri hien tai cho su kien mat mang (engine_plan.emit: net_paused / net_retry / offline_backup)
+        from . import engine_plan as _ep
+
+        if step == "pic":
+            _ep.set_context(page=int(done) + 1, pages=int(total), picture=int(i), pictures=int(n))
+        elif step in ("ocr", "page"):
+            _ep.set_context(page=int(i or done + 1), pages=int(n or total), picture=None, pictures=None)
+    except Exception:  # noqa: BLE001
+        pass
+    if not progress:
+        return
+    try:
+        progress(done, total, detail={"step": step, "i": int(i), "n": int(n)})
+    except TypeError as e:
+        if "detail" not in str(e) and "argument" not in str(e):
+            raise
+        progress(done, total)
+
+
+def _offline_scope(translator, name, arg):
+    """1.6.8.3 R6 (user 2026-12-11 10:08 "chỉ google dịch là mỗi google dịch thôi"): Chi online -> KHONG import / mo
+    pham vi bo dich offline (offline_mt.pair_scope / variant_scope); che do khac -> nhu cu."""
+    import contextlib
+
+    try:
+        if config.offline_disabled(getattr(translator, "settings", None) or {}):
+            return contextlib.nullcontext()
+        from . import offline_mt as _om
+
+        return getattr(_om, name)(arg)
+    except Exception as e:  # noqa: BLE001
+        log_event("WARNING", "E-INT-02", f"offline scope {name}: {type(e).__name__}: {e}")
+        return contextlib.nullcontext()
+
+
 def _ocr_failed_rects_pt(opts, sx, sy, page_w=None, page_h=None, margin=2.0):
     """FIXP-FIN: vung OCR hong (bbox pixel anh) -> khung pt tren trang (+ le an toan). Loi -> []."""
     out = []
@@ -9881,6 +9972,144 @@ def _scan_figure_kept_translations(blocks, outcome, translator, src, dst, glossa
             out[k] = [f"{st} → {tr}"]
         report["figure_labels_note_tr"] = report.get("figure_labels_note_tr", 0) + 1
     return out
+
+
+SCAN_ROT90_TOL = 12.0  # do: dong Lens lech <= 12 do so voi doc dung (+-90) -> viet xoay 90
+
+
+def _scan_rot90(b):
+    """1.6.8.3: dong Lens doc dung (angle ~ -90 = chu chay tu duoi len; ~ +90 = tu tren xuong) va khung cao > 1,5 rong
+    -> goc xoay cho insert_textbox (90 / 270); khong -> 0."""
+    try:
+        a = float(b.get("lens_angle") or 0.0)
+        x0, y0, x1, y1 = b["bbox"][:4]
+        if (y1 - y0) < 1.5 * max(1.0, x1 - x0):
+            return 0
+        if abs(a + 90.0) <= SCAN_ROT90_TOL:
+            return 90
+        if abs(a - 90.0) <= SCAN_ROT90_TOL:
+            return 270
+    except Exception:  # noqa: BLE001
+        return 0
+    return 0
+
+
+def _clean_rot_patch(clean, img, bb, out, rules):
+    """1.6.8.3 (profile PC P6 bia Roitt: xoa net 1 dong chu DOC mat 40 s - lam mo Gauss voi sigma theo CHIEU DAI dong):
+    xoay vung dong 90 do thanh dong NGANG, xoa net bang dung ham cua dong thuong (sigma theo be day chu), xoay lai."""
+    import io
+
+    import numpy as np
+    from PIL import Image as _Im
+
+    W, H = img.size
+    th = max(1.0, min(bb[2] - bb[0], bb[3] - bb[1]))
+    m = int(th * 0.6) + 16
+    L, T = max(0, int(min(bb[0], out[0])) - m), max(0, int(min(bb[1], out[1])) - m)
+    R, B = min(W, int(max(bb[2], out[2])) + m + 1), min(H, int(max(bb[3], out[3])) + m + 1)
+    if R <= L or B <= T:
+        return None
+    sub = img.crop((L, T, R, B))
+    w = R - L
+
+    def _r(q):  # toa do trong sub -> sau khi xoay nguoc chieu kim dong ho 90 do (PIL rotate(90, expand))
+        a0, b0, a1, b1 = q[0] - L, q[1] - T, q[2] - L, q[3] - T
+        return (b0, w - a1, b1, w - a0)
+
+    prot = None
+    if rules is not None:
+        try:
+            prot = np.ascontiguousarray(np.rot90(np.asarray(rules)[T:B, L:R]))
+        except Exception:  # noqa: BLE001
+            prot = None
+    res = clean(sub.rotate(90, expand=True), _r(bb), _r(out), protect=prot)
+    if res is None:
+        return None
+    pim = _Im.open(io.BytesIO(res[0])).rotate(-90, expand=True)
+    buf = io.BytesIO()
+    pim.save(buf, "PNG")
+    return buf.getvalue(), res[1]
+
+
+def _scan_draw_rot90(page, img, b, trans, sx, sy, dst, opts, report, pno, rot):
+    """Viet ban dich XOAY trong dung dai goc cua dong doc dung (trang scan). Xoa net chu goc (inpaint nhu dong thuong),
+    co chu vua dai (be dai dai = chieu dai dong chu). Tra khung pt da xoa/ve hoac None (khong vua -> KHONG xoa gi)."""
+    x0, y0, x1, y1 = [float(v) for v in b["bbox"][:4]]
+    cover = fitz.Rect(x0 * sx - 1, y0 * sy - 1, x1 * sx + 1, y1 * sy + 1) & page.rect
+    if cover.is_empty or cover.width < 4 or cover.height < 8:
+        log_event("INFO", "E-LAY-01", f"Trang {pno + 1}: dong xoay khung qua nho {tuple(round(v) for v in cover)}",
+                  {"page": pno + 1})
+        return None
+    spec = resolve_font(dst, True, False, False)
+    font = make_font(spec)
+    run_len, thick = cover.height, cover.width
+    base = max(6.0, min(72.0, thick * 0.78))
+    # 1 dong chu chay doc: co = min(78 % be day dai, vua chieu dai dai); thu viet nhap (dry-run) la thuoc do cuoi.
+    try:
+        _tl = max(1e-3, font.text_length(trans, fontsize=1.0))
+    except Exception:  # noqa: BLE001
+        _tl = max(1e-3, 0.6 * len(trans))
+    size = min(base, (run_len - 4) / _tl)
+    _lh = None
+    rc = -1.0
+    r = None
+
+    def _rect_for(sz):
+        # chu xoay: be rong o chu (theo chieu chay chu) = chieu cao dai; can giua 2 chieu.
+        # rotate=90: chu chay tu duoi len, "dau dong" (mep tren o chu) ben TRAI -> dem le trai; rotate=270: nguoc lai
+        pad = max(0.0, (thick - sz * 1.2) / 2)
+        return fitz.Rect(cover.x0 + (pad if rot == 90 else 0), cover.y0, cover.x1 - (pad if rot == 270 else 0), cover.y1)
+
+    # 1.6.8.3 (PC P4 bia Roitt: thu nhap tren khung KHAC khung that (+2 pt) -> thu nhap vua, viet that KHONG vua ->
+    # dai goc da xoa ma khong co chu = MAT CHU): thu nhap DUNG khung, DUNG goc xoay, tren trang nhap cung kich thuoc.
+    sdoc = fitz.open()
+    spg = sdoc.new_page(width=page.rect.width, height=page.rect.height)
+    try:
+        while size >= max(4.0, SHRINK_FLOOR * base):
+            _lh = _leading_for(dst, size)
+            for _cand in (_rect_for(size), cover):
+                try:
+                    rc = spg.insert_textbox(_cand, trans, fontsize=size, fontname=spec["fontname"],
+                                            fontfile=spec["fontfile"], align=1, rotate=rot, lineheight=_lh)
+                except Exception:  # noqa: BLE001
+                    rc = -1.0
+                if rc >= 0:
+                    r = _cand
+                    break
+            if rc >= 0:
+                break
+            size *= 0.9
+    finally:
+        sdoc.close()
+    if rc < 0:
+        log_event("INFO", "E-LAY-01", f"Trang {pno + 1}: dong xoay khong vua (dai {run_len:.0f}x{thick:.0f} pt, co cuoi "
+                  f"{size:.1f}): {trans[:40]!r}", {"page": pno + 1})
+        return None
+    _patch = None
+    if opts.get("ocr_inpaint", True):
+        from .ocr_inpaint import clean_line_patch
+
+        _patch = _clean_rot_patch(clean_line_patch, img, (x0, y0, x1, y1),
+                                  (cover.x0 / sx, cover.y0 / sy, cover.x1 / sx, cover.y1 / sy), opts.get("_page_rules"))
+    if _patch is not None:
+        bg = _patch[1]
+        page.insert_image(cover, stream=_transparent_unchanged(
+            img, _patch[0], (cover.x0 / sx, cover.y0 / sy, cover.x1 / sx, cover.y1 / sy), opts.get("_page_rules")),
+            overlay=True)
+        _ipp = report.setdefault("inpainted_by_page", {})
+        _ipp[pno] = _ipp.get(pno, 0) + 1
+        report["inpainted_lines"] = report.get("inpainted_lines", 0) + 1
+    else:
+        bg = _sample_bg_color(img, (x0 - 2, y0 - 2, x1 + 2, y1 + 2))
+        page.draw_rect(cover, color=bg, fill=bg, overlay=True)
+    col = _scan_text_color(img, (x0, y0, x1, y1), bg, report)
+    rc = page.insert_textbox(r, trans, fontsize=size, fontname=spec["fontname"], fontfile=spec["fontfile"], color=col,
+                             align=1, rotate=rot, lineheight=_lh)
+    if rc < 0:  # khong the xay ra (thu nhap dung khung) - van bao, khong im lang
+        log_event("WARNING", "E-LAY-01", f"Trang {pno + 1}: dong xoay viet that khong vua (rc {rc:.1f})", {"page": pno + 1})
+    log_event("INFO", "E-LAY-01", f"Trang {pno + 1}: dong chu xoay {rot} do viet xoay trong dai goc (co {size:.1f})",
+              {"page": pno + 1})
+    return cover
 
 
 def _overlay_ocr_blocks(
@@ -10091,6 +10320,7 @@ def _overlay_ocr_blocks(
     _deferred_text = []  # fix45 p3b: chu doan viet sau cung (tren moi mieng va)
     _deferred_li = []  # FIX-F9b (C1/C2): dong OCR (li) cua tung muc _deferred_text (song song)
     _drawn = {}  # FIX-F9b: li -> [(Rect chu DA VE that, chuoi da ve)] (to vang len chu da ve, kiem bat bien)
+    _cov_of = {}  # 1.6.8.3: li -> [vung da xoa/ve] -> khung "da viet" cua don vi giu goc (chot DNH khoanh dung khoi)
     _trans_of = {}  # FIX-F9b (e): li -> ban dich da dung (so sanh giong goc khong dau)
     _outcome = {}  # fix45 p3c: ket qua tung dong (dem do phu dich theo trang)
     # fix45 S2b: nhom nhan cung hang -> CUNG font + CUNG co (min vua, san 70%)
@@ -10123,6 +10353,22 @@ def _overlay_ocr_blocks(
                 report["skipped_blocks"] += 1
                 report["failure_reasons"]["khong_vua_khung"] += 1
                 _invisible_text(page, b, text, sx, sy)
+                # 1.6.8.3 (steer 20:37: moi khoi giu goc tren bia PHAI vang): dong giu goc -> TO VANG DAM tai cho
+                _kb = b["bbox"]
+                _kdet = None
+                if _dnh_skip[li][1] == li:
+                    # luat chu tren hinh: giu goc + vang + BAN DICH trong ghi chu (1 lan dich / don vi giu goc)
+                    _utxt = " ".join((blocks[_j].get("text") or "").strip() for _j in sorted(_dnh_skip)
+                                     if _dnh_skip[_j][1] == li and (blocks[_j].get("text") or "").strip())
+                    try:
+                        _ktr = _translate_one(translator, _utxt, src, dst, glossary, specialty, report,
+                                              f"Trang {pno + 1}: {sref}")
+                        if _ktr and _ktr.strip() and _ktr.strip() != _utxt:
+                            _kdet = [f"Bản dịch: {_ktr.strip()}"]
+                    except Exception as _e_kt:  # noqa: BLE001 - khong dich duoc -> van vang, khong ghi chu dich
+                        if type(_e_kt).__name__ == "LensWaitStopped":
+                            raise
+                _flag_add(report, pno, (_kb[0] * sx, _kb[1] * sy, _kb[2] * sx, _kb[3] * sy), "kept", detail=_kdet)
                 if _dnh_skip[li][1] == li:
                     from .warn_i18n import wmsg
 
@@ -10247,6 +10493,33 @@ def _overlay_ocr_blocks(
             report["failure_reasons"]["loi_dich"] += 1
         is_fallback = failed
         x0, y0, x1, y1 = b["bbox"]
+        _rot = _scan_rot90(b) if not is_fallback and trans and trans.strip() else 0
+        if _rot:
+            # 1.6.8.3 (bia Roitt PC 2026-12-11: "ESSENTIALS" doc DUNG bi ve NGANG trong hop nen lon de len logo ->
+            # E-IMAGE-DAMAGED -> 14 lan dung lai + giu goc CA TRANG): dong xoay ~90 do -> viet ban dich XOAY trong
+            # DUNG dai goc (1 lan, khong chia doi); khong vua -> giu goc dong do + vang + ban dich trong ghi chu.
+            _rr = _scan_draw_rot90(page, img, b, trans, sx, sy, dst, opts, report, pno, _rot)
+            if _rr is not None:
+                _lo_cov.append(fitz.Rect(_rr))
+                _cov_of.setdefault(li, []).append(fitz.Rect(_rr))
+                _drawn.setdefault(li, []).append((fitz.Rect(_rr), trans))
+                report["translated_blocks"] += 1
+                report["rotated_lines_drawn"] = report.get("rotated_lines_drawn", 0) + 1
+                # vang len dong xoay da ve -> chi KHUNG vang (o vang dac / patch nen se che mat chu xoay vua ve)
+                _rdp = report.setdefault("_rot_drawn", {}).setdefault(pno, [])
+                if tuple(_rr) not in _rdp:
+                    _rdp.append(tuple(_rr))
+                _outcome[li] = "translated"
+                _trans_of[li] = trans
+                continue
+            report["skipped_blocks"] += 1
+            report["failure_reasons"]["khong_vua_khung"] += 1
+            _invisible_text(page, b, text, sx, sy)
+            _flag_add(report, pno, (x0 * sx, y0 * sy, x1 * sx, y1 * sy), "kept", style="hlpic",  # o vang DAC ca dai doc
+                      detail=[f"Bản dịch: {trans.strip()}"])
+            report["warnings"].append(f"Trang {pno + 1} (scan): dòng chữ xoay không viết vừa bản dịch - giữ nguyên "
+                                      f"dòng gốc (tô vàng, bản dịch trong ghi chú): {sref}")
+            continue
         if not is_fallback:
             try:
                 _x1t = _ink_tail_x1(img, (x0, y0, x1, y1), [o.get("bbox") for o in blocks if o is not b])
@@ -10650,6 +10923,7 @@ def _overlay_ocr_blocks(
                 page.draw_rect(_pcover, color=bg, fill=bg, overlay=True)
             _cleaned_rects.append(fitz.Rect(_pcover))
             _lo_cov.append(fitz.Rect(_pcover))  # V168-NEXT-6: vung da xoa (kiem muc con sot)
+            _cov_of.setdefault(li, []).append(fitz.Rect(_pcover))
             _erase_marks(page, img, _dm_left, sx, sy, opts.get("_page_rules"), report, _lo_cov, pno)
             if trans.strip():
                 _asc = float(getattr(_pfont, "ascender", 0.9) or 0.9)
@@ -10866,6 +11140,7 @@ def _overlay_ocr_blocks(
             bg = _sample_bg_color(img, (x0 - 2, y0 - 2, x1 + 2, y1 + 2))
             page.draw_rect(_ec, color=bg, fill=bg, overlay=True)
         _lo_cov.append(fitz.Rect(_ec))  # V168-NEXT-6: vung da xoa (kiem muc con sot)
+        _cov_of.setdefault(li, []).append(fitz.Rect(_ec))
         _erase_marks(page, img, _dm_left, sx, sy, opts.get("_page_rules"), report, _lo_cov, pno)
         _tcol = _scan_text_color(img, (x0, y0, x1, y1), bg, report)  # fix45 final S4
         rc = page.insert_textbox(
@@ -10985,6 +11260,23 @@ def _overlay_ocr_blocks(
     # goc (ten rieng, so) / chi so / vung bao ve (hinh, cong thuc) / GIU TIENG
     # GOC. Trang co dong giu tieng goc (ke ca dong tin cay thap, khong vua
     # khung, thieu glyph) hoac chu trong hinh chua dich = CHUA 100%.
+    # 1.6.8.3: khung "DA VIET" (vung xoa nen + chu da ve) cua tung don vi -> chot DNH khoanh DUNG khoi gay loi theo toa
+    # do (truoc: rect=None -> chi khung OCR -> ban dich tran ra ngoai dong goc khong khoanh duoc -> chia doi toi 14 lan).
+    try:
+        for _pu in _dnh_plan:
+            _ur = None
+            for _i in _pu.get("line_ids") or ():
+                for _r in list(_cov_of.get(_i) or ()) + [d[0] for d in (_drawn.get(_i) or ())]:
+                    _ur = fitz.Rect(_r) if _ur is None else (_ur | fitz.Rect(_r))
+            if _ur is not None and not _ur.is_empty:
+                _pu["rect"] = tuple(_ur)
+            else:
+                # don vi KHONG xoa nen, KHONG ve chu (giu goc tu dau: vung hinh duoc bao ve / dong giu goc) -> giu goc no
+                # khong doi duoc pixel nao -> chot DNH khong quy loi PIXEL cho no (bia Roitt PC P4: logo 'sys' bao ve van
+                # bi quy E-PROTECTED -> 1 lan dung lai ~52 s vo ich, loi van con)
+                _pu["untouched"] = True
+    except Exception as _e_pr:  # noqa: BLE001
+        _silent(None, "_dnh_plan_rect", _e_pr, quiet=False)
     _kept_lines, _prot_lines, _junk_lines = [], [], []
     _cnt = {"translated": 0, "same": 0, "number": 0}
     # FIXEYE F2: chu OCR tin cay thap (cung danh sach to vang o tab Hieu chinh) -> danh dau
@@ -11996,8 +12288,39 @@ def _apply_flag_marks(page, report, pno):
         marks += [(_f, "form", "hl", None) for _f in _frs]
     n = 0
     _pw = None
+    _rot = [fitz.Rect(q) for q in (report.get("_rot_drawn") or {}).get(pno) or ()]
+    # 1.6.8.3 (roitt3 PC: 1 dong giu goc co 3 to vang chong DUNG 1 cho - 'giu goc' DNH + 'muc OCR khong doc' bat vao
+    # cung cac tu): moi cho CHI 1 to vang; ly do thu 2 tro di gop vao ghi chu cua to vang da ve.
+    _drawn_y = []  # [(Rect, annot)]
+
+    def _same_spot(q):
+        q = fitz.Rect(q)
+        qa = max(q.get_area(), 1e-6)
+        for _r0, _a0 in _drawn_y:
+            _i = fitz.Rect(_r0) & q
+            if not _i.is_empty and _i.get_area() >= 0.85 * min(qa, max(_r0.get_area(), 1e-6)):
+                return _a0
+        return None
+
+    def _merge_note(a0, txt):
+        try:
+            _c = str((a0.info or {}).get("content") or "")
+            _t = str(txt or "").replace("SachDich: ", "")
+            if _t and _t not in _c:
+                a0.set_info(title="SachDich Pro", content=(_c + " | " + _t) if _c else txt)
+                a0.update()
+            report["flag_marks_merged"] = int(report.get("flag_marks_merged", 0) or 0) + 1
+        except Exception:  # noqa: BLE001
+            pass
+
     for r, why, style, _k in marks:
         try:
+            if _rot and style not in ("page", "frame"):
+                # 1.6.8.3 (bia Roitt PC: o vang dac tren nen toi che MAT chu xoay da dich): dong xoay da ve -> khung vang
+                _rc = _rect_union(r) if isinstance(r, list) else fitz.Rect(r)
+                _cp = fitz.Point((_rc.x0 + _rc.x1) / 2, (_rc.y0 + _rc.y1) / 2)
+                if any(_cp in (_q + (-2, -2, 2, 2)) for _q in _rot):
+                    style = "frame"
             if style == "hlw":  # V168-NEXT-7 (c): khung TU that (search_for tren trang da ve) - khong noi ra ca dong
                 style = "hl"
             elif style not in ("page", "frame", "hlpic") and why != "kept_sent":  # A5: cau giu goc = khung DUNG cac tu (da tim tren trang ve)
@@ -12009,6 +12332,12 @@ def _apply_flag_marks(page, report, pno):
                 _q = _flag_line_rects(_pw, r)
                 if _q:
                     r = _q if len(_q) > 1 else _q[0]
+            _note = _flag_note(report, pno, why, _k)
+            _rl0 = r if isinstance(r, list) else [r]
+            if style not in ("page", "frame", "sq") and _rl0 and all(_same_spot(q) is not None for q in _rl0):
+                for q in _rl0:  # cung cho da to vang -> KHONG ve them, chi gop ly do vao ghi chu
+                    _merge_note(_same_spot(q), _note)
+                continue
             if style == "page":
                 a = page.add_text_annot(fitz.Point(page.rect.x0 + 6, page.rect.y0 + 6), _flag_base(why))
                 a.set_colors(stroke=(1, 0.8, 0))
@@ -12028,11 +12357,13 @@ def _apply_flag_marks(page, report, pno):
                 a = page.add_rect_annot(r if not isinstance(r, list) else _rect_union(r))
                 a.set_colors(stroke=(1, 0.85, 0.0))
                 a.set_border(width=1.5)
+                _drawn_y.extend((fitz.Rect(q), a) for q in _rl0)
             elif style == "hlpic":  # FIXC5B §20.6: dong chu GIU GOC trong hinh (anh) -> o vang DAC (Multiply)
                 a = page.add_rect_annot(r if not isinstance(r, list) else _rect_union(r))
                 a.set_colors(stroke=None, fill=(1, 0.92, 0.0))
                 a.set_border(width=0)
                 a.set_blendmode(fitz.PDF_BM_Multiply)
+                _drawn_y.extend((fitz.Rect(q), a) for q in _rl0)
             else:
                 _rl = r if isinstance(r, list) else [r]
                 _tall = [q for q in _rl if _hl_tall(q)]
@@ -12046,16 +12377,18 @@ def _apply_flag_marks(page, report, pno):
                     a2.set_colors(stroke=None, fill=(1, 0.92, 0.0))
                     a2.set_border(width=0)
                     a2.set_blendmode(fitz.PDF_BM_Multiply)
-                    a2.set_info(title="SachDich Pro", content=_flag_note(report, pno, why, _k))
+                    a2.set_info(title="SachDich Pro", content=_note)
                     a2.update()
+                    _drawn_y.append((fitz.Rect(q), a2))
                     a = a if a is not None else a2
                 if _norm:
                     a = page.add_highlight_annot(_norm if len(_norm) > 1 else _norm[0])
                     a.set_colors(stroke=(1, 0.92, 0.0))
+                    _drawn_y.extend((fitz.Rect(q), a) for q in _norm)
                 elif a is not None:
                     n += 1
                     continue
-            a.set_info(title="SachDich Pro", content=_flag_note(report, pno, why, _k))
+            a.set_info(title="SachDich Pro", content=_note)
             a.update()
             n += 1
         except Exception:  # noqa: BLE001 - danh dau chi la phu tro
@@ -12205,7 +12538,11 @@ def _redraw_pdf_pictures(page, translator, opts, report, pno, state):
 
     import hashlib
 
-    for info in page.get_images(full=True):
+    _pg_prog = (state or {}).get("_progress") if isinstance(state, dict) else None
+    _imgs = page.get_images(full=True)
+    for _ii, info in enumerate(_imgs):
+        if _pg_prog:  # 1.6.8.3 N4a: "Dang ghi ...: trang x/y - chu trong hinh i/n"
+            _progress_detail(_pg_prog[0], _pg_prog[1], _pg_prog[2], "pic", _ii + 1, len(_imgs))
         xref = info[0]
         try:
             rects = page.get_image_rects(xref, transform=True)
@@ -12282,6 +12619,16 @@ def _redraw_pdf_pictures(page, translator, opts, report, pno, state):
             else:
                 # PICON: moi truong hop khac (ke ca loi / bo dich loi) -> hinh giu nguyen + khung VANG + bao (khong im lang)
                 trs, raw_lines, failed = [], [], False
+                if str(res).startswith("loi:LensPictureFailed"):
+                    # 1.6.8.3 R3/X2: Chi Lens - Lens khong doc duoc hinh -> KHONG doc lai (cung anh -> cung ket qua, khong
+                    # chu may): giu hinh goc + khung VANG ca hinh + bao (khong giu goc im lang - M3)
+                    _flag_add(report, pno, r0, "pic_kept", style="frame", detail=["(Google Lens không đọc được hình này)"])
+                    report.setdefault("picture_kept", []).append({"page": pno + 1, "xref": xref, "why": res,
+                                                                  "untranslated": True})
+                    report["pic_untranslated"] = int(report.get("pic_untranslated", 0) or 0) + 1
+                    report["warnings"].append(f"Trang {pno + 1}: Google Lens không đọc được 1 hình - giữ nguyên hình gốc"
+                                              " và TÔ VÀNG khung hình để bạn kiểm tra")
+                    continue
                 try:
                     from . import imageprep
 
@@ -12631,6 +12978,12 @@ def _inv_visible_words(page, words):
                 (inv if hidden else vis).append((u, c))
         if not inv:
             return words
+        # 1.6.8.3 (do PC G2/G5: 553 nghin phep so diem-trong-khung = 18-23 s/trang): chia ky tu nhin thay theo DAI
+        # doc 8 pt -> moi tu chi so voi ky tu cung dai (ket qua Y HET: van dung wr.contains cho tung ky tu).
+        _BAND = 8.0
+        _bands = _co.defaultdict(list)
+        for u, c in vis:
+            _bands[int(c[1] // _BAND)].append((u, c))
         out = []
         for w in words:
             wr = fitz.Rect(w[:4])
@@ -12638,7 +12991,10 @@ def _inv_visible_words(page, words):
             if not letters:
                 out.append(w)
                 continue
-            have = _co.Counter(u for u, c in vis if wr.contains(fitz.Point(*c)))
+            _cand = []
+            for _bi in range(int(wr.y0 // _BAND) - 1, int(wr.y1 // _BAND) + 2):
+                _cand.extend(_bands.get(_bi, ()))
+            have = _co.Counter(u for u, c in _cand if wr.contains(fitz.Point(*c)))
             hit = 0
             for c in letters:
                 if have[c] > 0:
@@ -12649,6 +13005,13 @@ def _inv_visible_words(page, words):
         return out
     except Exception:  # noqa: BLE001
         return words
+
+
+INV03_ON = False  # 1.6.8.3: INV-03 trung audit_page -> tat (xem ghi chu trong _inv_check_page)
+
+
+class _SkipInv03(Exception):
+    pass
 
 
 def _inv_check_page(page, report, pno):
@@ -12747,7 +13110,12 @@ def _inv_check_page(page, report, pno):
     except Exception as ex:  # noqa: BLE001 - chi bao, khong bao gio lam hong trang
         log_event("WARNING", "E-LAY-01", f"Trang {pno + 1}: kiem doan lap loi: {type(ex).__name__}: {ex}")
     # INV-03: chu de chu (2 dong khac nhau cua get_text chong >= 40 %)
+    # 1.6.8.3 (user 21:41 "chất lượng trùng lặp làm kéo dài thời gian quá nhiều mà không có tác dụng gì cả"): TRUNG voi
+    # audit_page (chot DNH, all_overlaps=True) da kiem chu de chu tren MOI trang; do PC 14 ca: INV-03 bat 0 lan, ton
+    # 2-4 s/trang (so tung cap chu, ~190 nghin phep so) -> bo. Chu de nhau van bi chot DNH bat (Roitt tr.2 that).
     try:
+        if not INV03_ON:
+            raise _SkipInv03()
         ws = [w for w in pw if re.search(r"\w", w[4])]
         # FIX-F9c (PC G5 p4 that: INV-03 "3 chu de len nhau" = 3 chu cua LOP CHU AN (render mode 3, lop tim kiem
         # cua dong giu goc "Phát triển / do MC2" + manh OCR "Nó") - khong ai nhin thay, khong phai chu de chu):
@@ -12767,6 +13135,8 @@ def _inv_check_page(page, report, pno):
         if hit:
             _bad("INV-03", {"id": f"trang {pno + 1}"}, [fitz.Rect(ws[i][:4]) for i in sorted(hit)],
                  f"{len(hit)} chu de len nhau")
+    except _SkipInv03:
+        pass
     except Exception as ex:  # noqa: BLE001
         log_event("WARNING", "E-LAY-01", f"Trang {pno + 1}: kiem chu de nhau loi: {type(ex).__name__}: {ex}")
     if n_bad:
@@ -12853,8 +13223,19 @@ def _dnh_bb(b):
 # (dung lai ban dich da co, khong goi bo dich). Chi trang khung goc doi (E-RECT) - tuc la
 # trang goc tu no khong dung lai duoc - moi giu ca trang.
 _DNH_PAGE_ONLY = ("E-RECT",)
-DNH_MAX_REBUILD = 14  # tong so lan dung lai trang (khoanh theo toa do + chia doi)
-DNH_MAX_BISECT = 8  # so vong chia doi toi da cho 1 loi khong khoanh duoc
+# 1.6.8.3 (user 20:44 "vừa tốn thời gian lại còn không đảm bảo chất lượng"; do PC 14 ca: chia doi chi tung chay cho loi
+# DIEM ANH tren bia - ket qua luon la giu goc ca trang, 0 lan cuu duoc khoi nao; lan bat that duy nhat (Roitt tr.2,
+# 3 khoi de nhau) khoanh THEO TOA DO trong 1 lan): toi da 3 lan dung lai / trang, chia doi 1 vong (giu nua co loi).
+# 1.6.8.3: loi PIXEL khong bao gio chia doi (phan loai 1 lan: _dnh_pix_by_design); chia doi CHI cho loi KHONG co toa do
+# (o vuong / rac / mat hinh / mat doan - do_no_harm F1-F4: giu DUNG 1 khoi thay vi nua trang). 14 ca PC: 0 lan chia doi,
+# toi da 1 lan dung lai/trang -> tran nay khong ton thoi gian tren sach that; chi chan vong lap.
+DNH_MAX_REBUILD = 6  # tong so lan dung lai trang (truoc 1.6.8.3: 14)
+DNH_MAX_BISECT = 4  # so vong chia doi toi da (16 khoi -> 1) cho 1 loi KHONG toa do (truoc: 8)
+# 1.6.8.3 (PC roitt 2026-12-11: trang bia anh 7 MB, moi lan dung lai ~2 phut x 14 lan = ~28 phut KHONG 1 dong log,
+# ket qua cuoi van la giu goc ca trang): tong thoi gian dung lai 1 trang toi da DNH_TIME_BUDGET_S. Het ngan sach ->
+# NGUNG chia doi, giu goc MOI khoi con nghi (duong "het vong" san co - an toan hon, khong bao gio mat chu) + bao ro.
+# Trang thuong dung lai < 5 s/lan -> 14 lan < 70 s, khong cham nguong.
+DNH_TIME_BUDGET_S = 240.0
 
 
 def _dnh_plan_boxes(p):
@@ -12937,7 +13318,7 @@ def _dnh_number_errors(sp, dp, pno, plan, nc_text=None):
         return []
 
 
-def _dnh_blocks_hit(report, pno, bad, keep, pages=None, nums_out=None):
+def _dnh_blocks_hit(report, pno, bad, keep, pages=None, nums_out=None, scan=False):
     """Khung goc cac khoi DA VIET ma khung viet / khung goc cham vung hong -> {bb: ly do}.
 
     FIXP-FIN (luat user 21:47/21:56 "boi cho do thoi"): loi PIXEL (hinh bi doi / vung bao ve bi viet
@@ -12953,6 +13334,13 @@ def _dnh_blocks_hit(report, pno, bad, keep, pages=None, nums_out=None):
         if bb in keep:
             continue
         plan.append((bb, boxes))
+    _untouched = set()
+    for p in (report.get("_dnh_plan") or {}).get(pno) or []:
+        if p.get("untouched"):
+            try:
+                _untouched.add(_dnh_plan_boxes(p)[0])
+            except Exception:  # noqa: BLE001
+                pass
     masks = None
     new = {}
     for e in bad:
@@ -12969,14 +13357,20 @@ def _dnh_blocks_hit(report, pno, bad, keep, pages=None, nums_out=None):
                 mk = masks if code == "E-IMAGE-DAMAGED" else ()
                 fine = []
                 for bb, boxes in plan:
-                    if bb not in hits:
+                    if bb not in hits or bb in _untouched:
                         continue
                     for bx in boxes:
                         if any(not (bx & r).is_empty and (_changed_px(sp, dp, bx & r, mk) or 0) > 0 for r in rs):
                             fine.append(bb)
                             break
-                if fine:
-                    hits = fine
+                # 1.6.8.3: loi PIXEL chi quy cho khoi CO pixel doi that trong khung (goc + da viet) cua no. Khong khoi nao
+                # -> loi khong do ban dich (nen render lai / lay mau lai hinh nho) -> KHONG giu goc khoi nao vi no.
+                # khong khoi nao co pixel doi trong khung: trang scan / chu ve tren hinh (theo thiet ke) -> khong quy cho
+                # khoi nao (chot se phan loai 1 lan); trang chu co pixel doi NGOAI moi khung chu -> cach cu (cham khung bao)
+                if not fine and not scan and not _dnh_pix_by_design(
+                        e, sp, dp, False, (report.get("_dnh_plan") or {}).get(pno)):
+                    fine = hits
+                hits = fine
             except Exception as _e_sil:  # noqa: BLE001 - do pixel loi -> giu cach cu (cham khung bao)
                 _silent(None, "_dnh_blocks_hit", _e_sil, quiet=False)  # G2/N15 (1.6.8): khong im lang
         for bb in hits:
@@ -12996,7 +13390,151 @@ class _DnhReplay(threading.local):
 _DNH_TL = _DnhReplay()
 
 
-def _dnh_page_gate(doc, out, pno, report, links_ok, snap, retry=None, retry_snap=None):
+# 1.6.8.3 M2 (AUDIT 2: bia Roitt trong Word giu tieng Anh ca trang vi ly do DIEM ANH cua ban PDF - E-IMAGE-DAMAGED /
+# E-PROTECTED): Word la dong chay (chu + anh dat lai), khong co "chu de len hinh / tran khung / hong pixel". Trang PDF
+# bi giu goc ca trang CHI vi cac ma nay -> ban ghi Word dung trang DA DICH (lan dung dau tien, truoc moi vong giu goc)
+# + danh dau vang cua no. Ma lien quan CHU (mat khoi / mat so / ky tu rac) -> giu luat cu (Word cung giu goc).
+_WS_PDF_ONLY_CODES = frozenset(("E-IMAGE-DAMAGED", "E-PROTECTED", "E-IMAGE-COUNT", "E-OVERLAP", "E-OUT-CANVAS", "E-TOFU"))
+
+
+def _ws_snapshot(out, pno, report):
+    """Chup trang dich vua dung (lan dau) + danh dau vang - CHI khi dang ghi ban ghi Word (report['_ws_on'])."""
+    if not report.get("_ws_on"):
+        return None
+    try:
+        import copy as _cp
+
+        d = fitz.open()
+        d.insert_pdf(out, from_page=pno, to_page=pno)
+        return (d, _cp.deepcopy((report.get("_flag_marks") or {}).get(pno)),
+                _cp.deepcopy((report.get("_flag_detail") or {}).get(pno)))
+    except Exception as e:  # noqa: BLE001
+        log_event("WARNING", "E-LAY-01", f"M2: chup trang dich {pno + 1} cho Word loi: {type(e).__name__}: {e}")
+        return None
+
+
+def _ws_keep_for_word(report, pno, snap, codes):
+    if snap is None:
+        return
+    if not codes or not set(codes) <= _WS_PDF_ONLY_CODES:
+        try:
+            snap[0].close()
+        except Exception:  # noqa: BLE001
+            pass
+        return
+    report.setdefault("_ws_trans_page", {})[pno] = snap
+    report.setdefault("word_uses_translated_page", []).append({"page": pno + 1, "pdf_codes": list(codes)})
+    log_event("INFO", "E-LAY-01", f"M2: trang {pno + 1} PDF giu goc ({', '.join(codes)}) - ban Word dung trang da dich",
+              {"page": pno + 1, "codes": list(codes)})
+
+
+def _dnh_log_bad(pno, rnd, bad, out=None):
+    """1.6.8.3: ghi RO loi kiem lai (ma + chi tiet + khung) moi lan - 1 lan chay du de chan doan (luat AGENTS: log moi
+    gia tri so sanh)."""
+    if not bad:
+        return
+    try:
+        parts = []
+        for e in bad[:6]:
+            rs = [tuple(round(v) for v in fitz.Rect(r)) for r in (e.get("rects") or ())[:3]]
+            parts.append(f"{e.get('code')} {str(e.get('detail') or '')[:90]} {rs if rs else ''}".strip())
+        log_event("INFO", "E-LAY-01", f"Kiem lai trang {pno + 1} lan {rnd}: {len(bad)} loi - " + " | ".join(parts),
+                  {"page": pno + 1, "round": rnd})
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _changed_px_robust(sp, dp, rect, masks):
+    """1.6.8.3 (PC 2pdf, dump trang trong bo nho luc chot): hinh bi lenh xoa (redact) sua pixel -> MuPDF giu hinh dang
+    anh tho trong bo nho -> render 72 dpi lay mau KHAC hinh goc (nen JPEG/Flate) -> lech > 40 muc o MEP net tuong phan
+    cao (chu IN TRONG hinh) du noi dung khong doi (luu ra file + mo lai: 0 pixel doi). Gioi han da biet cua so pixel
+    1-1 -> pixel chi tinh la DOI khi nam NGOAI khoang [min, max] cua lan can 3x3 o ban goc (+ DNH_PIX_DIFF). Hinh bi
+    phu trang / che mau that van nam ngoai khoang -> van bat (test_do_no_harm H1)."""
+    import numpy as np
+
+    from .output_audit import DNH_PIX_DIFF
+
+    a = sp.get_pixmap(clip=rect, dpi=72, alpha=False, annots=False)
+    b = dp.get_pixmap(clip=rect, dpi=72, alpha=False, annots=False)
+    h, w = min(a.h, b.h), min(a.w, b.w)
+    if h <= 0 or w <= 0:
+        return 0, None
+    A = np.frombuffer(a.samples, np.uint8).reshape(a.h, a.w, a.n)[:h, :w, :3].astype(np.int16)
+    B = np.frombuffer(b.samples, np.uint8).reshape(b.h, b.w, b.n)[:h, :w, :3].astype(np.int16)
+    P = np.pad(A, ((1, 1), (1, 1), (0, 0)), mode="edge")
+    lo, hi = A.copy(), A.copy()
+    for dy in (0, 1, 2):
+        for dx in (0, 1, 2):
+            S = P[dy:dy + h, dx:dx + w]
+            lo, hi = np.minimum(lo, S), np.maximum(hi, S)
+    out = ((B < lo - DNH_PIX_DIFF) | (B > hi + DNH_PIX_DIFF)).any(axis=2)
+    keep = np.ones((h, w), bool)
+    for t in masks:
+        t2 = t & rect
+        if t2.is_empty:
+            continue
+        x0, y0 = max(0, int(t2.x0 - rect.x0)), max(0, int(t2.y0 - rect.y0))
+        x1, y1 = int(np.ceil(t2.x1 - rect.x0)), int(np.ceil(t2.y1 - rect.y0))
+        keep[y0:y1, x0:x1] = False
+    ch = out & keep
+    n = int(ch.sum())
+    if not n:
+        return 0, None
+    ys, xs = np.nonzero(ch)
+    return n, (rect.x0 + xs.min(), rect.y0 + ys.min(), rect.x0 + xs.max() + 1, rect.y0 + ys.max() + 1)
+
+
+def _dnh_pix_by_design(e, sp, dp, scan, plan=None):
+    """1.6.8.3 (user 20:36/21:42 "phai biet gioi han san"): loi PIXEL khong quy duoc cho khoi nao - phan loai 1 LAN:
+    - trang SCAN: moi thay doi cua app deu qua don vi (vung xoa + chu ve, da ghi khung) -> pixel doi ngoai moi don vi =
+      nhieu render lai anh trang -> True (bo, ghi log).
+    - trang CHU: E-IMAGE-DAMAGED ma pixel doi nam het trong khung chu (goc + chu da viet) = chu dich ve tren hinh/bia
+      (luon bao theo thiet ke) -> True. Con pixel doi NGOAI moi khung chu (vd hinh bi phu trang) hoac E-PROTECTED -> False
+      (hong that -> cach cu)."""
+    if scan:
+        return True
+    if e.get("code") != "E-IMAGE-DAMAGED":
+        return False
+    try:
+        from .output_audit import DNH_PIX_MIN, DNH_TEXT_MARGIN, _src_text_masks
+
+        m = DNH_TEXT_MARGIN
+        masks = _src_text_masks(sp)
+        # khung "da viet" cua tung khoi (o nen chu nhat theo co chu - xu ly chu tren hinh/bia) = thay doi theo thiet ke
+        # (PC P7 2pdf: o nen cua tieu de tren dai anh bia nam ngoai khung span -> bi coi hong that -> giu goc tieu de)
+        # + le theo co chu (chu dich co the cao/rong hon chu goc: o nen + net chu tran ra ~1/2 dong) - PC P8 2pdf: le 1.5 pt
+        # van con pixel doi sat tieu de -> giu goc ca bia (7 lan dung lai).
+        for p_ in plan or ():
+            try:
+                bxs = list(_dnh_plan_boxes(p_)[1])
+                for k_ in ("redact_rects",):
+                    bxs.extend(fitz.Rect(q) for q in p_.get(k_) or ())
+                for k_ in ("check_rect", "orig_rect"):
+                    if p_.get(k_):
+                        bxs.append(fitz.Rect(p_[k_]))
+                for bx in bxs:
+                    bx = fitz.Rect(bx)
+                    pd = max(m, 0.6 * min(bx.height, 40.0))
+                    masks.append(bx + (-pd, -pd, pd, pd))
+            except Exception:  # noqa: BLE001
+                continue
+        for b in dp.get_text("dict")["blocks"]:
+            for ln in b.get("lines") or ():
+                for sx_ in ln.get("spans") or ():
+                    if (sx_.get("text") or "").strip():
+                        masks.append(fitz.Rect(sx_["bbox"]) + (-m, -m, m, m))
+        for r in e.get("rects") or ():
+            _n, _w = _changed_px_robust(sp, dp, fitz.Rect(r), masks)
+            if (_n or 0) >= DNH_PIX_MIN:  # cung nguong voi audit_page (vai pt2 le = nhieu lay mau, PC P11 2pdf: 2 va 12 pt2)
+                log_event("INFO", "E-LAY-01", f"Trang {sp.number + 1}: hinh doi {_n} pt2 ngoai moi khung chu (goc + da viet) "
+                          f"tai {tuple(round(v) for v in _w or ())} - coi la hong that", {"page": sp.number + 1})
+                return False
+        return bool(e.get("rects"))
+    except Exception:  # noqa: BLE001 - do khong duoc -> coi la hong that (an toan)
+        return False
+
+
+def _dnh_page_gate(doc, out, pno, report, links_ok, snap, retry=None, retry_snap=None, scan=False):
     """FIXP (DO NO HARM, user 2026-11-28 18:56): kiem tra trang dich vua ghi bang
     output_audit.audit_page (dung chung voi kiem chung ca file) + 3 kiem tra moi
     (o vuong/tofu, hong hinh theo pixel, viet de vung bao ve). Hong -> THAY trang
@@ -13033,6 +13571,9 @@ def _dnh_page_gate(doc, out, pno, report, links_ok, snap, retry=None, retry_snap
         log_event("WARNING", "E-UNK-99", f"Chot giu-nguyen trang {pno + 1} khong chay duoc: {e}", {"page": pno + 1})
         (report.get("_dnh_plan") or {}).pop(pno, None)
         return False
+    _ws_snap = _ws_snapshot(out, pno, report) if bad else None  # 1.6.8.3 M2
+    _dnh_log_bad(pno, 0, bad, out)
+    report.setdefault("_dnh_audited", set()).add(pno)  # 1.6.8.3 X4: trang da qua audit_page (chot) -> kiem ca file bo qua
     # FIXP (REALBOOK + luat user 21:47/21:54/21:56): giu goc THEO KHOI cho MOI loai hong.
     # Moi vong: dung lai trang trong bo nho voi cac khoi da khoanh giu chu/anh goc (dung lai
     # ban dich da co - khong goi bo dich), kiem lai. Hong con lai khong khoanh duoc theo toa
@@ -13043,9 +13584,23 @@ def _dnh_page_gate(doc, out, pno, report, links_ok, snap, retry=None, retry_snap
     plan0 = list((report.get("_dnh_plan") or {}).get(pno) or [])
     rt = getattr(_DNH_TL, "rt", None)
 
+    _t_dnh = time.monotonic()
+
+    def _over_budget():
+        return time.monotonic() - _t_dnh > DNH_TIME_BUDGET_S
+
     def _rebuild(km):
         nonlocal rounds
         rounds += 1
+        # 1.6.8.3: bao tien do moi lan dung lai (khong im lang nhieu phut)
+        log_event("INFO", "E-LAY-01", f"Kiem lai trang {pno + 1} sau khi dich: dung lai lan {rounds}/{DNH_MAX_REBUILD} "
+                  f"(giu goc {len(km)} khoi nghi loi)", {"page": pno + 1, "round": rounds, "keep": len(km)})
+        try:
+            from . import engine_plan as _ep
+
+            _ep.emit("page_recheck", page=pno + 1, pages=len(doc), round=rounds, max=DNH_MAX_REBUILD)
+        except Exception:  # noqa: BLE001
+            pass
         _dnh_restore_all(report, rsnap, pno)
         out.insert_pdf(doc, from_page=pno, to_page=pno, start_at=pno, links=0 if links_ok else 1)
         out.delete_page(pno + 1)
@@ -13053,7 +13608,9 @@ def _dnh_page_gate(doc, out, pno, report, links_ok, snap, retry=None, retry_snap
             rt["retry"] = True
         retry(out[pno], [list(b) + [w] + ([", ".join(nums[b][:6])] if w == "number" and nums.get(b) else [])
                          for b, w in km.items()])
-        return _audit()
+        _b = _audit()
+        _dnh_log_bad(pno, rounds, _b, out)
+        return _b
 
     def _cands():
         res = []
@@ -13068,17 +13625,30 @@ def _dnh_page_gate(doc, out, pno, report, links_ok, snap, retry=None, retry_snap
 
     giveup, hit_keys, bisected = None, set(), False
     try:
-        while retry is not None and bad and rounds < DNH_MAX_REBUILD:
+        while retry is not None and bad and rounds < DNH_MAX_REBUILD and not _over_budget():
             if any(e.get("code") in _DNH_PAGE_ONLY for e in bad):
                 giveup = "page"
                 break
-            new = _dnh_blocks_hit(report, pno, [e for e in bad if e.get("rects")], keep, pages=(doc[pno], out[pno]),
+            new = _dnh_blocks_hit(report, pno, [e for e in bad if e.get("rects")], keep, pages=(doc[pno], out[pno]), scan=scan,
                                   nums_out=nums)
             if new:
                 keep.update(new)
                 hit_keys.update(new)
                 bad = _rebuild(keep)
                 continue
+            # 1.6.8.3 (user 20:36/20:44 "vừa tốn thời gian lại còn không đảm bảo chất lượng"): loi PIXEL (hong hinh /
+            # vung bao ve) khong quy duoc cho khoi nao = KHONG do ban dich -> bo, KHONG chia doi (truoc: bia Roitt 14 lan
+            # dung lai ~15 phut roi giu goc CA TRANG).
+            _pix = [e for e in bad if e.get("code") in _DNH_PIXEL_CODES and _dnh_pix_by_design(e, doc[pno], out[pno], scan, plan0)]
+            if _pix:
+                report.setdefault("dnh_pixel_unattributed", []).append(
+                    {"page": pno + 1, "codes": sorted({e["code"] for e in _pix}),
+                     "detail": [str(e.get("detail") or "")[:80] for e in _pix[:3]]})
+                log_event("INFO", "E-LAY-01", f"Trang {pno + 1}: {len(_pix)} loi diem anh KHONG do khoi dich nao (nen render "
+                          f"lai) - bo qua, khong chia doi", {"page": pno + 1})
+                bad = [e for e in bad if not any(e is q for q in _pix)]
+                if not bad:
+                    break
             # khong khoanh duoc theo toa do -> chia doi tap khoi nghi theo 1 ma loi
             code = bad[0].get("code")
             why = _DNH_WHY.get(code, "lost")
@@ -13087,7 +13657,7 @@ def _dnh_page_gate(doc, out, pno, report, links_ok, snap, retry=None, retry_snap
                 giveup = "nocand"
                 break
             steps, bisected = 0, True
-            while len(C) > 1 and steps < DNH_MAX_BISECT and rounds < DNH_MAX_REBUILD - 1:
+            while len(C) > 1 and steps < DNH_MAX_BISECT and rounds < DNH_MAX_REBUILD - 1 and not _over_budget():
                 steps += 1
                 H = C[: len(C) // 2]
                 b2 = _rebuild({**keep, **{bb: why for bb in H}})
@@ -13099,7 +13669,12 @@ def _dnh_page_gate(doc, out, pno, report, links_ok, snap, retry=None, retry_snap
         log_event("WARNING", "E-UNK-99", f"Dung lai trang {pno + 1} (giu goc theo khoi) loi: {e}", {"page": pno + 1})
         bad = bad or [{"code": "E-LOST-BLOCK", "page": pno + 1, "detail": str(e)}]
         giveup = "error"
-    if retry is not None and not bad and bisected and hit_keys and giveup is None and rounds < DNH_MAX_REBUILD:
+    if _over_budget() and retry is not None:
+        report.setdefault("dnh_budget_pages", []).append(pno + 1)
+        log_event("WARNING", "E-LAY-01", f"Trang {pno + 1}: kiem lai qua {int(DNH_TIME_BUDGET_S)} s - ngung chia nho, giu "
+                  f"nguyen ban goc cac khoi con nghi loi", {"page": pno + 1, "rounds": rounds})
+    if (retry is not None and not bad and bisected and hit_keys and giveup is None  # chi sau chia doi (loi khong toa do;
+            and rounds < DNH_MAX_REBUILD and not _over_budget()):  # 14 ca PC: 0 lan) -> 0 s tren sach that
         # khoi giu goc vi "cham vung hong" truoc khi chia doi tim ra khoi gay loi that (vd doan bi
         # khoi khac de mat) -> thu tra lai ban dich cho chung; con loi thi dung lai nhu truoc
         try:
@@ -13118,6 +13693,14 @@ def _dnh_page_gate(doc, out, pno, report, links_ok, snap, retry=None, retry_snap
             bad = _rebuild(keep)
         except Exception:  # noqa: BLE001
             giveup = "error"
+    if bad and all(e.get("code") in _DNH_PIXEL_CODES and _dnh_pix_by_design(e, doc[pno], out[pno], scan, plan0) for e in bad):
+        # 1.6.8.3: con lai CHI loi diem anh sau khi da giu goc moi khoi cham vung do -> khong do ban dich -> KHONG giu
+        # goc ca trang (luat user: ca trang chi khi trang goc hong).
+        report.setdefault("dnh_pixel_unattributed", []).append(
+            {"page": pno + 1, "codes": sorted({e["code"] for e in bad}), "final": True})
+        log_event("INFO", "E-LAY-01", f"Trang {pno + 1}: con loi diem anh khong do khoi dich - giu trang da dich",
+                  {"page": pno + 1})
+        bad = []
     if rt is not None:
         report["dnh_retry_calls"] = int(report.get("dnh_retry_calls", 0) or 0) + int(rt.get("miss", 0) or 0)
         rt["miss"] = 0
@@ -13146,6 +13729,7 @@ def _dnh_page_gate(doc, out, pno, report, links_ok, snap, retry=None, retry_snap
     _flag_reset(report, pno)  # FIXEYE F2: ca trang giu goc -> 1 ghi chu ro tren trang
     _flag_add(report, pno, out[pno].rect, "page", style="page")
     codes = sorted({e["code"] for e in bad})
+    _ws_keep_for_word(report, pno, _ws_snap, codes)  # 1.6.8.3 M2: ly do diem anh cua PDF khong ap cho Word
     page_tr = max(0, int(report.get("translated_blocks", 0) or 0) - int(snap["n"].get("translated_blocks", 0) or 0))
     for k, v in snap["n"].items():
         if k in report:
@@ -13545,8 +14129,11 @@ def translate_pdf_layout(src_path, dst_path, translator, opts, tesseract_cmd=Non
                 "không giao file (kiểm tra lại nhà cung cấp / file gốc)"
             )
         # A-05: audit file tam truoc khi publish.
+        # 1.6.8.3 X4: trang da kiem audit_page o chot tung trang -> khong kiem lai (chi giu ma cap file + trang chua kiem).
+        # SACHDICH_FULL_AUDIT=1 -> kiem lai ca file nhu 1.6.8.2 (de cong PC so sanh 2 cach cho cung ket qua).
+        _skip_aud = None if os.environ.get("SACHDICH_FULL_AUDIT") == "1" else set(report.pop("_dnh_audited", None) or ())
         audit = audit_layout_pdf(src_path, tmp_path, report.get("inpainted_by_page"),
-                                 report.get("pictures_redrawn_rects"))
+                                 report.get("pictures_redrawn_rects"), skip_pages=_skip_aud)
         report["audit"] = audit
         if audit["errors"]:
             report["status"] = "loi_kiem_chung"
@@ -13569,6 +14156,7 @@ def translate_pdf_layout(src_path, dst_path, translator, opts, tesseract_cmd=Non
         report["output_path"] = dst_path  # HARDEN G4: GUI mo DUNG file (co the da rut ten)
         try:  # PMT-2: ghi ho so doan ra JSON CHI khi duoc yeu cau (do / xuat Word); mac dinh khong ghi gi
             _para_record.save(report, dst_path, opts)
+            report["_src_pdf"] = os.path.abspath(src_path)  # 1.6.8.3 M1: Word cat anh nen tu trang GOC
             _ws_path = _para_record.save_struct(report, dst_path, opts)  # 0b (PREP-7): ban ghi cau truc Word
             if _ws_path:
                 report["word_struct_path"] = _ws_path
@@ -13742,6 +14330,7 @@ def _translate_pdf_layout_inner(
             # Trang scan: OCR loi (vd: chua cai Tesseract) thi GIU NGUYEN
             # trang goc va ghi canh bao - khong duoc lam hong ca cuon sach.
             try:
+                _progress_detail(progress, pno, len(doc), "ocr", pno + 1, len(doc))  # 1.6.8.3 N4a
                 img, res = _ocr_scan_page(src_path, src_page, pno, opts, tesseract_cmd, report,
                                           pdf_render_page, ocr_page)
                 blocks = res["blocks"]
@@ -13876,7 +14465,8 @@ def _translate_pdf_layout_inner(
             if _needs_ocr:
                 _dnh_page_gate(doc, out, pno, report, _links_ok, _dnh_snap,
                                retry=_dnh_scan_retry if _dnh_scan is not None else None,
-                               retry_snap=_dnh_scan[4] if _dnh_scan is not None else None)
+                               retry_snap=_dnh_scan[4] if _dnh_scan is not None else None,
+                               scan=True)
             else:
                 _dnh_page_gate(doc, out, pno, report, _links_ok, _dnh_snap,
                                retry=lambda _pg, _keep, _sp=src_page: translate_text_page(
@@ -13903,8 +14493,12 @@ def _translate_pdf_layout_inner(
         # N-B (1.6.8, PREP-7): chu trong hinh raster (trang co lop chu) -> ve ban dich len hinh (MAC DINH BAT, PICON)
         if not _needs_ocr and opts.get("picture_text_redraw", True):
             try:
+                if isinstance(_pic_state, dict):
+                    _pic_state["_progress"] = (progress, pno, len(doc)) if progress else None
                 _redraw_pdf_pictures(out[pno], translator, opts, report, pno, _pic_state)
             except Exception as _e_px:  # noqa: BLE001
+                if type(_e_px).__name__ in ("LayoutExportCancelled", "LensWaitStopped"):
+                    raise  # 1.6.8.3 N4a/K1: Dung / huy tu cb tien do hoac khi cho Lens -> noi len (khong nuot)
                 _silent(report, "redraw_pdf_pictures", _e_px, pno)
         # FIXEYE F2: cho giu goc / can xem lai -> chu thich vang that trong file (sau chot do-no-harm,
         # khong bao gio lam hong trang: loi -> bo qua danh dau).
@@ -13915,7 +14509,26 @@ def _translate_pdf_layout_inner(
                 _silent(report, "scan_flag_where", _e_fw, pno)
             if _ws_img is not None and _ws_plan:  # PREP-11: ban ghi Word trang scan (CHI GHI, mac dinh TAT)
                 try:
-                    _para_record.build_scan_page(report, pno, out[pno], _ws_plan, _ws_img)
+                    _wtp = (report.get("_ws_trans_page") or {}).pop(pno, None)  # 1.6.8.3 M2
+                    if _wtp is not None:
+                        _fm = report.setdefault("_flag_marks", {})
+                        _fd = report.setdefault("_flag_detail", {})
+                        _old = (_fm.get(pno), _fd.get(pno))
+                        _fm[pno], _fd[pno] = _wtp[1] or [], _wtp[2] or {}
+                        try:
+                            _para_record.build_scan_page(report, pno, _wtp[0][0], _ws_plan, _ws_img)
+                        finally:
+                            _fm[pno], _fd[pno] = _old
+                            if _old[0] is None:
+                                _fm.pop(pno, None)
+                            if _old[1] is None:
+                                _fd.pop(pno, None)
+                            try:
+                                _wtp[0].close()
+                            except Exception:  # noqa: BLE001
+                                pass
+                    else:
+                        _para_record.build_scan_page(report, pno, out[pno], _ws_plan, _ws_img)
                 except Exception as _e_ws:  # noqa: BLE001 - ban ghi Word khong bao gio lam hong trang
                     report.setdefault("word_struct_errors", []).append([pno + 1, f"scan {type(_e_ws).__name__}: {_e_ws}"])
             _ws_img = _ws_plan = None
@@ -14036,6 +14649,11 @@ def _translate_pdf_layout_inner(
     _carry_outline(doc, out, translator, opts, report)
     if _m3_scope is not None:
         _m3.close()
+    for _wtp in (report.pop("_ws_trans_page", None) or {}).values():  # 1.6.8.3 M2: trang chup chua dung -> dong
+        try:
+            _wtp[0].close()
+        except Exception:  # noqa: BLE001
+            pass
     for _k in ("_flag_marks", "_flag_detail", "_flag_bb", "_flag_where", "_lone_txt", "_pmt2_ctx", "_split_kept_where", "_form_marks"):  # FIXEYE F2: du lieu tam (khong JSON)
         report.pop(_k, None)
     # A-27 (nhom 2): sach day (>= 200 trang) hoac file lon (>= 50 MB)
@@ -14046,6 +14664,7 @@ def _translate_pdf_layout_inner(
     except Exception:
         src_size = 0
     _save_opts = light_save_options(len(doc), src_size)
+    _progress_detail(progress, len(doc), len(doc), "save", 0, 0)  # 1.6.8.3 N4a: "dang kiem + ghi file"
     out.save(dst_path, **_save_opts)
     # MEM (G10): font ban dich nhung NGUYEN FILE (do that: real_book 2 trang
     # 50 KB -> 837 KB, font = 88%) -> subset tren ban sao, kiem chung tung

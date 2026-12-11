@@ -439,7 +439,11 @@ def _figures(flow, objs, graphics, stats, gap=4.0, boxes=None, page_size=None):
             if ch2 <= _IMG_ABSORB_MAX_CHARS:
                 regs.append({"bbox": m[2], "labels": inn2, "order": m[3], "vector": False})
             else:
+                # 1.6.8.3 M1 (AUDIT 1): anh nen nhieu chu KHONG BAO GIO bi bo khoi Word: dat anh (cat tu trang GOC - khong
+                # lap chu da dich), chu dich giu la doan Word ben duoi + dong VANG "chu tren anh giu nguyen ban goc"
                 stats["bg_images"] += 1
+                stats["bg_images_placed"] = stats.get("bg_images_placed", 0) + 1
+                regs.append({"bbox": m[2], "labels": [], "order": m[3], "vector": False, "src_crop": True})
     # V168-NEXT-5c: anh cat 'so giu goc' (scan_kept_crop) da nam TRON trong vung hinh scan da noi nhan -> bo vung rieng
     # cua no (anh vung hinh da chua so do; giu ca 2 = LAP so trong Word)
     _sf = [g for g in regs if g.get("scan_fig")]
@@ -728,7 +732,7 @@ def plan(struct, lang="vi"):
                 g = regs[i]
                 labs = [flow[x] for x in g["labels"]]
                 it = {"kind": "image", "page": n, "bbox": g["bbox"], "spots": [], "vector": g["vector"],
-                      "lab_rects": [_rb(r) for r in labs]}
+                      "lab_rects": [_rb(r) for r in labs], "src_crop": bool(g.get("src_crop"))}
                 for r in labs:
                     for fr in r.get("flag_rects") or []:
                         add_spot({"page": n, "why": fr[4], "text": r.get("trans_text") or "", "where": "image",
@@ -951,6 +955,13 @@ def build_docx(struct_path, pdf_path, out_path, opts=None):
     report["stats"] = pl["stats"]
     report["spots"] = pl["spots"]
     pdf = fitz.open(pdf_path)
+    srcpdf = None  # 1.6.8.3 M1: trang GOC (anh nen nhieu chu cat tu ban goc)
+    try:
+        _sp = struct.get("src_pdf")
+        if _sp and os.path.exists(_sp):
+            srcpdf = fitz.open(_sp)
+    except Exception:  # noqa: BLE001
+        srcpdf = None
     doc = Document()
     sec = doc.sections[0]
     if opts.get("paper") in WX.PAPER_MM:  # (j) kho giay (moi section sau sao chep section dau)
@@ -1091,10 +1102,19 @@ def build_docx(struct_path, pdf_path, out_path, opts=None):
                     comment([r], dict(sp, why=sp["why"]))  # Word khong cho ghi chu trong header -> ghi tren [Trang N]
                 continue
             if k in ("image", "formula", "table_image"):
-                png, wpt = _crop_png(pdf, it["page"], it["bbox"], dpi, crop=it.get("crop"))
+                _from_src = bool(it.get("src_crop")) and srcpdf is not None
+                png, wpt = _crop_png(srcpdf if _from_src else pdf, it["page"], it["bbox"], dpi, crop=it.get("crop"))
                 p = doc.add_paragraph()
                 run = p.add_run()
                 run.add_picture(io.BytesIO(png), width=min(int(Pt(wpt)), int(text_w)))
+                if it.get("src_crop"):
+                    # 1.6.8.3 M1: anh giu nguyen (chu tren anh la ban goc) -> 1 dong VANG noi ro, ban dich o cac doan sau
+                    _cp = doc.add_paragraph()
+                    _cr = _cp.add_run("[Ảnh gốc - chữ trên ảnh giữ nguyên bản gốc; bản dịch ở các đoạn bên dưới - cần soát]")
+                    _set_font(_cr)
+                    _cr.font.size = Pt(8)
+                    _cr.font.highlight_color = WD_COLOR_INDEX.YELLOW
+                    report["stats"]["src_crop_images"] = report["stats"].get("src_crop_images", 0) + 1
                 for sp in it.get("spots") or []:
                     next(spot_iter, None)
                     # cho vang nam TRONG anh (da to vang tren PDF dich, nen anh cat ra cung vang): ghi chu tren anh

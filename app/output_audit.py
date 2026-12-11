@@ -704,7 +704,7 @@ def audit_page(sp, dp, pno, patches_by_page=None, stats=None, prot_rects=None, a
     return errors, warnings
 
 
-def audit_layout_pdf(src_path, dst_path, patches_by_page=None, redrawn_by_page=None):
+def audit_layout_pdf(src_path, dst_path, patches_by_page=None, redrawn_by_page=None, skip_pages=None):
     """Kiem tra file dich (dst) so voi file goc (src).
     Khong raise - tra ve bao cao de nguoi goi quyet dinh (gate fail
     thi van luu file nhung bao ro, theo triet ly 'partial' cua VI)."""
@@ -733,7 +733,12 @@ def audit_layout_pdf(src_path, dst_path, patches_by_page=None, redrawn_by_page=N
                     "detail": f"so trang xuat {len(dst)} != goc {len(src)}",
                 }
             )
+        skip = set(skip_pages or ())  # 1.6.8.3 X4: trang da kiem o chot tung trang (pdf_translate._dnh_page_gate)
+        stats["pages_skipped_checked"] = 0
         for pno in range(min(len(src), len(dst))):
+            if pno in skip:
+                stats["pages_skipped_checked"] += 1
+                continue
             _e, _w = audit_page(src[pno], dst[pno], pno, patches_by_page, stats,
                                 redrawn=(redrawn_by_page or {}).get(str(pno + 1)))
             errors.extend(_e)

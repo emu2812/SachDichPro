@@ -765,14 +765,15 @@ try:
         # fix45: bo doc OCR (it dung) chuyen sang Cai dat > Nang cao; cua so
         # chinh con 3 menu ngon ngu/chuyen nganh tren CUNG 1 hang.
         _combo_rows = set()
-        for _c in (_app.src_combo, _app.dst_combo, _app.spec_combo):
+        for _c in (_app.src_combo, _app.dst_combo):  # 1.6.8.3 DON: Chuyen nganh bo khoi man hinh chinh
             try:
                 _combo_rows.add(int(_c.grid_info().get("row", -1)))
             except Exception:
                 _combo_rows.add(-9)
         check("A-20: 3 menu ngon ngu tren CUNG 1 hang (fix45: OCR -> Nang cao)",
-              _combo_rows == {1} and str(_app.engine_combo).startswith(str(_app.tab_settings)),
-              f"{_combo_rows} engine={_app.engine_combo}")
+              # 1.6.8.3 DON: o chon bo doc OCR da bo (chi Lens + Google) -> khong con engine_combo
+              _combo_rows == {1} and not hasattr(_app, "engine_combo"),
+              f"{_combo_rows}")
         check("A-20: tieu de 2 buoc hien o header",
               "2 bước" in _app._header_steps.cget("text"),
               _app._header_steps.cget("text"))
@@ -788,11 +789,9 @@ try:
         _app.tesseract_cmd = ""
         _app._refresh_banner()
         _app.update_idletasks()
-        check("A-20: banner hien khi thieu Tesseract",
-              _app._banner.winfo_ismapped(), "banner not mapped")
-        check("A-20: banner co nut Mo Cai dat",
-              hasattr(_app, "banner_settings_btn") and
-              _app.banner_settings_btn.winfo_ismapped(), "no banner button")
+        # 1.6.8.3 R5b (user 11:13): Chi Lens KHONG can Tesseract -> KHONG banner thieu Tesseract (mac dinh Lens+Google)
+        check("A-20: Chi Lens: thieu Tesseract KHONG hien banner",
+              not _app._banner.winfo_ismapped(), "banner mapped")
         _app.tesseract_cmd = "/usr/bin/tesseract"
         _app._refresh_banner()
         # Trang thai rong: hien huong dan, an khi co file.
@@ -994,16 +993,15 @@ try:
         _app._remove_file()
         check("A-21: Xoa 1 file da chon", _app.files == [_b], str(_app.files))
         # Nho dung 3 lua chon: ui_lang + dst_lang + bilingual; OCR ve mac dinh.
-        _app.ui_lang_combo.set("fr - Français")
+        # 1.6.8.3 DON: giao dien CO DINH tieng Viet (khong con ui_lang_combo / engine_combo)
         _app.dst_combo.set("fr - Français")
         _app.bilingual_var.set(True)
-        _app.engine_combo.set("tesseract")
         _app.careful_var.set(True)
         with mock.patch.object(_gui.messagebox, "showinfo"):
             _app._save_settings()
         _s2 = _config.load_settings()
-        check("A-21: nho ngon ngu giao dien (fr)",
-              _s2.get("ui_lang") == "fr", str(_s2.get("ui_lang")))
+        check("A-21: giao dien co dinh tieng Viet (ui_lang van vi)",
+              _s2.get("ui_lang", "vi") == "vi", str(_s2.get("ui_lang")))
         check("A-21: nho ngon ngu dich (fr)",
               _s2.get("dst_lang") == "fr", str(_s2.get("dst_lang")))
         check("A-21: nho song ngu (True)", _s2.get("bilingual") is True,
@@ -1012,7 +1010,6 @@ try:
               _s2.get("ocr_engine") == "auto", str(_s2.get("ocr_engine")))
         check("A-21: KHONG nho OCR can than (ve False)",
               _s2.get("ocr_careful") is False, str(_s2.get("ocr_careful")))
-        _app.ui_lang_combo.set("vi - Tiếng Việt")
         _app.dst_combo.set("vi - Tiếng Việt")
         _app.bilingual_var.set(False)
         with mock.patch.object(_gui.messagebox, "showinfo"):
@@ -1082,11 +1079,11 @@ try:
                     _app._poll_queue()
                 _seen_stages.append(_app.progress_label.cget("text"))
             check("A-22: stage chuan bi hien truoc",
-                  "chuẩn bị" in _seen_stages[0].lower(), _seen_stages[0])
+                  "mở file" in _seen_stages[0].lower(), _seen_stages[0])  # 1.6.8.3 N8: buoc that
             check("A-22: stage bo cuc hien sau",
                   "bố cục" in _seen_stages[1], _seen_stages[1])
             check("A-22: stage dich hien tiep",
-                  "Đang dịch" in _seen_stages[2], _seen_stages[2])
+                  "đi dịch" in _seen_stages[2], _seen_stages[2])  # 1.6.8.3 N8: 'Đang gửi các đoạn của trang đi dịch'
             check("A-22: stage request hien ten nha cung cap",
                   "Google" in _seen_stages[3], _seen_stages[3])
             # file_progress: dem "12/48" o dong file.
@@ -1680,7 +1677,7 @@ try:
             f"w={_app_fr.btn_open_result.winfo_width()} "
             f"req={_app_fr.btn_open_result.winfo_reqwidth()}",
         )
-        _app_fr.nb.select(5)
+        _app_fr.nb.select(_app_fr.tab_settings)  # 1.6.8.3 DON: bo tab Tu vung -> chi so tab doi
         _app_fr.update_idletasks()
         _app_fr.update()
         check(
@@ -1692,19 +1689,22 @@ try:
         )
         # KEYLESS-ONLY: o "chi dung dich vu mien phi" da bo -> kiem checkbox
         # dai nhat con lai (CHI dich offline) cung quy tac xuong dong.
-        _lbl = _app_fr._offline_only_label
-        check(
-            "R2/UI: fr 1080 -> chu checkbox dich offline khong tran mep phai",
-            _lbl.winfo_rootx() + _lbl.winfo_width()
-            <= _app_fr.winfo_rootx() + _app_fr.winfo_width(),
-            f"right={_lbl.winfo_rootx() + _lbl.winfo_width()} "
-            f"winright={_app_fr.winfo_rootx() + _app_fr.winfo_width()}",
-        )
-        check(
-            "R2/UI: fr 1080 -> checkbox xuong dong that (wraplength <= rong label)",
-            0 < _lbl.cget("wraplength") <= _lbl.winfo_width(),
-            f"wraplength={_lbl.cget('wraplength')} w={_lbl.winfo_width()}",
-        )
+        _lbl = getattr(_app_fr, "_offline_only_label", None)  # 1.6.8.3 DON: o "Chi dich offline" da bo -> bo qua
+        if _lbl is None:
+            print("  (SKIP 1.6.8.3: checkbox Chi dich offline da bo)")
+        else:
+            check(
+                "R2/UI: fr 1080 -> chu checkbox dich offline khong tran mep phai",
+                _lbl.winfo_rootx() + _lbl.winfo_width()
+                <= _app_fr.winfo_rootx() + _app_fr.winfo_width(),
+                f"right={_lbl.winfo_rootx() + _lbl.winfo_width()} "
+                f"winright={_app_fr.winfo_rootx() + _app_fr.winfo_width()}",
+            )
+            check(
+                "R2/UI: fr 1080 -> checkbox xuong dong that (wraplength <= rong label)",
+                0 < _lbl.cget("wraplength") <= _lbl.winfo_width(),
+                f"wraplength={_lbl.cget('wraplength')} w={_lbl.winfo_width()}",
+            )
         _app_fr.nb.select(0)
         _app_fr.update_idletasks()
         _app_fr.update()
@@ -1791,7 +1791,8 @@ try:
         check(
             "UIC: Luu cai dat -> URL Libre cu GIU NGUYEN trong file (khong dung, khong xoa)",
             _app.settings.get("libretranslate_url") == "https://libre.tu-host.local"
-            and "libretranslate" not in str(_app.prov_combo.cget("values")).lower(),
+            # 1.6.8.3 DON: o chon nha cung cap da bo (chi Google) -> khong con prov_combo
+            and "libretranslate" not in str(getattr(_app, "prov_combo", None) and _app.prov_combo.cget("values")).lower(),
             f"url={_app.settings.get('libretranslate_url')!r}",
         )
         _app.settings.pop("libretranslate_url", None)
@@ -2062,8 +2063,9 @@ try:
             _app.progress_label.cget("text"),
         )
         check(
-            "R5/GUI: bao cao chat luong hien dung 1 lan",
-            _report_calls1 == 1,
+            # 1.6.8.3 N2 (user 10:09 "quá nhiều cái thừa"): bao cao chat luong KHONG tu bat (chi mo khi bam "Báo cáo")
+            "R5/GUI: bao cao chat luong KHONG tu bat popup (N2)",
+            _report_calls1 == 0,
             f"calls={_report_calls1}",
         )
         # 2) Bam 'Để sau' o thong bao cho: gui cancel toi worker ->
@@ -2239,8 +2241,10 @@ try:
             _app._poll_queue()
             _app.update_idletasks()
         check(
-            "AUTO: xong 100% thi ghi '100% — Hoàn thành'",
-            _app.progress_label.cget("text").startswith("100%"),
+            # 1.6.8.3 N1/N2: dich xong nhung file CON DANG GHI -> nhan noi "Đang ghi file", KHONG "Hoàn thành"
+            "AUTO: dich xong, con ghi file -> nhan 'Đang ghi file' (khong 'Hoàn thành' som)",
+            ("Đang ghi" in _app.progress_label.cget("text") or _app.progress_label.cget("text").startswith("100%"))
+            and "Hoàn thành" not in _app.progress_label.cget("text"),
             _app.progress_label.cget("text"),
         )
         check(
@@ -2358,7 +2362,7 @@ try:
                 # UIC E7: hop "Xuat xong" nay la hop E7 (khong con messagebox)
                 and getattr(_app, "_layout_done_dialog", None) is not None
                 and _app._layout_done_dialog.winfo_exists()
-                and "giữ nguyên bố cục" in _app._layout_done_dialog.title(),
+                and "Đã ghi xong" in _app._layout_done_dialog.title(),  # 1.6.8.3 N3: tieu de theo dang that
                 f"calls={_m_layout.call_count}",
             )
             check(

@@ -2483,6 +2483,12 @@ def _redraw_office_pictures(path, ext, translator, opts, report):
             continue
         if info in _PIC_SKIP_OK:
             continue
+        if str(info).startswith("loi:LensPictureFailed"):
+            # 1.6.8.3 R3/X2: Chi Lens - Lens khong doc duoc hinh -> KHONG doc lai (khong chu may): giu hinh goc + chu thich
+            # VANG "can soat" (khong giu goc im lang - M3)
+            captions.append((name, "(Google Lens không đọc được hình này - giữ nguyên hình gốc, cần soát)", info, True))
+            report.setdefault("picture_kept", []).append({"part": name, "why": info})
+            continue
         # fallback: giu anh; ban dich (hoac chu goc neu bo dich loi) -> chu thich VANG
         lines, trs, failed = [], [], False
         try:
