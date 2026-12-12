@@ -352,6 +352,41 @@ def _cell_clusters(tc, flow=(), gap=6.0):
     return out
 
 
+def _bg_diagrams(flow, vecs, img_bb, labels_of, gap=10.0):
+    """FIX-GREAL A: cum net ve (so do) nam TRONG anh nen nhieu chu -> [(khung so do)], [nhan cua so do]. Cum la so do
+    khi co >= 2 nhan, moi nhan <= 60 ky tu (ban dich) va cum < 60 % dien tich anh (khung vien / ke cua hop khong phai)."""
+    if not vecs:
+        return [], []
+    par = list(range(len(vecs)))
+
+    def find(x):
+        while par[x] != x:
+            par[x] = par[par[x]]
+            x = par[x]
+        return x
+
+    for x in range(len(vecs)):
+        for y in range(x + 1, len(vecs)):
+            a, b = vecs[x], vecs[y]
+            if a[0] - gap <= b[2] and b[0] - gap <= a[2] and a[1] - gap <= b[3] and b[1] - gap <= a[3]:
+                par[find(x)] = find(y)
+    grp = {}
+    for x in range(len(vecs)):
+        grp.setdefault(find(x), []).append(vecs[x])
+    rects, labs = [], []
+    for mem in grp.values():
+        bb = [min(v[0] for v in mem), min(v[1] for v in mem), max(v[2] for v in mem), max(v[3] for v in mem)]
+        if _area(bb) >= 0.6 * max(_area(img_bb), 1.0):
+            continue
+        bb = _grow_labels(flow, bb)
+        inn, _ch = labels_of(bb)
+        if len(inn) < 2 or any(len(_nows(flow[i].get("trans_text") or "")) > 60 for i in inn):
+            continue
+        rects.append(list(bb))
+        labs.extend(i for i in inn if i not in labs)
+    return rects, labs
+
+
 def _figures(flow, objs, graphics, stats, gap=4.0, boxes=None, page_size=None):
     """Vung hinh = anh (tru banner) + cum net ve cham nhau (khoang cach <= gap pt) gop lai. Nhan nam trong vung
     (>= 90% dien tich) chi o trong anh. Vung co anh ma nuot > 400 ky tu -> la nen: tach tung anh rieng; vung chi net ve
@@ -443,7 +478,13 @@ def _figures(flow, objs, graphics, stats, gap=4.0, boxes=None, page_size=None):
                 # lap chu da dich), chu dich giu la doan Word ben duoi + dong VANG "chu tren anh giu nguyen ban goc"
                 stats["bg_images"] += 1
                 stats["bg_images_placed"] = stats.get("bg_images_placed", 0) + 1
-                regs.append({"bbox": m[2], "labels": [], "order": m[3], "vector": False, "src_crop": True})
+                # FIX-GREAL A (Roitt tr.88 G-REAL: so do VECTOR Hinh 2.19 nam trong khung nen tim): cum net ve nho trong
+                # anh nen ma moi chu ben trong la NHAN NGAN (<= 60 ky tu) = so do -> giu chu DA DICH cua nhan trong anh
+                # (keep_rects), nhan khong lap thanh doan Word; phan con lai cua anh bo lop chu (doan Word da dich).
+                _kr, _kl = _bg_diagrams(flow, [m2[2] for m2 in mem if m2[0] == "vec" and _inside(m2[2], m[2], 0.9)],
+                                        m[2], labels_of)
+                regs.append({"bbox": m[2], "labels": _kl, "order": m[3], "vector": False, "src_crop": True,
+                             "keep_rects": _kr})
     # V168-NEXT-5c: anh cat 'so giu goc' (scan_kept_crop) da nam TRON trong vung hinh scan da noi nhan -> bo vung rieng
     # cua no (anh vung hinh da chua so do; giu ca 2 = LAP so trong Word)
     _sf = [g for g in regs if g.get("scan_fig")]
@@ -732,7 +773,8 @@ def plan(struct, lang="vi"):
                 g = regs[i]
                 labs = [flow[x] for x in g["labels"]]
                 it = {"kind": "image", "page": n, "bbox": g["bbox"], "spots": [], "vector": g["vector"],
-                      "lab_rects": [_rb(r) for r in labs], "src_crop": bool(g.get("src_crop"))}
+                      "lab_rects": [_rb(r) for r in labs], "src_crop": bool(g.get("src_crop")),
+                      "keep_rects": list(g.get("keep_rects") or [])}
                 for r in labs:
                     for fr in r.get("flag_rects") or []:
                         add_spot({"page": n, "why": fr[4], "text": r.get("trans_text") or "", "where": "image",
@@ -888,7 +930,10 @@ def _set_font(run, name=FONT):
         rf.set(qn(a), name)
 
 
-def _crop_png(pdf, page_no, bbox, dpi=DPI, pad=2.0, crop=None):
+def _crop_png(pdf, page_no, bbox, dpi=DPI, pad=2.0, crop=None, strip_text=False, keep=None):
+    """strip_text (FIX-GREAL A): anh nen nhieu chu cat tu trang GOC -> bo LOP CHU (giu anh, net ve, shading) truoc khi
+    cat - chu da la doan Word da dich ben duoi (truoc: anh mang ca ~3.800 ky tu tieng Anh, Roitt tr.88 G-REAL). Cung
+    cach go chu da dung o _redact_backgrounds (pdf_translate, FIXEYE-1). Loi -> cat nhu cu."""
     import fitz  # noqa: PLC0415
 
     pg = pdf[page_no - 1]
@@ -896,6 +941,32 @@ def _crop_png(pdf, page_no, bbox, dpi=DPI, pad=2.0, crop=None):
         r = fitz.Rect(*crop[:4]) & pg.rect
     else:
         r = fitz.Rect(bbox[0] - pad, bbox[1] - pad, bbox[2] + pad, bbox[3] + pad) & pg.rect
+    if strip_text:
+        tmp = None
+        try:
+            tmp = fitz.open()
+            tmp.insert_pdf(pdf, from_page=page_no - 1, to_page=page_no - 1)
+            tp = tmp[0]
+            if keep:
+                # chi go chu NGOAI khung so do (keep): tung span co tam nam ngoai moi khung keep
+                _kr = [fitz.Rect(*k[:4]) for k in keep]
+                for _b in tp.get_text("dict")["blocks"]:
+                    for _l in _b.get("lines") or ():
+                        for _s in _l.get("spans") or ():
+                            _sr = fitz.Rect(_s["bbox"])
+                            _c = fitz.Point((_sr.x0 + _sr.x1) / 2, (_sr.y0 + _sr.y1) / 2)
+                            if _s.get("text", "").strip() and not any(k.contains(_c) for k in _kr):
+                                tp.add_redact_annot(_sr, fill=False)
+            else:
+                tp.add_redact_annot(tp.rect, fill=False)
+            tp.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_NONE)
+            pix = tp.get_pixmap(clip=r, dpi=dpi, alpha=False, annots=False)
+            return pix.tobytes("png"), r.width
+        except Exception:  # noqa: BLE001 - go chu loi -> cat nhu cu (khong mat anh)
+            pass
+        finally:
+            if tmp is not None:
+                tmp.close()
     pix = pg.get_pixmap(clip=r, dpi=dpi, alpha=False)
     return pix.tobytes("png"), r.width
 
@@ -1103,14 +1174,20 @@ def build_docx(struct_path, pdf_path, out_path, opts=None):
                 continue
             if k in ("image", "formula", "table_image"):
                 _from_src = bool(it.get("src_crop")) and srcpdf is not None
-                png, wpt = _crop_png(srcpdf if _from_src else pdf, it["page"], it["bbox"], dpi, crop=it.get("crop"))
+                _keep = it.get("keep_rects") if it.get("src_crop") else None
+                if _keep:  # FIX-GREAL A: anh nen co so do -> cat tu trang DA DICH, chi giu chu trong khung so do
+                    png, wpt = _crop_png(pdf, it["page"], it["bbox"], dpi, crop=it.get("crop"), strip_text=True,
+                                         keep=_keep)
+                else:
+                    png, wpt = _crop_png(srcpdf if _from_src else pdf, it["page"], it["bbox"], dpi, crop=it.get("crop"),
+                                         strip_text=_from_src)
                 p = doc.add_paragraph()
                 run = p.add_run()
                 run.add_picture(io.BytesIO(png), width=min(int(Pt(wpt)), int(text_w)))
                 if it.get("src_crop"):
                     # 1.6.8.3 M1: anh giu nguyen (chu tren anh la ban goc) -> 1 dong VANG noi ro, ban dich o cac doan sau
                     _cp = doc.add_paragraph()
-                    _cr = _cp.add_run("[Ảnh gốc - chữ trên ảnh giữ nguyên bản gốc; bản dịch ở các đoạn bên dưới - cần soát]")
+                    _cr = _cp.add_run("[Ảnh nền gốc (đã bỏ lớp chữ; chữ in liền trong ảnh, nếu có, giữ nguyên bản gốc) - bản dịch ở các đoạn bên dưới - cần soát]")
                     _set_font(_cr)
                     _cr.font.size = Pt(8)
                     _cr.font.highlight_color = WD_COLOR_INDEX.YELLOW

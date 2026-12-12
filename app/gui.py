@@ -6477,6 +6477,10 @@ class App(_BASE_TK):
                     has = False
                 if has:
                     ph[f] = FILE_PHASE_SAVED
+                elif f in (getattr(self, "_export_cancelled_srcs", None) or set()):
+                    # FIX-GREAL K2b (G-REAL 12/12: Dung han giua luc ghi -> dong file hien 'Xong · có chỗ cần soát'
+                    # du khong co file) -> 'Đã dừng'
+                    ph[f] = FILE_PHASE_STOPPED
                 else:
                     ph.pop(f, None)
         try:
@@ -9850,6 +9854,23 @@ class App(_BASE_TK):
         files = [f for f in files if file_kind(f) in kinds]
         if not files:
             return ""
+        # FIX-GREAL (G-REAL 12/12 loi nho 3): dang dich / dang GHI file -> giu nguyen dong da bao (truoc: file dau vua tao
+        # tren dia la ten tinh lai nhay sang '(2)' = ten cua LAN CHAY SAU, gay hieu nham)
+        try:  # khoa gom ca lua chon 'Xuất ra' / noi luu (doi giua chung -> tinh lai ngay)
+            _ck = (tuple(files), tuple(kinds), tuple(str(out_format_of(self.settings, k)) for k in kinds),
+                   repr(sorted((k, str(v)) for k, v in (self.settings or {}).items()
+                               if k.startswith(("save_", "out_", "bilingual")))))
+        except Exception:  # noqa: BLE001
+            _ck = None
+        _busy = False
+        try:
+            _jt, _lt = getattr(self, "job_thread", None), getattr(self, "_layout_thread", None)
+            _busy = bool((_jt is not None and _jt.is_alive()) or (_lt is not None and _lt.is_alive()))
+        except Exception:  # noqa: BLE001
+            _busy = False
+        _cache = getattr(self, "_will_out_cache", None)
+        if _busy and _ck is not None and _cache and _cache[0] == _ck:
+            return _cache[1]
         from . import save_open
 
         lang = (getattr(self, "_job_opts", None) or {}).get("dst_lang") or self.settings.get("dst_lang") or "vi"
@@ -9874,6 +9895,7 @@ class App(_BASE_TK):
         txt = self.t("will_out", what=what, where=where)
         if len(kinds) > 1:
             txt += " — " + self._outfmt_summary(kinds)
+        self._will_out_cache = (_ck, txt)
         return txt
 
     def _on_outfmt_pick(self, _e=None):
@@ -10612,6 +10634,7 @@ class App(_BASE_TK):
         self._finish_office_missing = set()
         self._job_flag_n = 0
         self._export_cancelled_name = None
+        self._export_cancelled_srcs = set()  # FIX-GREAL K2b
         self._export_error = None
         self._deferred_batch = None
         self._hide_finish_bar()
@@ -10644,10 +10667,19 @@ class App(_BASE_TK):
                 s=opts["src_lang"],
                 d=opts["dst_lang"],
                 sp=opts["specialty"],
-                e=opts["ocr_engine"],
+                e=self._ocr_log_label(opts),
                 c=self.t("log_careful_on") if opts["ocr_careful"] else "",
             )
         )
+
+    def _ocr_log_label(self, opts):
+        """FIX-GREAL (G-REAL 12/12 loi nho): dong 'Bat dau' ghi 'OCR auto' (ocr_engine cu luon bi ep 'auto') du bo doc
+        that la Chi Lens -> ghi ten che do doc THAT (cung nhan voi menu). Loi -> gia tri cu."""
+        try:
+            _l = str(self.t("or_" + config.ocr_reader_of(self.settings)))
+            return re.sub(r"^\s*OCR\s*:\s*", "", _l)  # log_start da co chu 'OCR '
+        except Exception:  # noqa: BLE001
+            return opts.get("ocr_engine", "")
 
     def _wire_translator_waits(self, tr=None):
         """realfix D2: noi translator voi nut Dung (should_stop) va xoa lenh
@@ -10665,6 +10697,20 @@ class App(_BASE_TK):
         try:
             tr.should_stop = self._translator_should_stop
         except Exception:
+            pass
+        try:  # FIX-GREAL K1: luong dich dung TAI CHO trong translator (hold_while_paused) -> bao 'paused_idle'
+            tr.on_paused_idle = self._translator_paused_idle
+        except Exception:
+            pass
+
+    def _translator_paused_idle(self):
+        """FIX-GREAL K1 (G-REAL 12/12 08:30-08:32: bam Tam dung, luong dich dung o lan goi Google ke tiep trong
+        online_policy.hold_while_paused - khong qua _wait_if_paused nen khong ai bao 'paused_idle' -> dong trang thai
+        ket 'Đang tạm dừng…' toi luc Tiep tuc). Goi tu luong dich; chi xep 1 tin vao hang doi giao dien."""
+        try:
+            if self._user_pause.is_set():
+                self.job_queue.put(("paused_idle", None))
+        except Exception:  # noqa: BLE001
             pass
 
     def _translator_should_stop(self):
@@ -10818,6 +10864,12 @@ class App(_BASE_TK):
         saved = list(dict.fromkeys(saved))
         self._end_export_phase()
         unf = list(getattr(self, "_hard_unfinished", None) or [])
+        # FIX-GREAL K2b: file dich xong nhung DUNG GHI giua chung (chua tao file) cung la 'Chua xong' (truoc: 'Chưa xong:
+        # không có' canh 'Đã dừng ghi … — chưa tạo file' = mau thuan)
+        for _cs in sorted(getattr(self, "_export_cancelled_srcs", None) or (), key=natural_key):
+            if _cs not in unf:
+                unf.append(_cs)
+        self._export_cancelled_srcs = set()
         none = self.t("stopped_none")
         _cx = getattr(self, "_export_cancelled_name", None)
         if _cx and not saved:
@@ -14303,6 +14355,10 @@ class App(_BASE_TK):
                     except LayoutExportCancelled:  # G-24: user bam Dung khi dang xuat -> dung sach (tep .tmp da xoa)
                         _m = self.t("log_layout_cancelled", f=os.path.basename(src))
                         self._export_cancelled_name = os.path.basename(dst)  # 1.6.8.3 K2: noi ro file chua tao
+                        try:  # FIX-GREAL K2b: dong file nay -> 'Đã dừng' (khong 'Xong' khi chua co file)
+                            self._export_cancelled_srcs = (getattr(self, "_export_cancelled_srcs", None) or set()) | {src}
+                        except Exception:  # noqa: BLE001
+                            pass
                         summaries.append(_m)
                         self.job_queue.put(("log", "⚠ " + _m))
                         break

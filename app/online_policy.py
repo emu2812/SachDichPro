@@ -218,9 +218,19 @@ class OnlinePolicy:
         """Dang "Tạm dừng": giu luong dich TAI CHO (khong request nao di ra,
         khong doan nao bi ha cap) toi khi "Tiếp tục dịch"; "Dừng" trong luc do
         -> OnlineWaitStopped."""
+        _told = False
         while self.paused:
             if self._stop_req or self._external_stop():
                 break
+            if not _told:
+                # FIX-GREAL K1: luong dich da dung han tai day (0 request) -> bao GUI 1 lan ('Đã tạm dừng')
+                _told = True
+                _hook = getattr(self.tr, "on_paused_idle", None)
+                if callable(_hook):
+                    try:
+                        _hook()
+                    except Exception:  # noqa: BLE001
+                        pass
             self._resumed.wait(TICK)
         if self._stop_req or self._external_stop():
             raise self.interrupted("stop")

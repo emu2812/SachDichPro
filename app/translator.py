@@ -761,6 +761,21 @@ SHORT_DETECT_CHARS = 60
 _PH_ANY_RE = re.compile(r"__[A-Za-z]{2,4}F?\d+__")
 
 
+def _not_target_vi_short(text, dst):
+    """FIX-GREAL C: khoi ngan tren trang tieng Viet ma CHAC KHONG phai tieng Viet: khong co ky tu chi tieng
+    Viet co (dau thanh/dau phu, d gach) va co it nhat 1 tu chu cai >= 2 ky tu khong the la am tiet tieng Viet
+    ("CLINICAL", "SEVENTH"). Chi ap dung khi ngon ngu dich la 'vi'. Placeholder bao ve bi bo truoc khi xet."""
+    if str(dst or "").split("-")[0].lower() != "vi":
+        return False
+    t = _PH_ANY_RE.sub(" ", text or "")
+    if any(ord(ch) > 127 and ch.isalpha() for ch in t):
+        return False  # co chu Viet (hoac chu khac) -> giu cach cu
+    from .vi_syllable import is_syllable
+
+    words = [w for w in re.findall(r"[A-Za-z]+", t) if len(w) >= 2]
+    return any(not is_syllable(w) for w in words)
+
+
 def _hint_script_ok(text, lang):
     """fix45 final S4: goi y ngon ngu cua trang chi dung cho khoi CUNG he chu (khoi
     \"图1\" trong sach tieng Anh KHONG duoc gan \"en\"). Khong co chu cai nao
@@ -2645,8 +2660,11 @@ class Translator:
                 if reason == "offline" and self.online_policy.abort_reason() is None:
                     # FIXC5: cat vi chinh sach DA NHO, khong phai user vua bam.
                     log_event("INFO", "E-NET-03", "Đã nhớ 'Dịch offline ngay' - dừng chờ xác minh Google, dịch tiếp offline", {"reason": reason})
-                else:
+                elif getattr(self, "browser_verification_active", False):
                     log_event("INFO", "E-NET-03", "Người dùng đã chọn - dừng chờ xác minh Google ngay", {"reason": reason})
+                else:
+                    # FIX-GREAL (G-REAL 12/12 loi nho): khong co xac minh nao dang cho -> khong ghi 'cho xac minh'
+                    log_event("INFO", "E-NET-03", "Người dùng đã chọn - huỷ yêu cầu Google đang chờ", {"reason": reason})
                 raise self.online_policy.interrupted(reason) from None
             self.defer_google_verification()
             raise
@@ -3925,6 +3943,13 @@ class Translator:
         # "Principal molecular forms", "Serum (~...), tissues" -> ngon ngu khac) -> moi
         # khoi thanh 1 nhom ngon ngu rieng = 1 request rieng, va Google nhan sai
         # ngon ngu goc. Cung he chu voi trang -> dung ngon ngu cua trang.
+        if hint_ok and dst and str(hint).split("-")[0].lower() == str(dst).split("-")[0].lower() \
+                and _not_target_vi_short(text, dst):
+            # FIX-GREAL C (G-REAL 12/12 bia 2pdf: "CLINICAL", "SEVENTH EDITION" qua ngan de doan -> lay
+            # ngon ngu trang 'vi' (bia co 1 dong tieng Viet) -> gui Google vi->vi -> tra y nguyen -> giu goc +
+            # vang). Khoi KHONG co dau tieng Viet va co tu khong the la am tiet tieng Viet -> de Google tu nhan
+            # ngon ngu ("auto"); khoi tieng Viet that van tra y nguyen nhu truoc (khong te hon).
+            return "auto"
         if hint_ok:
             return hint
         return detected or "auto"

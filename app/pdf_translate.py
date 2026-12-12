@@ -1994,6 +1994,19 @@ def _block_direction(block):
     return None
 
 
+def _rot_has_script(block):
+    """FIX-GREAL B: khoi XOAY co chi so tren/duoi (span co chu nho hon < 85 % span lon nhat cung dong, vd '10' + '7' =
+    10^7, 'FcγRI' + 'a') -> viet xoay khong giu duoc chi so (10^7 thanh '107' = sai so) -> nguoi goi giu goc + vang."""
+    for line in block.get("spans", []):
+        sz = [float(sp.get("size") or 0) for sp in line if (sp.get("text") or "").strip()]
+        if len(sz) < 2:
+            continue
+        big = max(sz)
+        if any(v < 0.85 * big for v in sz):
+            return True
+    return False
+
+
 def _allocate_units(total, counts):
     """Chia total don vi cho cac run theo ty le counts (largest
     remainder de tong dung bang total). Run co noi dung nhung bi chia
@@ -5610,10 +5623,25 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
             to_write.append({"block": b, "trans": _xpt[0], "kind": "block", "formula": _xpt[1], "idx": i,
                              "xcol_pair": b.get("_xcol_pid"), **({"xpage_head": _xpg_bhead[i]} if i in _xpg_bhead else {})})
             continue
+        # FIX-GREAL B (G-REAL 12/12 Roitt tr.102 Bang 3.2 in XOAY: khoi xoay co chu Hy Lap / chi so di duong ATOM /
+        # GIU CHO CONG THUC - 2 duong nay chi viet NGANG -> 48 cum dich viet ngang trong cot doc hep, 0,7-8 pt).
+        # Khoi xoay: chi so tren/duoi (khong viet xoay dung duoc) -> GIU GOC + vang; con lai -> duong chu thuong
+        # (viet XOAY theo huong dong goc, A-123), khong qua atom / giu cho cong thuc.
+        _rot_plain = False
+        if not rtl and _block_direction(b) is not None:
+            if _rot_has_script(b):
+                report["skipped_blocks"] += 1
+                _note_skip("khong_vua_khung")
+                report["warnings"].append(
+                    f"Trang {pno + 1}: khối chữ xoay có chỉ số trên/dưới - giữ nguyên bản gốc (tô vàng): {bref}")
+                if _fl_cur[0] is not None:
+                    _flag_add(report, pno, _fl_cur[0], "kept")
+                continue
+            _rot_plain = True
         # fix45 digital_b: cong thuc noi dong co chi so/bien nghieng ->
         # atom (ve lai glyph). Placeholder hong / loi -> duong cu ben duoi.
         try:
-            _at = None if rtl else _inline_atoms(b)
+            _at = None if (rtl or _rot_plain) else _inline_atoms(b)
         except Exception as _e_sw:
             log_event("WARNING", "E-LAY-01", f"FIX-F9d: inline atoms loi (khong im lang): {type(_e_sw).__name__}: {_e_sw}")
             _at = None
@@ -5689,7 +5717,7 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
                 continue
         # A-16: block hon hop prose + cong thuc noi dong: dich prose,
         # giu cong thuc bang placeholder, khoi phuc sau khi dich.
-        segs = _formula_segments(b)
+        segs = None if _rot_plain else _formula_segments(b)  # FIX-GREAL B: khoi xoay -> chu thuong
         _st_tags = None
         _st_runs = None
         if segs is not None:
@@ -13318,6 +13346,66 @@ def _dnh_number_errors(sp, dp, pno, plan, nc_text=None):
         return []
 
 
+def _dnh_px_prep(sp, dp, rect):
+    """FIX-GREAL A: render goc/da viet + ban do NEN PHANG cua 1 vung loi MOT lan (moi khoi chi cat lat tu day)."""
+    import numpy as np
+
+    from .output_audit import DNH_PIX_DIFF
+
+    a = sp.get_pixmap(clip=rect, dpi=72, alpha=False, annots=False)
+    b = dp.get_pixmap(clip=rect, dpi=72, alpha=False, annots=False)
+    h, w = min(a.h, b.h), min(a.w, b.w)
+    if h <= 0 or w <= 0:
+        return None
+    A = np.frombuffer(a.samples, np.uint8).reshape(a.h, a.w, a.n)[:h, :w, :3].astype(np.int16)
+    B = np.frombuffer(b.samples, np.uint8).reshape(b.h, b.w, b.n)[:h, :w, :3].astype(np.int16)
+    P = np.pad(A, ((1, 1), (1, 1), (0, 0)), mode="edge")
+    lo, hi = A.copy(), A.copy()
+    for dy in (0, 1, 2):
+        for dx in (0, 1, 2):
+            S = P[dy:dy + h, dx:dx + w]
+            lo, hi = np.minimum(lo, S), np.maximum(hi, S)
+    flat = ((hi - lo) <= DNH_PIX_DIFF).all(axis=2)
+    ch = np.abs(A - B).max(axis=2) > DNH_PIX_DIFF
+    return (fitz.Rect(rect), w / max(rect.width, 1e-6), h / max(rect.height, 1e-6), flat, ch)
+
+
+def _dnh_px_damage(sp, dp, rect, masks, prep=None):
+    """FIX-GREAL A (G-REAL 12/12 Roitt tr.88 that: trang tom tat NEN TIM cuoi chuong - 22 khoi giu goc vi ban dich ve
+    len khung mau bi tinh la 'hong hinh'; moi chuong Roitt co trang nhu vay). Pixel doi trong khung (goc + da viet) cua
+    1 khoi chi la HONG HINH khi o ban goc pixel do nam tren CHI TIET HINH (lan can 3x3 khong phang: chenh > DNH_PIX_DIFF)
+    - chu dich ve len NEN PHANG (khung mau, dai mau) la theo thiet ke. Vung phang bi doi GAN HET (> 50 % pixel phang cua
+    vung - vd o to trang/che mau de len nen mau) van la hong. Tra so pixel hong (0 = khong hong).
+    prep = _dnh_px_prep cua vung loi chua rect (render 1 lan cho moi khoi - nhanh nhu do cu)."""
+    import numpy as np
+
+    pr = prep or _dnh_px_prep(sp, dp, rect)
+    if pr is None:
+        return 0
+    R0, sx, sy, FL, CH = pr
+    H, W = FL.shape
+    x0, y0 = max(0, int((rect.x0 - R0.x0) * sx)), max(0, int((rect.y0 - R0.y0) * sy))
+    x1, y1 = min(W, int(np.ceil((rect.x1 - R0.x0) * sx))), min(H, int(np.ceil((rect.y1 - R0.y0) * sy)))
+    if x1 <= x0 or y1 <= y0:
+        return 0
+    flat, ch = FL[y0:y1, x0:x1], CH[y0:y1, x0:x1].copy()
+    for t in masks:
+        t2 = t & rect
+        if t2.is_empty:
+            continue
+        a0, b0 = max(0, int((t2.x0 - R0.x0) * sx) - x0), max(0, int((t2.y0 - R0.y0) * sy) - y0)
+        a1, b1 = int(np.ceil((t2.x1 - R0.x0) * sx)) - x0, int(np.ceil((t2.y1 - R0.y0) * sy)) - y0
+        if a1 > a0 and b1 > b0:
+            ch[b0:b1, a0:a1] = False
+            flat = flat.copy() if flat.base is FL else flat
+            flat[b0:b1, a0:a1] = False  # vung bi che: khong tinh vao mau so 'phang'
+    n_detail = int((ch & ~flat).sum())
+    n_flat = int((ch & flat).sum())
+    if n_flat and n_flat > 0.5 * int(flat.sum()):
+        return n_detail + n_flat
+    return n_detail
+
+
 def _dnh_blocks_hit(report, pno, bad, keep, pages=None, nums_out=None, scan=False):
     """Khung goc cac khoi DA VIET ma khung viet / khung goc cham vung hong -> {bb: ly do}.
 
@@ -13356,11 +13444,21 @@ def _dnh_blocks_hit(report, pno, bad, keep, pages=None, nums_out=None, scan=Fals
                     masks = _src_text_masks(sp)
                 mk = masks if code == "E-IMAGE-DAMAGED" else ()
                 fine = []
+                _prep = {}  # FIX-GREAL A: render vung loi 1 lan
+
+                def _cnt(_sp, _dp, _rr, _mk, _r):
+                    if code != "E-IMAGE-DAMAGED":
+                        return _changed_px(_sp, _dp, _rr, _mk)
+                    _k = tuple(_r)
+                    if _k not in _prep:
+                        _prep[_k] = _dnh_px_prep(_sp, _dp, _r)
+                    return _dnh_px_damage(_sp, _dp, _rr, _mk, _prep[_k])
+
                 for bb, boxes in plan:
                     if bb not in hits or bb in _untouched:
                         continue
                     for bx in boxes:
-                        if any(not (bx & r).is_empty and (_changed_px(sp, dp, bx & r, mk) or 0) > 0 for r in rs):
+                        if any(not (bx & r).is_empty and (_cnt(sp, dp, bx & r, mk, r) or 0) > 0 for r in rs):
                             fine.append(bb)
                             break
                 # 1.6.8.3: loi PIXEL chi quy cho khoi CO pixel doi that trong khung (goc + da viet) cua no. Khong khoi nao
@@ -13368,7 +13466,8 @@ def _dnh_blocks_hit(report, pno, bad, keep, pages=None, nums_out=None, scan=Fals
                 # khong khoi nao co pixel doi trong khung: trang scan / chu ve tren hinh (theo thiet ke) -> khong quy cho
                 # khoi nao (chot se phan loai 1 lan); trang chu co pixel doi NGOAI moi khung chu -> cach cu (cham khung bao)
                 if not fine and not scan and not _dnh_pix_by_design(
-                        e, sp, dp, False, (report.get("_dnh_plan") or {}).get(pno)):
+                        e, sp, dp, False, (report.get("_dnh_plan") or {}).get(pno),
+                        src_masks=masks if code == "E-IMAGE-DAMAGED" else None):
                     fine = hits
                 hits = fine
             except Exception as _e_sil:  # noqa: BLE001 - do pixel loi -> giu cach cu (cham khung bao)
@@ -13484,7 +13583,7 @@ def _changed_px_robust(sp, dp, rect, masks):
     return n, (rect.x0 + xs.min(), rect.y0 + ys.min(), rect.x0 + xs.max() + 1, rect.y0 + ys.max() + 1)
 
 
-def _dnh_pix_by_design(e, sp, dp, scan, plan=None):
+def _dnh_pix_by_design(e, sp, dp, scan, plan=None, src_masks=None):
     """1.6.8.3 (user 20:36/21:42 "phai biet gioi han san"): loi PIXEL khong quy duoc cho khoi nao - phan loai 1 LAN:
     - trang SCAN: moi thay doi cua app deu qua don vi (vung xoa + chu ve, da ghi khung) -> pixel doi ngoai moi don vi =
       nhieu render lai anh trang -> True (bo, ghi log).
@@ -13499,7 +13598,8 @@ def _dnh_pix_by_design(e, sp, dp, scan, plan=None):
         from .output_audit import DNH_PIX_MIN, DNH_TEXT_MARGIN, _src_text_masks
 
         m = DNH_TEXT_MARGIN
-        masks = _src_text_masks(sp)
+        # FIX-GREAL A (toc do): dung lai mat na chu goc da tinh o _dnh_blocks_hit (cung ham, cung trang)
+        masks = list(src_masks) if src_masks is not None else _src_text_masks(sp)
         # khung "da viet" cua tung khoi (o nen chu nhat theo co chu - xu ly chu tren hinh/bia) = thay doi theo thiet ke
         # (PC P7 2pdf: o nen cua tieu de tren dai anh bia nam ngoai khung span -> bi coi hong that -> giu goc tieu de)
         # + le theo co chu (chu dich co the cao/rong hon chu goc: o nen + net chu tran ra ~1/2 dong) - PC P8 2pdf: le 1.5 pt
@@ -13518,7 +13618,8 @@ def _dnh_pix_by_design(e, sp, dp, scan, plan=None):
                     masks.append(bx + (-pd, -pd, pd, pd))
             except Exception:  # noqa: BLE001
                 continue
-        for b in dp.get_text("dict")["blocks"]:
+        # FIX-GREAL A (toc do, PC 2pdf: "dict" mac dinh trich ca DU LIEU ANH cua bia ~1,2 s): chi can khung span chu
+        for b in dp.get_text("dict", flags=fitz.TEXTFLAGS_TEXT)["blocks"]:
             for ln in b.get("lines") or ():
                 for sx_ in ln.get("spans") or ():
                     if (sx_.get("text") or "").strip():
