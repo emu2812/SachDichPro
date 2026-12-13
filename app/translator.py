@@ -776,6 +776,18 @@ def _not_target_vi_short(text, dst):
     return any(not is_syllable(w) for w in words)
 
 
+def _effective_src(text, src, dst):
+    """FIX-GREAL C2 (G-REAL that 2026-12-13, bia 2pdf): lop tren co the da chot ngon ngu
+    goc cua CA TRANG thanh 'vi' (translate_text doan tai lieu = vi, trang scan OCR doan
+    = vi) roi truyen src='vi' xuong tung khoi -> _resolve_src giu nguyen (src != 'auto')
+    -> khoi tieng Anh ngan ("CLINICAL") gui Google vi->vi, tra y nguyen. Khoi chac khong
+    phai tieng Viet thi nguon hieu luc la 'auto' du lop tren chot gi; khoa cache cung
+    theo 'auto' nen ban vi->vi y nguyen cu (1.6.8.2) khong con duoc tra lai."""
+    if str(src or "").split("-")[0].lower() == "vi" and _not_target_vi_short(text, dst):
+        return "auto"
+    return src
+
+
 def _hint_script_ok(text, lang):
     """fix45 final S4: goi y ngon ngu cua trang chi dung cho khoi CUNG he chu (khoi
     \"图1\" trong sach tieng Anh KHONG duoc gan \"en\"). Khong co chu cai nao
@@ -3926,6 +3938,7 @@ class Translator:
         khop voi luc dich tung khoi. src != "auto" -> giu nguyen; "auto" -> doan
         duoc thi dung; khoi qua ngan -> ngon ngu cua trang (src_lang_hint, dung chu
         viet); con lai "auto"."""
+        src = _effective_src(text, src, dst)
         if src != "auto":
             return src
         detected = detect_language(text)
@@ -3999,23 +4012,24 @@ class Translator:
             # Cung khoa voi translate_paragraph (VI translate_many: keys =
             # normalise_number_abbreviation(text)).
             para = normalise_number_abbreviation(para)
+            _psrc = _effective_src(para, src, dst)  # FIX-GREAL C2: cung khoa voi translate_paragraph
             try:
-                if self.tm.get(para, src, dst, specialty, glossary, _mg, _provider):
+                if self.tm.get(para, _psrc, dst, specialty, glossary, _mg, _provider):
                     continue
-                if self._flag_memo_has(para, src, dst, specialty, glossary, _mg, _provider):
+                if self._flag_memo_has(para, _psrc, dst, specialty, glossary, _mg, _provider):
                     continue  # PREP-8 lean 1: da co ban (co co) trong phien -> khong gui lai
                 if self._ctx_lookup(para, dst, self._ctx_cfg(specialty, glossary, _mg, _provider)) is not None:
                     continue  # FIXEYE-4 RC2: da co ban luot 1 (du ngu canh) -> khong gui lai
-                if self._heading_gloss(para, src, dst) is not None or self._label_gloss(para, src, dst) is not None:
+                if self._heading_gloss(para, _psrc, dst) is not None or self._label_gloss(para, _psrc, dst) is not None:
                     continue  # FIXEYE-3/4: tieu de / nhan theo tu dien - khong gui Google
-                text = self._protect_para(para, glossary, specialty, src)[0]
+                text = self._protect_para(para, glossary, specialty, _psrc)[0]
             except Exception:  # noqa: BLE001 - lay truoc khong bao gio lam hong trang
                 continue
             if not text.strip():
                 continue
             if _nothing_to_translate(text):
                 continue  # 1.6.8.2 D12: doan chi con placeholder/so/dau cau -> KHONG gui Google (ca trong lo gop)
-            _src = self._resolve_src(text, src, dst)  # FIXT-4: cung khoa voi translate_raw
+            _src = self._resolve_src(text, _psrc, dst)  # FIXT-4: cung khoa voi translate_raw
             chunks = _split_google_chunks(text)
             if len(chunks) != 1:
                 continue
@@ -4056,20 +4070,21 @@ class Translator:
             if not para or not para.strip():
                 continue
             para = normalise_number_abbreviation(para)
+            _psrc = _effective_src(para, src, dst)  # FIX-GREAL C2
             try:
-                if self.tm.get(para, src, dst, specialty, glossary, _mg, _provider):
+                if self.tm.get(para, _psrc, dst, specialty, glossary, _mg, _provider):
                     continue
-                if self._flag_memo_has(para, src, dst, specialty, glossary, _mg, _provider):
+                if self._flag_memo_has(para, _psrc, dst, specialty, glossary, _mg, _provider):
                     continue  # PREP-8 lean 1: da co ban (co co) trong phien -> khong gui lai
                 if self._ctx_lookup(para, dst, self._ctx_cfg(specialty, glossary, _mg, _provider)) is not None:
                     continue
-                text, slots, slot_open, _pg, _terms = self._protect_para(para, glossary, specialty, src)
+                text, slots, slot_open, _pg, _terms = self._protect_para(para, glossary, specialty, _psrc)
                 g, type_n = self._gloss_dict_for(dst)
             except Exception:  # noqa: BLE001
                 continue
             if not g or not text.strip():
                 continue
-            _src = self._resolve_src(text, src, dst)  # FIXT-4: cung khoa voi translate_raw
+            _src = self._resolve_src(text, _psrc, dst)  # FIXT-4: cung khoa voi translate_raw
             chunks = _split_google_chunks(text)
             if len(chunks) != 1:
                 continue
@@ -4300,7 +4315,7 @@ class Translator:
 
     def _translate_paragraph_out(self, para, src, dst, glossary=None, specialty="general"):
         out = self._translate_paragraph_core(para, src, dst, glossary, specialty)
-        _src = src
+        _src = _effective_src(para, src, dst)  # FIX-GREAL C2
         if _src == "auto" and isinstance(out, str):
             # cung cach translate_raw doan (doan / goi y ngon ngu cua trang)
             _src = detect_language(para) or (
@@ -4389,6 +4404,7 @@ class Translator:
         # "ref. no. 305" -> "ref. KHÔNG. 305"). Khoa TM = text da chuan hoa,
         # nhu VI (ban dich sai cu cua doan co "no.<so>" khong con duoc dung).
         para = normalise_number_abbreviation(para)
+        src = _effective_src(para, src, dst)  # FIX-GREAL C2: khoa cache + duong dich cung 'auto'
         # Key cache phai phan anh dung cau hinh dich hien tai (M-1):
         # co tu dien y khoa + provider nao - doi 1 trong 2 ma tra
         # cache cu thi ban dich sai.
