@@ -1470,17 +1470,6 @@ def open_inspect_page(browser, popen=None):
         return False
 
 
-def wait_real_profile(key, timeout=300.0, poll=1.0, cancel=None, user_data_dir=None):
-    """Cho user bat cong tac: poll DevToolsActivePort + cong nghe. Tra
-    status dict cuoi cung."""
-    deadline = time.time() + float(timeout)
-    st = real_profile_status(key, user_data_dir)
-    while st["state"] != "ready" and time.time() < deadline:
-        if cancel is not None and cancel():
-            break
-        time.sleep(poll)
-        st = real_profile_status(key, user_data_dir)
-    return st
 
 
 # ------------------------------------------------------------------ client cung giao dien GoogleBrowserWorker

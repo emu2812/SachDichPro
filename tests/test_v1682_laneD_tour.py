@@ -285,13 +285,6 @@ def t4():
           and g.get("antigen") == "kháng nguyên", (r1, st, g))
 
 
-def t5():
-    a.nb.select(a.tab_vocab)
-    DLG["ask"] = ["opsonin", "chất opsonin"]
-    a._vocab_add()
-    rows = [a.vocab_tree.item(i, "values") for i in a.vocab_tree.get_children()]
-    shot(a, "T05_tu_vung")
-    check("T5 Tu vung: them tu -> co trong bang", any(r and r[0] == "opsonin" for r in rows), rows[:5])
 
 
 def t6():
@@ -315,16 +308,6 @@ def t6():
     check("T6 che do toi: bat -> nen doi (toi hon); tat -> ve lai", bg1 != bg0 and a.cget("bg") == bg0, (bg0, bg1))
 
 
-def t7():
-    before = set(a.winfo_children())
-    a._show_first_guide(mark=False)
-    a.update()
-    tops = [w for w in a.winfo_children() if w not in before and w.winfo_class() == "Toplevel"]
-    if tops:
-        shot(tops[0], "T07_huong_dan_lan_dau")
-        for w in tops:
-            w.destroy()
-    check("T7 huong dan lan dau hien cua so", bool(tops))
 
 
 def t8():
@@ -404,7 +387,7 @@ def t13():
     check("T13 Doc sach: trang sau -> hien ban dich trang 2", "GG:" in t and "Complement" in t, t[:120])
 
 
-for nm, fn in [("T1", t1), ("T2", t2), ("T3", t3), ("T4", t4), ("T5", t5), ("T6", t6), ("T7", t7), ("T8", t8),
+for nm, fn in [("T1", t1), ("T2", t2), ("T3", t3), ("T4", t4), ("T6", t6), ("T8", t8),
                ("T9", t9), ("T10", t10), ("T11", t11), ("T12", t12), ("T13", t13)]:
     print("==", nm, flush=True)
     step(nm, fn)

@@ -129,8 +129,6 @@ def _pic_tess_lang(src):
     return "+".join(langs)
 
 
-def _is_flagged(w):
-    return any(w.get(k) for k in _FLAG_KEYS) or any(str(k).startswith(("tone_", "flag_")) for k in w if w.get(k))
 
 
 def _conf(w):
@@ -383,12 +381,28 @@ def ocr_lines_checked(rgb, src="auto", settings=None):
         _mode = _cfg.ocr_reader_of(st)
     except Exception:  # noqa: BLE001
         _mode = "machine"
-    if not ok_lens and _mode != "machine" and str(_why) not in ("test_off", "off"):
+    _cache_only = str(_why) == "cache_only"
+    if not ok_lens and _mode != "machine" and str(_why) not in ("test_off", "off") \
+            and not _cache_only:
         # 1.6.8.3 (user 11:13): Lens tam khong duoc phep (cai dat khong doc duoc...) -> KHONG doc bang Tesseract
         raise ocr_lens.LensPictureFailed(str(_why or "mode"))
-    mkey = (dig, str(src or "auto"), bool(ok_lens), _mode)
+    # Lane A 15/12: cache-only van dung dong chu da nho (khoa memo nhu luc Lens
+    # duoc phep) + ban Lens ben tren o qua _lens_only_lines/apply_lens; chua co
+    # ban da luu o Chi Lens -> LensPictureFailed("cache_only") (giu hinh + vang),
+    # TUYET DOI khong gui Lens, khong roi xuong Tesseract.
+    mkey = (dig, str(src or "auto"),
+            bool(ok_lens or (_cache_only and _mode == "lens_only")), _mode)
     if mkey in _MEMO:
         return copy.deepcopy(_MEMO[mkey])
+    if _cache_only and _mode == "lens_only":
+        out = _lens_only_lines(rgb, src, st, dig)
+        if out is None:
+            raise ocr_lens.LensPictureFailed("cache_only")
+        if out and not out[0].get("_no_memo"):
+            if len(_MEMO) >= _MEMO_MAX:
+                _MEMO.pop(next(iter(_MEMO)))
+            _MEMO[mkey] = copy.deepcopy(out)
+        return out
     if ok_lens and _mode == "lens_only":
         out = _lens_only_lines(rgb, src, st, dig)
         if out is not None and out and out[0].get("_no_memo"):

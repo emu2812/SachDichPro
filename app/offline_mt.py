@@ -419,18 +419,6 @@ def route(src, dst, allow_download=False, index=None):
     return []
 
 
-def is_available(src=None, dst=None):
-    """Co dich offline duoc khong (thu vien + it nhat 1 goi / dung cap)."""
-    if not libraries_available():
-        return False
-    if src is None or dst is None or src == "auto":
-        return bool(installed_pairs()) or any(
-            find_vinai(*k.split("_")) for k in VINAI_DIRS
-        ) or bool(find_m2m())
-    if bool(route(src, dst)):
-        return True
-    s, d = argos_code(src), argos_code(dst)
-    return s in M2M_LANGS and d in M2M_LANGS and s != d and bool(find_m2m())
 
 
 # ------------------------------------------------------------------ tai goi (mien phi, 1 lan)
@@ -1144,12 +1132,6 @@ def ensure_route(src, dst, allow_download=True):
 
 
 # ------------------------------------------------------------------ nap mo hinh
-def _cgroup_cpu_limit():
-    """Han muc CPU cua container (Linux cgroup v2 cpu.max), hoac None.
-    (PERF: nay nam o perf_policy - giu ten cu cho ma/test cu.)"""
-    from . import perf_policy
-
-    return perf_policy.cgroup_cpu_limit()
 
 
 def _cpu_threads():

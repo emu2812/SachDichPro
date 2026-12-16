@@ -122,8 +122,6 @@ def set_prompter(cb):
     _PROMPTER = cb
 
 
-def get_prompter():
-    return _PROMPTER
 
 
 def _msg(key, path, **kw):
@@ -187,10 +185,6 @@ def needs_password(path):
         doc.close()
 
 
-def is_unlocked(path):
-    k = _key(path)
-    with _LOCK:
-        return k in _ENTRIES
 
 
 def unlock(path, prompter=None):

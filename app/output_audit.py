@@ -41,6 +41,28 @@ MOJIBAKE_RES = [
 ]
 
 
+def _effective_images(page):
+    """Cac muc anh HIEU DUNG (nhin thay) cua trang: bo muc chi la
+    soft-mask (/SMask) cua mot anh khac. Sach that (Chapel 15/12): trang
+    goc liet ke ca mask thanh 1 muc Resources rieng (watermark + hinh
+    co mask = 3 muc tho), trang dung lai sau apply_redactions chi liet
+    ke anh chinh (2 muc, mask chi con qua /SMask) - dem tho thi bao
+    E-IMAGE-COUNT gia, chot do-no-harm giu goc ca trang du ban dich co
+    san. Mask khong phai anh nhin thay rieng; mat anh chinh/watermark
+    that van lam giam so hieu dung -> van bao. Loi doc -> dem tho nhu cu."""
+    try:
+        infos = page.get_images(full=True)
+    except Exception:
+        return []
+    try:
+        smasks = {i[1] for i in infos if len(i) > 1 and i[1]}
+        if not smasks:
+            return list(infos)
+        return [i for i in infos if i[0] not in smasks]
+    except Exception:
+        return list(infos)
+
+
 def _count_full_page_images(page):
     """So anh phu gan het trang (lop nen cua OCR-overlay tren trang
     scan: overlay_ocr_page chen lai anh trang da render). Anh nay la
@@ -49,7 +71,7 @@ def _count_full_page_images(page):
         pw, ph = page.rect.width, page.rect.height
         page_area = max(pw * ph, 1)
         n = 0
-        for img in page.get_images(full=True):
+        for img in _effective_images(page):
             try:
                 rects = page.get_image_rects(img[0])
             except Exception:
@@ -446,7 +468,9 @@ def audit_page(sp, dp, pno, patches_by_page=None, stats=None, prot_rects=None, a
                 "detail": f"khung trang doi: goc {sp.rect} -> xuat {dp.rect}",
             }
         )
-    si, di = len(sp.get_images()), len(dp.get_images())
+    # Dem anh HIEU DUNG (bo muc chi la soft-mask - xem _effective_images):
+    # dem tho bao mat anh gia tren sach co watermark + SMask (Chapel).
+    si, di = len(_effective_images(sp)), len(_effective_images(dp))
     stats["images_src"] += si
     stats["images_dst"] += di
     if si != di:
@@ -464,7 +488,9 @@ def audit_page(sp, dp, pno, patches_by_page=None, stats=None, prot_rects=None, a
                 {
                     "code": "E-IMAGE-COUNT",
                     "page": pno + 1,
-                    "detail": f"so anh doi: goc {si} -> xuat {di}",
+                    "detail": f"so anh hieu dung doi: goc {si} -> xuat {di} "
+                              f"(tho {len(sp.get_images(full=True))} -> "
+                              f"{len(dp.get_images(full=True))})",
                 }
             )
         elif extra > 0:

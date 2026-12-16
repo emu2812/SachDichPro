@@ -66,8 +66,6 @@ def part_names(asset_name, count):
     return [f"{asset_name}.part{i:0{width}d}" for i in range(1, count + 1)]
 
 
-def needs_split(size, part_size=DEFAULT_PART_SIZE):
-    return int(size) > int(part_size)
 
 
 def _check_part_size(part_size):

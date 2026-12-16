@@ -45,7 +45,16 @@ PENDING_FILE = "offline_upgrades.json"
 # cooldown (>= 600 s nhu VI NetworkBlock); mat mang -> 60 s (VI LONGEST_PAUSE).
 MIN_PROBE_GAP = 15.0
 NETWORK_PROBE_GAP = 60.0
-MAX_PROBE_GAP = 3600.0
+MAX_PROBE_GAP = 7200.0
+# 1.6.8.4 A1 (user 13/12/2026: Google chan ma thong bao ghi "(verification)",
+# thu lai moi 60 s): Google CHAN THEO LUOT (429 / het gio cho tick / da de xac
+# minh sau ma khong con o nao) -> cho gian dan, moi lan chi do bang 1 doan
+# ngan. Thu lai moi phut khi dang bi chan chi lam Google lau mo lai hon.
+# 14/12/2026 (GOOGLE_BLOCK_RESEARCH, user duyet gop muc 4): bang chung ca
+# do duoc o endpoint /m - cho im lang ~30 phut thi mo lai on dinh; Google
+# viet chan het han sau khi cac request DUNG LAI. Moc do dau tien 10 phut
+# cua A1 co the van som -> doi lich thanh 30 -> 60 -> 120 -> 120 phut.
+BLOCKED_BACKOFF_S = (1800.0, 3600.0, 7200.0, 7200.0)
 TICK = 1.0
 # 1.6.8 muc 0: trong luc cho vi cua so Google het gio xac minh (chan 600 s), cu
 # WINDOW_CHECK_EVERY giay hoi cua so (chi doc trang thai). User da tich -> trang
@@ -114,6 +123,10 @@ class OnlinePolicy:
         self._offline_probe_at = None  # epoch (self.now) lan thu ke tiep
         self._probing_offline = False  # dang thu: moi lan cho bi cat ngang ngay
         self.offline_probes = 0  # so lan thu (bao cao/test)
+        # 1.6.8.4 A1: so lan cho LIEN TIEP vi Google chan theo luot (lich
+        # BLOCKED_BACKOFF_S); Google dung lai -> ve 0 (reset_outage).
+        self._blocked_streak = 0
+        self.blocked_waits = 0  # tong so lan cho vi bi chan (bao cao/test)
 
     # ------------------------------------------------------------ cat ngang lan cho
     def _external_stop(self):
@@ -337,6 +350,7 @@ class OnlinePolicy:
     def reset_outage(self):
         """Online dung lai -> dot mat online sau hoi lai (neu "ask")."""
         self.prompted = False
+        self._blocked_streak = 0
         if self.session_choice == "wait" and self.configured() == "ask":
             self.session_choice = None
 
@@ -402,10 +416,26 @@ class OnlinePolicy:
         return None
 
     def classify(self, errors):
+        """1.6.8.4 A1: ba trang thai rieng, dung su that:
+        - "verification": DANG co o xac minh that (cua so Google bao trang
+          xac minh) - chi khi do moi noi "can ban tich".
+        - "blocked": Google chan theo luot (429/cooldown/het gio cho tick)
+          HOAC user da de xac minh sau ma khong con o nao de tich. Co
+          "de sau" KHONG con tu quyet dinh nhan "verification" nhu truoc
+          (loi 13/12: thong bao ghi "(verification)" + thu lai moi 60 s).
+        - "network": con lai (mat mang that xu ly o _net_step)."""
         joined = " | ".join(str(e) for e in (errors or ())).lower()
-        if getattr(self.tr, "verification_deferred", False) or "xác minh" in joined or "xac minh" in joined:
-            return "verification"
         if self._blocked_online() or "429" in joined or "bị chặn" in joined or "giới hạn" in joined:
+            return "blocked"
+        if getattr(self.tr, "verification_deferred", False) or "đã để xác minh sau" in joined:
+            return "blocked"
+        if getattr(self.tr, "browser_verification_active", False) and (
+            "xác minh" in joined or "xac minh" in joined
+        ):
+            return "verification"
+        if "xác minh" in joined or "xac minh" in joined:
+            # Het gio cho tick / cua so xac minh da dong: khong con o nao ->
+            # day la bi chan theo luot, khong phai "can ban tich".
             return "blocked"
         return "network"
 
@@ -464,7 +494,19 @@ class OnlinePolicy:
             return "online", out
         return "offline", None
 
-    def next_probe_gap(self):
+    def _blocked_gap(self):
+        """Khoang cho lan nay khi Google chan theo luot: lich gian dan
+        30 -> 60 -> 120 -> 120 phut, khong ngan hon cooldown con lai + 1 s."""
+        idx = min(max(self._blocked_streak, 1) - 1, len(BLOCKED_BACKOFF_S) - 1)
+        gap = BLOCKED_BACKOFF_S[idx]
+        blocked = self._blocked_online()
+        if blocked:
+            gap = max(gap, min(blocked.values()) + 1.0)
+        return max(MIN_PROBE_GAP, min(MAX_PROBE_GAP, gap))
+
+    def next_probe_gap(self, reason=None):
+        if reason == "blocked" or (reason is None and self._blocked_streak > 0):
+            return self._blocked_gap()
         blocked = self._blocked_online()
         if blocked:
             gap = min(blocked.values()) + 1.0
@@ -518,19 +560,26 @@ class OnlinePolicy:
         if nv is not None and nv[0] == "backup":
             return "backup", None
         reason = self.classify(errors)
+        if nv is not None:
+            reason = "network"  # mat mang that da xac nhan o _net_step
+        if reason == "blocked":
+            self._blocked_streak += 1
+            self.blocked_waits += 1
         self.waits += 1
         self.waiting = True
         self.wait_reason = reason
         self._choice_event.clear()
         blocked_at_start = set(self._blocked_online())
         sched_at = self.now()  # HARDEN G6: gio luc hen (dong ho lui -> thu ngay)
-        retry_at = sched_at + (nv[1] if nv is not None else self.next_probe_gap())
+        retry_at = sched_at + (nv[1] if nv is not None else self.next_probe_gap(reason))
         self.retry_at = retry_at
         log_event(
             "WARNING",
             "E-NET-03",
             "Dịch vụ online tạm không dùng được - chờ Google rồi tự dịch tiếp",
-            {"reason": reason, "policy": self.effective()},
+            {"reason": reason, "policy": self.effective(),
+             "blocked_streak": self._blocked_streak,
+             "retry_in_s": int(retry_at - sched_at)},
         )
         self._emit_status("waiting", reason, retry_at)
         if self.effective() == "ask" and not self.prompted:
@@ -576,11 +625,26 @@ class OnlinePolicy:
                     win_check_at = self.now() + WINDOW_CHECK_EVERY
                     if self._window_verified():
                         blocked_now = set(self._blocked_online())
-                early = bool(blocked_at_start) and not (blocked_now & blocked_at_start)
+                # 1.6.8.4 A1: cooldown het som KHONG duoc pha lich gian dan
+                # (lan cho thu 2 tro di cho du 15/30 phut moi thu lai).
+                early = (bool(blocked_at_start) and not (blocked_now & blocked_at_start)
+                         and self._blocked_streak <= 1)
                 # HARDEN G6: gio LUI (dong bo gio sau khi may thuc day) -> khong
                 # cho them dung khoang lui; gio TIEN (may vua ngu) -> da qua han.
                 clock_back = self.now() < sched_at - 1.0
                 if self.now() >= retry_at or early or clock_back:
+                    if reason == "blocked" and getattr(self.tr, "verification_deferred", False):
+                        # Het thoi gian cho -> thu Google THAT 1 doan (truoc
+                        # day co "de sau" lam probe khong bao gio toi Google,
+                        # vong lap 60 s vo han). Google doi xac minh that thi
+                        # cua so hien o that; van bi chan thi cho gian dan tiep.
+                        try:
+                            self.tr.clear_verification_defer()
+                        except Exception:  # noqa: BLE001
+                            self.tr.verification_deferred = False
+                        log_event("INFO", "E-NET-03",
+                                  "Đã hết thời gian chờ Google chặn - thử lại 1 đoạn",
+                                  {"blocked_streak": self._blocked_streak})
                     try:
                         out = probe()
                     except OnlineWaitStopped:
@@ -598,11 +662,24 @@ class OnlinePolicy:
                         self.reset_outage()
                         log_event("INFO", "E-NET-03", "Google dùng được lại - tự dịch tiếp online", {})
                         return "online", out
+                    if nv is not None:
+                        reason = "network"
+                    if reason == "blocked":
+                        self._blocked_streak += 1
+                        self.blocked_waits += 1
+                    else:
+                        self._blocked_streak = 0
                     blocked_at_start = set(self._blocked_online())
                     sched_at = self.now()
-                    retry_at = sched_at + (nv[1] if nv is not None else self.next_probe_gap())
+                    retry_at = sched_at + (nv[1] if nv is not None else self.next_probe_gap(reason))
                     self.retry_at = retry_at
                     self.wait_reason = reason
+                    log_event(
+                        "WARNING", "E-NET-03",
+                        "Google vẫn chưa dùng được - chờ tiếp rồi tự thử lại",
+                        {"reason": reason, "blocked_streak": self._blocked_streak,
+                         "retry_in_s": int(retry_at - sched_at)},
+                    )
                     self._emit_status("waiting", reason, retry_at)
                 if self._choice_event.is_set():
                     self._choice_event.clear()

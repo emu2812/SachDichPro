@@ -19,13 +19,6 @@ def _ink(a):
     return a < t
 
 
-def _dil(m, r=1):
-    o = m.copy()
-    for dy in range(-r, r + 1):
-        for dx in range(-r, r + 1):
-            if dy or dx:
-                o |= np.roll(np.roll(m, dy, 0), dx, 1)
-    return o
 
 
 def _rows(m, minh=3):

@@ -268,66 +268,10 @@ def t14():
           and tr_after[1:] == tr_before[1:] and "GG:" in tr_after[0] and "GG:" not in tr_before[0], (ok3, QP[-4:], sent, blocks[:2], tr_before, tr_after))
 
 
-def t15():
-    DLG["open"] = BOOK
-    a._searchable_pdf(wait=True)
-    pump(a, lambda: not (getattr(a, "_srch_thread", None) and a._srch_thread.is_alive()), 30)
-    outs = [f for f in os.listdir(WORK) if f.endswith("_searchable.pdf")]
-    txt, n, same = "", 0, None
-    if outs:
-        d = fitz.open(os.path.join(WORK, outs[0]))
-        n = len(d)
-        txt = " ".join(p.get_text() for p in d).lower()
-        s0 = fitz.open(BOOK)
-        same = [round(d[i].rect.width) == round(s0[i].rect.width) for i in range(min(n, len(s0)))]
-        s0.close()
-        pix = d[2].get_pixmap(dpi=60)
-        pix.save(os.path.join(EYE, "T15_searchable_p3.png"))
-        d.close()
-    check("T15 PDF tim duoc chu: tao <ten>_searchable.pdf, du 3 trang, trang scan tim duoc 'oxygen' (khong dich)",
-          outs and n == 3 and "oxygen" in txt and "gg:" not in txt and all(same or [False]), (outs, n, txt[:200]))
 
 
-def t16():
-    import datetime as _dt
-
-    p2 = os.path.join(WORK, "Hẹn giờ.pdf")
-    d = fitz.open()
-    pg = d.new_page(width=595, height=842)
-    pg.insert_textbox(fitz.Rect(72, 90, 520, 160), "Vaccines train the immune system.", fontsize=12, fontname="helv")
-    d.save(p2)
-    d.close()
-    a.files = [p2]
-    a.add_paths([p2])
-    clock = [_dt.datetime(2026, 12, 9, 10, 0, 0)]
-    G.App._SCHED_NOW = lambda: clock[0]
-    at = a._schedule_set((10, 1))
-    r0 = a._schedule_tick()  # chua toi gio
-    clock[0] = _dt.datetime(2026, 12, 9, 10, 1, 5)
-    r1 = a._schedule_tick()
-    ok = pump(a, lambda: a.job_thread is None and a.job_queue.empty()
-              and any(p.get("source") == p2 and "GG:" in (p.get("trans") or "") for p in a.pages), 120)
-    pg2 = [p for p in a.pages if p.get("source") == p2]
-    G.App._SCHED_NOW = None
-    check("T16 Hen gio (1 phut): chua toi -> khong chay; toi gio -> tu bat dau dich, xong trang",
-          at is not None and r0 is None and r1 == "started" and ok and pg2 and "GG:" in (pg2[0].get("trans") or ""),
-          (at, r0, r1, ok, len(pg2)))
 
 
-def t17():
-    from app import tray as _tr
-
-    be = _tr._default_backend()
-    if be is None:
-        check("T17 khay he thong (bo qua: khong phai Windows/khong co pystray)", os.name != "nt", os.name)
-        return
-    a.settings["tray_icon"] = True
-    pre = getattr(a, "_tray", None) is not None  # app tu bat khay luc mo (mac dinh tray_icon = True)
-    ok = a._tray_start() or pre
-    pump(a, lambda: False, 1.5)
-    has = getattr(a, "_tray", None) is not None
-    a._tray_stop()
-    check("T17 khay he thong: bat duoc bieu tuong khay (pystray that), tat sach", ok and has and a._tray is None, (ok, pre, has))
 
 
 def t18():
@@ -354,7 +298,7 @@ def t18():
     check("T18 Luu ban sao: file sao giong het ban dich, ban goc van con", out and same and os.path.exists(out), (out, dst))
 
 
-for nm, fn in [("T1", t1), ("T14", t14), ("T15", t15), ("T16", t16), ("T17", t17), ("T18", t18)]:
+for nm, fn in [("T1", t1), ("T14", t14), ("T18", t18)]:
     print("==", nm, flush=True)
     step(nm, fn)
 check("T0 khong co ket noi mang that", not NET, len(NET))

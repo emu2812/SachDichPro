@@ -27,7 +27,6 @@ run ocr_real $V -u tests/test_ocr_real.py
 run real_world $V -u tests/test_real_world.py
 run apply_packaging $V -u tests/test_apply_packaging.py
 run providers $V -u tests/test_providers.py
-run handoff $V -u tests/test_handoff.py
 run qa_sheet $V -u tests/test_qa_sheet.py
 run apply_project_vocab $V -u tests/test_apply_project_vocab.py
 run google_browser $V -u tests/test_google_browser.py

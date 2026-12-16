@@ -1,8 +1,5 @@
 """Test hoi quy realfix F (2026-11-25).
 
-  A  VocabDB (app/vocab.py): truoc day ket noi SQLite KHONG bao gio dong ->
-     Windows khoa vocab.db (WinError 32). Nay close()/context manager/mo lai
-     khi dung tiep. Kiem bang _isolate.open_handles (handle THAT cua tien trinh).
   B  Cong ky hieu y khoa cho ban dich ONLINE (Google): lech < > ≤ ≥ ± × µ ° %
      -> dich lai rieng doan 1 lan -> chen lai ky hieu khi chac chan -> con lai
      gan co "cần kiểm tra". Google GIA (khong mang); Google THAT chua do duoc
@@ -26,7 +23,6 @@ sys.path.insert(0, os.path.dirname(HERE))
 import sqlite3  # noqa: E402
 
 from app import translator as T  # noqa: E402
-from app import vocab as V  # noqa: E402
 from app.offline_quality import symbol_problems  # noqa: E402
 from app.quality import check_numbers  # noqa: E402
 
@@ -37,70 +33,6 @@ def check(name, cond, extra=""):
     (PASSED if cond else FAILED).append(name)
     print(f"[{'OK' if cond else 'FAIL'}] {name} {extra}", flush=True)
 
-
-# ====================================================================== A. VocabDB
-print("== A. VocabDB close / context manager / mo lai (realpc D2) ==")
-with _isolate.tempdir("vocab") as d:
-    p = os.path.join(d, "vocab.db")
-    v = V.VocabDB(p)
-    check("A1 mo DB -> co handle toi vocab.db (bo do handle hoat dong)", bool(_isolate.open_handles(p)))
-    check("A2 add + list_all", v.add("heart", "tim") and v.list_all()[0]["word"] == "heart")
-    v.close()
-    check("A3 close() -> 0 handle toi vocab.db", _isolate.open_handles(p) == [], str(_isolate.open_handles(p)))
-    check("A4 closed = True sau close()", v.closed is True)
-    v.close()
-    check("A5 close() 2 lan khong loi", v.closed is True)
-    _moved = os.path.join(d, "moved.db")
-    os.replace(p, _moved)
-    os.replace(_moved, p)
-    check("A6 sau close() doi ten/di chuyen file duoc (Windows: khong WinError 32)", os.path.exists(p))
-    rows = v.list_all()
-    check("A7 dung lai sau close() -> tu mo lai, KHONG mat tu vung", [r["word"] for r in rows] == ["heart"], str(rows))
-    check("A8 mo lai -> closed False", v.closed is False)
-    check("A9 add/delete/mark_reviewed sau mo lai", v.add("lung", "phổi") is True)
-    v.mark_reviewed("lung", "en", "vi")
-    v.delete("heart", "en", "vi")
-    check("A10 du lieu dung sau mo lai", [(r["word"], r["reviews"]) for r in v.list_all()] == [("lung", 1)])
-    v.close()
-    with V.VocabDB(p) as v2:
-        check("A11 context manager tra ve chinh doi tuong", isinstance(v2, V.VocabDB) and v2.list_all()[0]["word"] == "lung")
-    check("A12 thoat with -> 0 handle", _isolate.open_handles(p) == [] and v2.closed)
-    v3 = V.VocabDB(p)
-    v3.add("kidney", "thận")
-    del v3
-    import gc
-
-    gc.collect()
-    check("A13 doi tuong bi thu gom (__del__) -> 0 handle", _isolate.open_handles(p) == [])
-    with sqlite3.connect(p) as _c:
-        _n = _c.execute("SELECT COUNT(*) FROM vocab").fetchone()[0]
-    _c.close()
-    check("A14 du lieu da commit truoc khi dong (3 thao tac -> 2 tu)", _n == 2, str(_n))
-    # DB hong van duoc cach ly nhu cu (R3-B) + dong duoc
-    bad = os.path.join(d, "bad.db")
-    with open(bad, "wb") as f:
-        f.write(b"khong phai sqlite " * 100)
-    vb = V.VocabDB(bad)
-    check("A15 DB hong -> cach ly .corrupt-* + DB moi (hanh vi cu giu nguyen)",
-          bool(vb.corrupt_backup) and os.path.exists(vb.corrupt_backup) and not vb.in_memory)
-    vb.close()
-    check("A16 DB moi sau cach ly dong duoc -> 0 handle", _isolate.open_handles(d) == [], str(_isolate.open_handles(d)))
-    # DB trong bo nho (thu muc khong ton tai): close() KHONG lam mat tu vung phien
-    vm = V.VocabDB(os.path.join(d, "khong", "co", "v.db"))
-    vm.add("liver", "gan")
-    vm.close()
-    check("A17 DB trong bo nho: close() giu tu vung cua phien", vm.in_memory and [r["word"] for r in vm.list_all()] == ["liver"])
-    # Dot bien: lop CU (khong dong) -> bo do PHAI bat duoc handle con mo
-    p_old = os.path.join(d, "old.db")
-    _leaky = sqlite3.connect(p_old, check_same_thread=False)
-    _leaky.execute("CREATE TABLE t (a)")
-    _leaky.commit()
-    check("A18 dot bien (ket noi khong dong nhu ban cu) -> open_handles BAT duoc", bool(_isolate.open_handles(p_old)))
-    _leaky.close()
-    # close_dbs_under cua _isolate nay goi duoc VocabDB.close()
-    v4 = V.VocabDB(os.path.join(d, "v4.db"))
-    _closed_n = _isolate.close_dbs_under(d)
-    check("A19 _isolate.close_dbs_under dong duoc VocabDB", _closed_n >= 1 and v4.closed, str(_closed_n))
 
 # ====================================================================== B. cong ky hieu online
 print("== B. Cong ky hieu y khoa cho output Google (Google GIA) ==")

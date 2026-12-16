@@ -19,7 +19,6 @@ Do-no-harm: moi thay doi ghi vao file tam; file tam phai mo duoc va khong mat do
 neu khong -> giu nguyen file truoc khi tu kiem + ghi canh bao. Uoc luong do rong la THO (khong co bo dung
 trang cua Office) -> chi hanh dong khi ban goc VUA ma ban dich VUOT ro (>= 8%), tranh bao nham.
 """
-import math
 import os
 import re
 import zipfile

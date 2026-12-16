@@ -117,6 +117,11 @@ ON = {"ocr_lens": True, "translate_mode": "online_only", "online_only": True, "o
 
 def fresh():
     OL.reset_state()
+    # Lane A 15/12: ban Lens tho luu ben tren o (lens_raw) - kich ban mo phong
+    # Lens doi hanh vi tren CUNG anh phai xoa ban da luu (nhu nut xoa nho Lens),
+    # khong thi dung lai ban cu la dung thiet ke moi.
+    if hasattr(OL, "disk_cache_clear"):
+        OL.disk_cache_clear()
     OL.MIN_GAP_S = 0.0
     PX._MEMO.clear() if hasattr(PX, "_MEMO") else None
     if hasattr(PX, "drain_warnings"):

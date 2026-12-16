@@ -301,7 +301,7 @@ print("== E. Gac tinh: bo test cua worker C khong quay lai loi Windows ==")
 TESTS = os.path.join(ROOT, "tests")
 OWNED = """test_apply_errors test_apply_export test_apply_packaging test_apply_project_vocab
 test_asset_parts test_audit3 test_e2e test_export_layout test_fix44 test_fix45 test_fix45_p3
-test_fix45_p3c test_google_batch test_h11_model_layout test_h8_asset_rename test_handoff
+test_fix45_p3c test_google_batch test_h11_model_layout test_h8_asset_rename
 test_headers_footers test_heavy_defaults test_layout test_layout_hybrid test_m2m_fake_server
 test_model_store test_n3_online_policy test_no_size_tradeoff test_ocr_cjk test_ocr_crosscheck
 test_ocr_ctc_dup test_ocr_degraded test_ocr_real test_ocr_vi_marks test_office test_offline_m2m

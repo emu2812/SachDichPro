@@ -326,9 +326,7 @@ except Exception as e:  # noqa: BLE001
 
 # ---- N10 / N10b
 check("C-N10a overwrite luon False", app._current_options().get("overwrite") is False)
-app.overwrite_var.set(True)
-check("C-N10b ke ca bien cu = True van khong ghi de", app._current_options().get("overwrite") is False)
-app.overwrite_var.set(False)
+check("C-N10b van khong ghi de (khong con bien Ghi de)", app._current_options().get("overwrite") is False)
 _acc2 = []
 
 

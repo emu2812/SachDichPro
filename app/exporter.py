@@ -366,7 +366,7 @@ def _pdf_font_bytes(doc):
     return total, full
 
 
-def subset_fonts_file(path, report=None, save_opts=None, verify_dpi=SUBSET_VERIFY_DPI):
+def subset_fonts_file(path, report=None, save_opts=None, verify_dpi=SUBSET_VERIFY_DPI, verify_pages=None):
     """MEM (G10): subset font nhung trong PDF ``path`` (thay tai cho, nguyen
     tu). Tra ve dict ket qua; khong bao gio raise. ``report`` (neu co) nhan
     khoa ``font_subset``. save_opts: tuy chon save (mac dinh garbage=3 +
@@ -405,7 +405,11 @@ def subset_fonts_file(path, report=None, save_opts=None, verify_dpi=SUBSET_VERIF
         try:
             if len(a) != len(b):
                 raise ValueError(f"so trang khac {len(a)} != {len(b)}")
-            for i in range(len(a)):
+            # A2 (1.6.8.4): verify_pages = chi kiem cac trang nay (dich theo
+            # khoang: trang da dich + vai trang mau ngoai khoang) thay vi
+            # render ca cuon 2 lan. None = kiem moi trang nhu cu.
+            _vp = range(len(a)) if verify_pages is None else [i for i in verify_pages if 0 <= i < len(a)]
+            for i in _vp:
                 if a[i].get_text("text") != b[i].get_text("text"):
                     raise ValueError(f"trang {i + 1}: chu trich xuat khac")
                 if (
@@ -414,7 +418,7 @@ def subset_fonts_file(path, report=None, save_opts=None, verify_dpi=SUBSET_VERIF
                 ):
                     raise ValueError(f"trang {i + 1}: hinh hien thi khac")
             res["font_after"] = _pdf_font_bytes(b)[0]
-            res["verified_pages"] = len(a)
+            res["verified_pages"] = len(list(_vp)) if verify_pages is not None else len(a)
         finally:
             a.close()
             b.close()

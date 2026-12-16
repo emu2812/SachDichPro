@@ -45,10 +45,13 @@ PER_PAGE_VLM = 8 * 1024  # do: 42 953 B / 32 file (30 trang, fake llama tra 954 
 
 _TEMP_PATTERNS = (
     re.compile(r"^\..+\.(pdf|docx|xlsx|pptx|epub|txt)\.tmp$", re.I),  # .<ten>.pdf.tmp (publish)
-    re.compile(r".+\.pdf(\.tmp)?\.part$", re.I),  # MEM _SpillDoc (ten that: .<ten>-vi.pdf.tmp.part)
-    re.compile(r".+\.enc\.tmp$", re.I),  # pdf_password.protect_output
+    # AUDIT 1.6.8.4: mau PHAI chat - file user trung mau rong (book.pdf.part
+    # tai do, x.enc.tmp, y.sdtmp.docx) tung bi xoa oan luc mo app. Ten tam
+    # that cua app luon bat dau bang dau cham hoac chua "-vi".
+    re.compile(r"^\..+\.pdf\.tmp\.part$", re.I),  # MEM _SpillDoc (.<ten>-vi.pdf.tmp.part)
+    re.compile(r"^\..+\.enc\.tmp$", re.I),  # pdf_password.protect_output (.<ten>.enc.tmp)
     re.compile(r"^\.sachdich-(export-)?.+\.tmp$", re.I),  # exporter / project mkstemp
-    re.compile(r".+\.sdtmp(\.(pdf|docx|xlsx|pptx|epub|txt))?$", re.I),  # SAVE: Luu ban sao / Office
+    re.compile(r".+-vi.*\.sdtmp(\.(pdf|docx|xlsx|pptx|epub|txt))?$", re.I),  # Office tmp cua ban dich
 )
 
 

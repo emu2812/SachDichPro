@@ -483,8 +483,53 @@ def _figures(flow, objs, graphics, stats, gap=4.0, boxes=None, page_size=None):
                 # (keep_rects), nhan khong lap thanh doan Word; phan con lai cua anh bo lop chu (doan Word da dich).
                 _kr, _kl = _bg_diagrams(flow, [m2[2] for m2 in mem if m2[0] == "vec" and _inside(m2[2], m[2], 0.9)],
                                         m[2], labels_of)
-                regs.append({"bbox": m[2], "labels": _kl, "order": m[3], "vector": False, "src_crop": True,
-                             "keep_rects": _kr})
+                # GATE 1.6.8.4 (doc mat Roitt tr.88): anh nen la KHUNG TOM TAT lon chua nhieu doan than bai
+                # dai + so do o cuoi. Dat ca anh nen da go chu truoc cac doan lam trang Word mo dau bang
+                # khoang tim trong ~2/3 trang, chu tran 2 trang va chu thich Hinh 2.19 tach khoi so do.
+                # Khung nhu vay phai thanh HOP CHU co nen: doan dich chay trong hop, so do cat rieng nam
+                # trong hop dung thu tu, chu thich ngoai khung dung ngay sau hop. Bia/anh co it chu ngan
+                # khong du dieu kien -> giu duong src_crop M1 nhu cu (khong mat anh bia/bang).
+                _long = [i for i in inn2 if i not in _kl
+                         and flow[i].get("role") in ("body", "heading", "list_item")
+                         and len(_nows(flow[i].get("trans_text") or "")) > 60]
+                _long_ch = sum(len(_nows(flow[i].get("trans_text") or "")) for i in _long)
+                _pw, _ph = (page_size or [0, 0])[:2]
+                # LANE B 1.6.8.4 (Roitt tr.87 that, doc mat + ban ghi cau truc): cung khung tom tat
+                # bat dau o CUOI trang truoc chi cao 0.24 trang, 7 doan dai ~1190 ky tu -> nguong cu
+                # (cao >= 0.35 trang, >= 1200 ky tu) bo sot, trang Word co anh nen tim trong 1/4 trang
+                # + ghi chu vang, chu tom tat chay sau anh va bi cat doi 2 cot. Panel rong ca trang
+                # chi can cao >= 0.20 trang; panel hep (sidebar) phai cao >= 0.35 trang. Van can
+                # >= 6 doan dai chiem >= 70% chu -> bia/anh trang tri it chu dai giu duong M1.
+                _panel = (boxes is not None and _pw > 0 and _ph > 0
+                          and ((m[2][2] - m[2][0] >= 0.6 * _pw and m[2][3] - m[2][1] >= 0.20 * _ph)
+                               or (m[2][2] - m[2][0] >= 0.25 * _pw and m[2][3] - m[2][1] >= 0.35 * _ph))
+                          and len(_long) >= 6 and _long_ch >= 800 and _long_ch >= 0.7 * max(1, ch2)
+                          and not any(o.get("kind") == "table" and _inside(o["bbox"], m[2], 0.5)
+                                      for o in objs))
+                if _panel:
+                    _diagrams = []
+                    for _rect in _kr:
+                        _labs = [i for i in _kl if _inside(_rb(flow[i]), _rect)]
+                        _diagrams.append({"bbox": list(_rect), "labels": _labs})
+                    # LANE B (Roitt tr.88 that): bbox anh nen keo qua ca chu thich Hinh 2.19 (ban goc
+                    # chu thich o NGOAI khung tim, ngay duoi so do) -> chu thich bi hut vao hop.
+                    # Chu thich o duoi so do (hoac sat day khung khi khong co so do) khong phai thanh
+                    # vien hop: de ngoai, dung ngay sau hop theo thu tu doc cua no.
+                    _cap_y = (max(d["bbox"][3] for d in _diagrams) - 1 if _diagrams
+                              else m[2][1] + 0.85 * (m[2][3] - m[2][1]))
+                    _members = [i for i in inn2 if i not in _kl
+                                and flow[i].get("role") != "header_footer"
+                                and not (flow[i]["bbox"][1] >= _cap_y and re.match(
+                                    r"\s*(Hình|Bảng|Figure|Table)\s+\d",
+                                    flow[i].get("trans_text") or ""))]
+                    boxes.append({"bbox": list(m[2]), "members": _members,
+                                  "panel": True, "shade": "E3E0F2", "diagrams": _diagrams})
+                    stats["boxes"] += 1
+                    stats["bg_panels"] = stats.get("bg_panels", 0) + 1
+                    stats["bg_images_placed"] -= 1
+                else:
+                    regs.append({"bbox": m[2], "labels": _kl, "order": m[3], "vector": False,
+                                 "src_crop": True, "keep_rects": _kr})
     # V168-NEXT-5c: anh cat 'so giu goc' (scan_kept_crop) da nam TRON trong vung hinh scan da noi nhan -> bo vung rieng
     # cua no (anh vung hinh da chua so do; giu ca 2 = LAP so trong Word)
     _sf = [g for g in regs if g.get("scan_fig")]
@@ -581,6 +626,31 @@ def plan(struct, lang="vi"):
             dst.append(sp)
         spots.append(sp)
         return True
+    # B2 (1.6.8.4): chi dong LAP qua nhieu trang hoac so trang moi la dau/
+    # chan trang Word. Dong chi co o 1 trang (vd "WILEY Blackwell" o bia)
+    # -> chu thuong cua trang do, khong thanh chan trang. Chi ap dung khi
+    # ban ghi co >= 3 trang (du bang chung lap hay khong).
+    if len(pages) >= 3:
+        import re as _re
+
+        def _hf_norm(t):
+            return _re.sub(r"\d+", "#", " ".join(str(t or "").split())).lower()
+
+        _hf_pages = {}
+        for _pn, _pg in pages.items():
+            for _r in _pg.get("records") or []:
+                if _r.get("role") == "header_footer":
+                    _hf_pages.setdefault(_hf_norm(_r.get("src_text") or _r.get("trans_text")), set()).add(_pn)
+        for _pg in pages.values():
+            for _r in _pg.get("records") or []:
+                if _r.get("role") != "header_footer":
+                    continue
+                _t = str(_r.get("src_text") or _r.get("trans_text") or "").strip()
+                if _re.fullmatch(r"[\d\s.,:;/()%+\-–—ivxlcIVXLC]+", _t or " "):
+                    continue  # so trang
+                if len(_hf_pages.get(_hf_norm(_t), ())) <= 1:
+                    _r["role"] = "body"
+                    stats["hf_single_page_demoted"] += 1
     figs = {}
     for pn, pg in pages.items():  # hop chu truoc (cap de muc khong tinh tieu de hop)
         recs = pg.get("records") or []
@@ -639,6 +709,9 @@ def plan(struct, lang="vi"):
         absorbed = set()
         for g in regs:
             absorbed.update(g["labels"])
+        for b in boxes:  # nhan so do trong khung tom tat: chi o trong anh so do, khong thanh doan Word
+            for d in b.get("diagrams") or []:
+                absorbed.update(d.get("labels") or [])
         # LD-C0 (lane D 1.6.8.2, G5 p3 'Tiem lan 4'): bang SCAN (image_only -> luon la anh bang) ma 1 o bi gan role
         # body vi loi ra mep bang (>= 50 % nam trong khung) -> truoc day: nua o trong anh bang + o do thanh doan Word
         # = LAP. Hut o do vao anh bang (noi khung), khong con doan Word rieng.
@@ -730,11 +803,24 @@ def plan(struct, lang="vi"):
                     if _inside(gb, b["bbox"], 0.9):
                         inner.extend(gin.get(str(gi)) or [])
                 sub = [flow[x] for x in mem]
-                sregs = _figures(sub, [], inner, stats) if inner else []
-                for ib in inner:  # cum ve khong nhan, khong chu, khong nam trong vung nao -> van la hinh (khong mat)
-                    if not any(_inside(ib, g["bbox"], 0.5) for g in sregs) and not any(
-                            _ov(r["bbox"], ib) > 0 for r in sub):
-                        sregs.append({"bbox": ib, "labels": [], "order": None, "vector": True})
+                if b.get("panel"):
+                    # So do da duoc nhan dien tu cum net ve trong anh nen; khong do lai graphics_inner
+                    # (se tao anh trung va nhan thanh doan roi). Dat so do sau chu nam tren no, truoc
+                    # chu nam duoi no trong cung khung; khong co chu duoi -> cuoi hop, truoc chu thich.
+                    sregs = []
+                    for d in b.get("diagrams") or []:
+                        nxt = [flow[x].get("order", 10 ** 6) for x in mem
+                               if flow[x]["bbox"][1] >= d["bbox"][3] - 1]
+                        od = (min(nxt) - 0.5) if nxt else (
+                            max([flow[x].get("order", 10 ** 6) for x in mem] or [0]) + 0.5)
+                        sregs.append({"bbox": d["bbox"], "labels": [], "labels_flow": d.get("labels") or [],
+                                      "order": od, "vector": True})
+                else:
+                    sregs = _figures(sub, [], inner, stats) if inner else []
+                    for ib in inner:  # cum ve khong nhan, khong chu, khong nam trong vung nao -> van la hinh (khong mat)
+                        if not any(_inside(ib, g["bbox"], 0.5) for g in sregs) and not any(
+                                _ov(r["bbox"], ib) > 0 for r in sub):
+                            sregs.append({"bbox": ib, "labels": [], "order": None, "vector": True})
                 sabs = {mem[j] for g in sregs for j in g["labels"]}
                 for g in sregs:
                     if g["order"] is None or g["order"] >= 10 ** 6:
@@ -753,9 +839,13 @@ def plan(struct, lang="vi"):
                             for fr in sub[j].get("flag_rects") or []:
                                 add_spot({"page": n, "why": fr[4], "text": sub[j].get("trans_text") or "",
                                           "where": "image", "rec": sub[j]["id"]}, it["spots"])
+                        for j in g.get("labels_flow") or []:
+                            for fr in flow[j].get("flag_rects") or []:
+                                add_spot({"page": n, "why": fr[4], "text": flow[j].get("trans_text") or "",
+                                          "where": "image", "rec": flow[j]["id"]}, it["spots"])
                         stats["images"] += 1
                         stats["box_images"] += 1
-                        stats["labels_in_images"] += len(g["labels"])
+                        stats["labels_in_images"] += len(g["labels"]) + len(g.get("labels_flow") or [])
                         paras.append(it)
                         continue
                     r = flow[x]
@@ -767,7 +857,8 @@ def plan(struct, lang="vi"):
                         add_spot({"page": n, "why": fr[4], "text": r.get("trans_text") or "", "where": "text",
                                   "rect": fr[:4], "rec": r["id"]})
                     stats["paragraph_records"] += 1
-                items.append({"kind": "box", "page": n, "bbox": b["bbox"], "paras": paras})
+                items.append({"kind": "box", "page": n, "bbox": b["bbox"], "paras": paras,
+                              "panel": bool(b.get("panel")), "shade": b.get("shade")})
                 continue
             if k == "g":
                 g = regs[i]
@@ -983,6 +1074,28 @@ def _shade(cell, fill):
     tcPr.append(sh)
 
 
+def _panel_table_format(table):
+    """Khung tom tat lon: khong vien bang, cho phep hang tach qua trang (chu dai hon 1 trang Word
+    khong bi day ca khoi sang trang sau de lai khoang trong)."""
+    from docx.oxml import OxmlElement  # noqa: PLC0415
+    from docx.oxml.ns import qn  # noqa: PLC0415
+
+    tblPr = table._tbl.tblPr
+    borders = OxmlElement("w:tblBorders")
+    for edge in ("top", "left", "bottom", "right", "insideH", "insideV"):
+        el = OxmlElement(f"w:{edge}")
+        el.set(qn("w:val"), "nil")
+        el.set(qn("w:sz"), "0")
+        el.set(qn("w:space"), "0")
+        el.set(qn("w:color"), "auto")
+        borders.append(el)
+    tblPr.append(borders)
+    trPr = table.rows[0]._tr.get_or_add_trPr()
+    cant = OxmlElement("w:cantSplit")
+    cant.set(qn("w:val"), "false")
+    trPr.append(cant)
+
+
 def _mark_header_row(table):
     from docx.oxml import OxmlElement  # noqa: PLC0415
     from docx.oxml.ns import qn  # noqa: PLC0415
@@ -1104,6 +1217,11 @@ def build_docx(struct_path, pdf_path, out_path, opts=None):
         if it.get("box_title") or (it.get("role") == "heading" and par.style.name.startswith("Normal")):
             for rr in par.runs:
                 rr.bold = True
+        if it.get("role") == "heading" or it.get("box_title"):
+            # GATE 1.6.8.4: Heading mac dinh cua Word mau xanh; khi de muc bi to vang thi xanh tren
+            # vang rat kho doc (Roitt tr.87). De muc sach goc mau den -> ep den, giu dam/co cua style.
+            for rr in par.runs:
+                rr.font.color.rgb = RGBColor(0, 0, 0)
         my = []
         for rec in it["recs"]:
             # FIX-PC2: 1 ghi chu / (ho so, ly do) - khop voi plan() gop cho vang: nhieu khung
@@ -1238,7 +1356,9 @@ def build_docx(struct_path, pdf_path, out_path, opts=None):
                 tb.style = "Table Grid"
                 cell = tb.cell(0, 0)
                 cell.width = int(text_w)
-                _shade(cell, _BOX_SHADE)
+                _shade(cell, it.get("shade") or _BOX_SHADE)
+                if it.get("panel"):
+                    _panel_table_format(tb)
                 first = True
                 for pit in it["paras"]:
                     par = cell.paragraphs[0] if first else cell.add_paragraph()

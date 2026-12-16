@@ -1944,26 +1944,6 @@ def _line_baselines(words):
     return out
 
 
-def punct_descent(ink, bbox, baseline, href):
-    """Dau cau CUOI tu (. , ; :): net duoi cung ben phai xuong DUOI dong ke chan bao nhieu
-    (theo chieu cao tham chieu). Dau phay/cham phay co duoi (~0.15-0.3), cham/hai cham
-    khong (~0). None = khong do duoc."""
-    x0, y0, x1, y1 = (int(v) for v in bbox)
-    H, W = ink.shape
-    ya, yb = max(0, int(baseline - 0.9 * href)), min(H, int(baseline + 0.45 * href))
-    xa, xb = max(0, int(x1 - 0.45 * href)), min(W, x1 + 2)
-    if xb - xa < 2 or yb - ya < 4:
-        return None
-    sub = ink[ya:yb, xa:xb]
-    if not sub.any():
-        return None
-    comps = [c for c in _components(sub) if (c[3] - c[1]) < 0.6 * href and (c[3] - c[1]) * (c[2] - c[0]) >= 2]
-    # dau cau = manh nho ben PHAI nhat co phan duoi gan dong ke chan
-    comps = [c for c in comps if ya + c[3] >= baseline - 0.12 * href and ya + c[1] < baseline]
-    if not comps:
-        return None
-    c = max(comps, key=lambda c: (c[0] + c[2]))
-    return (ya + c[3] - baseline) / float(href)
 
 
 def fix_initial_case(img, words, flag_conf=CROSSCHECK_FLAG_CONF):
@@ -5889,14 +5869,6 @@ def fix_medical_tone_variants(blocks, flag_conf=CROSSCHECK_FLAG_CONF):
                     w["conf"] = flag_conf
                 out.append((t, w["text"]))
             continue  # FIXEYE-4 RC3: khong sua chu -> text cua block giu nguyen
-            # Text cua block (dung khi ghep chu) phai doi theo word.
-            if (o1, o2) != (w1.get("text"), w2.get("text")) and b.get("text"):
-                import re as _re
-
-                b["text"] = _re.sub(
-                    r"(?<!\w)" + _re.escape(o1) + r"(\s+)" + _re.escape(o2) + r"(?!\w)",
-                    lambda m, a=w1["text"], c=w2["text"]: a + m.group(1) + c,
-                    b["text"], count=1)
     return out
 
 
@@ -5983,15 +5955,6 @@ def _vi_loose_index():
     return _LOOSE_IDX
 
 
-def _set_word_text(w, cur, good):
-    t = w.get("text", "")
-    j = t.lower().find(cur)
-    if j < 0:
-        return False
-    seg = t[j : j + len(cur)]
-    rep = good if seg.islower() else (good.upper() if seg.isupper() and len(seg) > 1 else good[:1].upper() + good[1:])
-    w["text"] = t[:j] + rep + t[j + len(cur):]
-    return True
 
 
 def flag_vi_context_tones(blocks, flag_conf=CROSSCHECK_FLAG_CONF):
@@ -6081,18 +6044,6 @@ def flag_vi_context_tones(blocks, flag_conf=CROSSCHECK_FLAG_CONF):
             # FIXEYE-4 (ROOTCAUSE RC3): CHI goi y + to vang, khong bao gio thay chu OCR
             w["tone_suggest"] = next(iter(goods))
             continue
-            if _set_word_text(w, cores[j], next(iter(goods))):
-                w["tone_ctx_fixed"] = orig[j]
-                fixed.append((orig[j], w["text"]))
-                if b.get("text"):
-                    left = orig[j - 1] if j > 0 else ""
-                    if left:
-                        b["text"] = re.sub(
-                            r"(?<!\w)" + re.escape(left) + r"(\s+)" + re.escape(orig[j]) + r"(?!\w)",
-                            lambda m, a=left, c=w["text"]: a + m.group(1) + c, b["text"], count=1)
-                    else:
-                        b["text"] = re.sub(r"(?<!\w)" + re.escape(orig[j]) + r"(?!\w)",
-                                           lambda m, c=w["text"]: c, b["text"], count=1)
     return nflag, fixed
 
 
@@ -6692,7 +6643,10 @@ def _memo_key(img, src_lang, settings, tesseract_cmd):
         opt = tuple(sorted((str(k), repr(v)) for k, v in (settings or {}).items()
                            if _OCR_OPT_KEY.search(str(k)) and isinstance(v, (str, int, float, bool, type(None)))))
         try:
-            lens_ok = bool(_ol.lens_allowed(settings)[0])
+            # Lane A 15/12: cache-only khong duoc lam lech khoa memo (ban da
+            # luu luc Lens duoc phep phai tra duoc khi ghi/resume cache-only).
+            _s_key = {k: v for k, v in (settings or {}).items() if k != "_cache_only"}
+            lens_ok = bool(_ol.lens_allowed(_s_key)[0])
         except Exception:  # noqa: BLE001
             lens_ok = None
         _rd = str(config.ocr_reader_of(settings))
@@ -6709,6 +6663,8 @@ def _memo_ok(res):
         return False
     if res.get("lens_pending") or res.get("ocr_vlm_incomplete") or res.get("budget_hit"):
         return False
+    if (res.get("lens") or {}).get("kept_page"):
+        return False  # lane A 15/12: trang giu goc vi Lens khong doc duoc khong phai ban da doc
     if int(res.get("degraded_layers") or 0) or res.get("layer_error"):
         return False
     return True
@@ -6739,14 +6695,94 @@ def memo_get(img, src_lang, settings, tesseract_cmd=None):
     return _copy.deepcopy(hit)
 
 
+# B4 (1.6.8.4): nho ket qua Lens xuong o - tat app mo lai dich tiep cung
+# chuong khong goi Lens lai tung trang (~1 phut/anh). Khoa gom duong dan +
+# so trang + kich thuoc + mtime file + co anh + ngon ngu + cai dat OCR:
+# file doi thi khoa doi -> doc lai. Tran dung luong, tu don file cu nhat.
+_DISK_MEMO_MAX_BYTES = 300 * 1024 * 1024
+
+
+def _disk_memo_path(key):
+    import hashlib
+
+    h = hashlib.sha256(repr(key).encode("utf-8", "replace")).hexdigest()
+    return os.path.join(config.BASE_DIR, "cache", "lens_memo", h + ".pkl")
+
+
+def _disk_memo_get(key):
+    try:
+        import pickle
+
+        with open(_disk_memo_path(key), "rb") as fh:
+            res = pickle.load(fh)  # noqa: S301 - file cache cua chinh app ghi
+        return res if _memo_ok(res) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _disk_memo_put(key, res):
+    try:
+        import pickle
+
+        path = _disk_memo_path(key)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as fh:
+            pickle.dump(res, fh, protocol=4)
+        os.replace(tmp, path)
+        # don tran dung luong (file cu nhat truoc)
+        d = os.path.dirname(path)
+        files = [(os.path.getmtime(os.path.join(d, f)), os.path.getsize(os.path.join(d, f)),
+                  os.path.join(d, f)) for f in os.listdir(d) if f.endswith(".pkl")]
+        total = sum(sz for _m, sz, _p in files)
+        for _m, sz, fp in sorted(files):
+            if total <= _DISK_MEMO_MAX_BYTES:
+                break
+            try:
+                os.remove(fp)
+                total -= sz
+            except OSError:
+                pass
+    except Exception as _e:  # noqa: BLE001
+        _sd_note("ocr_engine.disk_memo", _e)
+
+
+def disk_memo_clear():
+    """Nut xoa trong Nang cao: xoa toan bo nho Lens tren o."""
+    import shutil
+
+    shutil.rmtree(os.path.join(config.BASE_DIR, "cache", "lens_memo"), ignore_errors=True)
+    try:
+        from . import ocr_lens as _ol
+
+        _ol.disk_cache_clear()  # lane A 15/12: ca ban Lens tho lens_raw
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def ocr_page(img, src_lang, settings, tesseract_cmd=None, progress=None):
     """FIXC5B §20.7: ocr_page that + nho ket qua; trong reuse_scope() tra ban sao ket qua da nho (khong quet lai)."""
     hit = memo_get(img, src_lang, settings, tesseract_cmd)
     if hit is not None:
         return hit
     key = _memo_key(img, canon_lang(src_lang), settings, tesseract_cmd)
+    if key is not None and str(config.ocr_reader_of(settings)) == "lens_only":
+        disk = _disk_memo_get(key)
+        if disk is not None:
+            _log_event("INFO", "E-OCR-REUSE",
+                       "Dùng lại kết quả Lens đã lưu của trang (không gọi Lens lại)",
+                       {"page": key[0][1], "file": os.path.basename(str(key[0][0]))})
+            with _RES_MEMO_LOCK:
+                _RES_MEMO[key] = _copy.deepcopy(disk)
+            return disk
     res = _ocr_page_core(img, src_lang, settings, tesseract_cmd, progress)
-    if key is not None and _memo_ok(res):
+    # Lane A 15/12: cache-only ma chua co ban da luu -> trang giu goc; TUYET
+    # DOI khong nho ket qua giu-goc do vao memo (phien/dot sau tuong da doc).
+    _cache_only = bool((settings or {}).get("_cache_only"))
+    if key is not None and not _cache_only and _memo_ok(res) \
+            and str(config.ocr_reader_of(settings)) == "lens_only":
+        _disk_memo_put(key, _copy.deepcopy(res))
+    if key is not None and not _cache_only and _memo_ok(res):
         try:
             snap = _copy.deepcopy(res)
             with _RES_MEMO_LOCK:
@@ -7443,27 +7479,8 @@ def selftest_main(args):
 SHARP_REF_CONTRAST = 200.0
 
 
-def page_contrast(gray):
-    """Tuong phan muc/giay: p90 (giay) - p1 (muc dam nhat). None neu loi."""
-    try:
-        import numpy as np
-
-        a = np.asarray(gray.convert("L"), dtype=np.float32)
-        return float(np.percentile(a, 90) - np.percentile(a, 1))
-    except Exception:  # noqa: BLE001
-        return None
 
 
-def page_sharpness_norm(gray):
-    """Do net chuan hoa theo tuong phan (xem SHARP_REF_CONTRAST)."""
-    s = page_sharpness(gray)
-    c = page_contrast(gray)
-    if s is None or not c or c <= 1:
-        return s
-    # khong khuech dai qua 16 lan (tuong phan < 50: anh gan nhu trang tron -
-    # nhieu cung bi khuech dai) - van coi la mo neu that su mo.
-    k = min(16.0, (SHARP_REF_CONTRAST / c) ** 2)
-    return s * max(1.0, k)
 
 
 def page_edge_ratio(gray):

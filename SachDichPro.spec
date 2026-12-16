@@ -165,9 +165,6 @@ a = Analysis(
         # parent se gan pill cap nhat luc consolidate) - gom thang de
         # ban frozen nao cung co, khong phu thuoc phan tich import.
         "app.update",
-        # A-30 (v1.6.5): engine Handoff (dich tiep sach dai) - GUI goi
-        # qua import dong khi can, gom thang nhu app.update.
-        "app.handoff",
         # R5 (v1.6.6): backend trinh duyet Google - Translator import
         # dong khi can, gom thang de exe dong lanh co worker
         # --google-browser-worker.
@@ -179,12 +176,7 @@ a = Analysis(
         "app.outdest",
         # 1.6.8 B1: bo doc Google Lens - ocr_engine import trong ham (gom thang).
         "app.ocr_lens",
-        "app.notify_phone",
-        "app.searchable_pdf",
-        "app.after_done",
         "app.history",
-        "app.tray",
-        "app.schedule_start",
         "app.term_consistency",
         # 1.6.8 (PREP-11): module moi 1.6.8 import trong ham - gom thang (phong xa)
         "app.crash_bundle",

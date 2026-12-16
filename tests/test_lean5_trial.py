@@ -91,12 +91,12 @@ try:
         check("G2 cuoi dot: bao 'Dich thu xong 5 trang' + uoc tinh phan con lai (~12 phut)",
               "Dịch thử xong 5 trang" in txt and "12 phút" in txt, txt)
         check("G3 co ghi ro la uoc tinh + 1 file khong tinh", "ước tính" in txt and "1 file không phải PDF" in txt, txt)
-        check("G4 dot dich thu KHONG goi ngu/tat may", ad == [] and "không ngủ/tắt máy" in txt, (ad, txt))
+        check("G4 dot dich thu KHONG goi ngu/tat may (tinh nang da bo 1.6.8.4)", ad == [], (ad, txt))
         check("G5 o Trang tra ve nhu truoc", a.range_combo.get() == I.STRINGS["vi"]["range_all"], a.range_combo.get())
         ad.clear()
         a._attn_batch = (1, 1, 0, 0)
         a._auto_open_outputs([])
-        check("G6 dot thuong sau do -> ngu/tat may van chay nhu cu", len(ad) == 1, ad)
+        check("G6 dot thuong cung KHONG ngu/tat may (tinh nang da bo 1.6.8.4)", ad == [], ad)
         # dang chay -> khong bat dau
         a.job_thread = threading.Thread(target=lambda: time.sleep(0.5), daemon=True)
         a.job_thread.start()
@@ -116,7 +116,7 @@ try:
 finally:
     a.destroy()
 ks = ["btn_trial", "trial_busy", "trial_no_pdf", "trial_started", "trial_done", "trial_unknown_files", "trial_stopped",
-      "trial_no_after_done"]
+]
 for lg in ("vi", "en", "fr"):
     check(f"S {lg} du {len(ks)} chuoi", all(I.STRINGS[lg].get(k) for k in ks))
 bad = [n for n, ok in R if not ok]

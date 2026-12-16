@@ -99,14 +99,7 @@ def set_backend(name: str) -> None:
 
 
 class DocLayoutModel(abc.ABC):
-    @staticmethod
-    def load_onnx():
-        model = OnnxModel.from_pretrained()
-        return model
 
-    @staticmethod
-    def load_available():
-        return DocLayoutModel.load_onnx()
 
     @property
     @abc.abstractmethod
@@ -335,8 +328,6 @@ class OnnxModel(DocLayoutModel):
         return [YoloResult(boxes=preds, names=self._names)]
 
 
-class ModelInstance:
-    value: OnnxModel = None
 
 
 # ---------------------------------------------------------------- SachDich Pro

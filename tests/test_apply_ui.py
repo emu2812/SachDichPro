@@ -334,7 +334,6 @@ check(
     str(_config.DEFAULT_SETTINGS.get("bilingual_style")),
 )
 _spec = _read("SachDichPro.spec")
-check("V1/A-30: spec hiddenimports co 'app.handoff'", '"app.handoff"' in _spec)
 from app.translator import Translator as _Tr  # noqa: E402
 
 check(

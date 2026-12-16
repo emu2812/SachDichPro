@@ -232,5 +232,3 @@ def pdf_render_page(path, page_no, dpi=300):
         doc.close()
 
 
-def pdf_page_count_text_chars(path, page_no):
-    return len(pdf_page_text(path, page_no).strip())

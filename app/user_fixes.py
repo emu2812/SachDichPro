@@ -166,5 +166,3 @@ def forget_all():
         return False
 
 
-def _reset_cache():
-    _cache.update(path=None, data=None)

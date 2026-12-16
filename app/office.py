@@ -2202,23 +2202,6 @@ def translate_xlsx_inplace(src_path, dst_path, translator, opts, progress=None):
     return report
 
 
-def _xlsx_header_footer_texts(path):
-    """So dau/chan trang (oddHeader/evenFooter/...) co CHU CAI that (bo ma &X)."""
-    import zipfile
-
-    rx = re.compile(r"<(?:\w+:)?(?:odd|even|first)(?:Header|Footer)>([^<]*)<", re.I)
-    n = 0
-    try:
-        with zipfile.ZipFile(path) as z:
-            for name in z.namelist():
-                if name.lower().startswith("xl/worksheets/") and name.lower().endswith(".xml"):
-                    for m in rx.finditer(z.read(name).decode("utf-8", "replace")):
-                        txt = re.sub(r"&(?:\"[^\"]*\"|\d+|[A-Za-z]|&)", " ", m.group(1))
-                        if _has_letters(txt):
-                            n += 1
-    except Exception:  # noqa: BLE001
-        return 0
-    return n
 
 
 # ------------------------------------------------------------------ MINORFIX-C A3: dau/chan trang Excel

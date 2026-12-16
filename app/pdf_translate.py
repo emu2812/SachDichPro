@@ -21,17 +21,105 @@ font CJK tich hop san cua PyMuPDF.
 
 import contextlib
 import io
+import itertools
 import os
 import re
 import shutil
 import threading
 import time
+import uuid
 from collections import Counter
 
 try:
     import pymupdf as fitz  # PyMuPDF (ten moi, khong canh bao deprecated)
 except ImportError:
     import fitz  # PyMuPDF (ten cu, van dung duoc)
+
+
+# CHAPEL FIX (15/12, trang mo chuong treo >10 phut/trang): PyMuPDF
+# JM_add_annot_id cap ten /NM bang cach quet danh sach ten cua trang
+# (`stem_id not in names`, list) trong vong i=0..n cho MOI chu thich
+# them -> O(N^3) khi trang co nhieu khung redact/vang. Cap ten O(1):
+# counter toan tien trinh + token phien ngau nhien -> duy nhat tren moi
+# trang (ke ca file mo lai tu phien truoc, token khac), dung ngu nghia
+# /NM nhu ban goc. Thu vien doi API/khong co ham nay -> giu nguyen ban
+# goc (khong bao gio lam hong duong dich vi toi uu toc do).
+_ANNOT_ID_COUNTER = itertools.count()
+_ANNOT_ID_TOKEN = uuid.uuid4().hex[:8]
+
+
+def _install_fast_annot_id():
+    try:
+        from pymupdf import mupdf as _mupdf
+
+        _orig = fitz.JM_add_annot_id
+        if getattr(_orig, "_sachdich_fast", False):
+            return
+
+        def _fast_annot_id(annot, stem):
+            annot_obj = _mupdf.pdf_annot_obj(annot)
+            sid = f"sd-{_ANNOT_ID_TOKEN}-{stem}{next(_ANNOT_ID_COUNTER)}"
+            name = _mupdf.pdf_new_string(sid, len(sid))
+            _mupdf.pdf_dict_puts(annot_obj, "NM", name)
+            try:
+                fitz._pdf_annot_page(annot).doc().m_internal.resynth_required = 0
+            except Exception:  # noqa: BLE001 - chi la co bao MuPDF, nhu ban goc
+                pass
+
+        _fast_annot_id._sachdich_fast = True
+        fitz.JM_add_annot_id = _fast_annot_id
+    except Exception:  # noqa: BLE001 - PyMuPDF ban khac: giu cach cap ten goc
+        pass
+
+
+_install_fast_annot_id()
+
+
+def _redact_apply(page, rect_fills):
+    """CHAPEL FIX (15/12): xoa chu bang khung redact, khong treo trang
+    mo chuong. Ba lop:
+    1) Khu trung khung giong het (cung toa do + cung mau to): trang
+       mo chuong Chapel co 5.702 khung nhung chi 97 khung duy nhat
+       (bang gia nhan ban o) -> them 5.702 chu thich redact lam
+       PyMuPDF cham bac hai/ba, treo >5 phut/trang.
+    2) Goi thang MuPDF C `page._apply_redactions` thay vo Python
+       `apply_redactions`: vo Python liet ke `page.annots()` (moi chu
+       thich quet lai danh sach) -> 3.000 khung mat 43,9 s tren PC
+       nguoi dung, duong thang mat 1,3 s. Khong co ham thang (ban
+       PyMuPDF khac) -> quay ve vo Python nhu cu.
+    3) Mau to khung ve lai sau khi xoa, dung ngu nghia vo Python
+       (fill=(1,1,1) to trang, fill=False khong to).
+    Tra ve so khung that da them (sau khu trung)."""
+    seen, uniq = set(), []
+    for rect, fill in rect_fills:
+        r = fitz.Rect(rect)
+        key = (round(r.x0, 2), round(r.y0, 2), round(r.x1, 2), round(r.y1, 2),
+               tuple(fill) if fill else False)
+        if key in seen or r.is_empty or r.is_infinite:
+            continue
+        seen.add(key)
+        uniq.append((r, fill))
+    if not uniq:
+        return 0
+    for r, fill in uniq:
+        page.add_redact_annot(r, fill=fill)
+    direct = getattr(page, "_apply_redactions", None)
+    if callable(direct):
+        # text=0 xoa chu, images=0 giu anh, graphics=0 giu ke bang
+        # (= PDF_REDACT_IMAGE_NONE / PDF_REDACT_LINE_ART_NONE).
+        if not direct(0, 0, 0):
+            raise ValueError("Error applying redactions.")
+        shape = page.new_shape()
+        for r, fill in uniq:
+            if fill:
+                shape.draw_rect(r)
+                shape.finish(fill=fill, color=fill)
+        shape.commit()
+    else:
+        page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE,
+                              graphics=fitz.PDF_REDACT_LINE_ART_NONE)
+    return len(uniq)
+
 
 from . import config
 from . import para_record as _para_record  # PMT-2 (1.6.8): ho so doan, chi ghi
@@ -2670,12 +2758,19 @@ def _grid_lines(page):
 
 
 def _snap_cell(rect, vlines, hlines):
-    """Snap o (bi cat theo muc) ve duong luoi that gan nhat."""
+    """Snap o (bi cat theo muc) ve duong luoi that gan nhat.
+
+    CHAPEL FIX (15/12, trang mo chuong): duong ke lay tu moi hinh chu
+    nhat tren trang, ke ca thanh mau thiet ke. Snap khong gioi han
+    gian o dong "Key topics" thanh o khong lo chua ca trang (92 span,
+    cao 489 pt) -> ban dich khong vua/hong hinh -> giu goc ca trang.
+    Luoi bang that nam sat o (chi lech theo muc); chi snap khi duong
+    ke cach canh o <= 15 pt, xa hon thi giu khung o goc."""
     x0, y0, x1, y1 = rect
-    lx = [v for v in vlines if v <= x0 + 2]
-    rx = [v for v in vlines if v >= x1 - 2]
-    ty = [h for h in hlines if h <= y0 + 2]
-    by = [h for h in hlines if h >= y1 - 2]
+    lx = [v for v in vlines if x0 - 15 <= v <= x0 + 2]
+    rx = [v for v in vlines if x1 - 2 <= v <= x1 + 15]
+    ty = [h for h in hlines if y0 - 15 <= h <= y0 + 2]
+    by = [h for h in hlines if y1 - 2 <= h <= y1 + 15]
     return (
         lx[-1] if lx else x0,
         ty[-1] if ty else y0,
@@ -2801,6 +2896,7 @@ def _detect_table_cells(src_page, blocks, orphans=None):
     if not flat:
         return [], set()
     cells, consumed = [], set()
+    _seen_cells = set()  # CHAPEL FIX: find_tables tra nhieu bang chong nhau
     for t in tables:
         try:
             rows = t.extract()
@@ -2854,6 +2950,15 @@ def _detect_table_cells(src_page, blocks, orphans=None):
             if not inside:
                 continue
             inside = _cell_order(flat, inside)  # FIX-PC3: thu tu doc theo dong (baseline) roi x, khong theo dinh span
+            # CHAPEL FIX (15/12, trang mo chuong): find_tables tra ~60
+            # bang chong nhau tren cung thiet ke trang -> cung 1 o
+            # (cung khung + cung tap span) bi nhan 60 lan, planned
+            # 122 muc chi 4 muc duy nhat, 5.702 khung redact cho 97
+            # khung that -> treo trang. O trung het thi bo ban sao.
+            _cell_key = (tuple(round(float(v), 1) for v in srect), tuple(sorted(inside)))
+            if _cell_key in _seen_cells:
+                continue
+            _seen_cells.add(_cell_key)
             if _grid_only:
                 cells.append({"rect": srect, "grid_only": True, "grid_pos": (_ri, _ci),
                               "text": _cell_join(flat, inside)})
@@ -6356,13 +6461,14 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
     # nen THAT duoi moi o xoa (anh trang da go het chu) - nen trang -> to trang nhu cu;
     # nen co mau -> KHONG to (chu cu van bi go, giu nguyen thanh mau/anh/shading).
     _bgs = _redact_backgrounds(page, [r for e in planned for r in e["redact_rects"]])
+    _rect_fills = []
     for entry in planned:
         for r in entry["redact_rects"]:
             _bg = _bgs.get(tuple(r))
             _fill = (1, 1, 1) if _bg is None or _bg[1] else False
-            page.add_redact_annot(fitz.Rect(r[0], r[1], r[2], r[3]), fill=_fill)
+            _rect_fills.append((fitz.Rect(r[0], r[1], r[2], r[3]), _fill))
         _fix_text_contrast(entry, [_bgs.get(tuple(r)) for r in entry["redact_rects"]])
-    page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_NONE)
+    _redact_apply(page, _rect_fills)
     # FIX-F9c (ROOTCAUSE2 A4, PC G4 p2 Hinh 9.8 that: nhan 2 dong "Cell / membrane" dich 1 dong
     # "Màng tế bào" ve SAT DINH khung -> lech len ~6-10 pt so voi nhan goc): nhan NGAN -> can GIUA THEO CHIEU DOC
     # trong khung nhan goc (chi dich xuong, khong bao gio ra ngoai khung goc, khong doi co chu).
@@ -12568,10 +12674,84 @@ def _redraw_pdf_pictures(page, translator, opts, report, pno, state):
 
     _pg_prog = (state or {}).get("_progress") if isinstance(state, dict) else None
     _imgs = page.get_images(full=True)
+    # B3 (1.6.8.4): bia gom nhieu DAI anh ngang xep sat nhau (2pdf: 13 dai)
+    # -> ghep thanh 1 hinh, gui Lens 1 lan, ve lai roi tach ve dung tung
+    # dai. Chu cat qua dai (ESSENTIALS doc) co co hoi doc duoc; it nhat
+    # khong con vang tung manh. Loi -> de vong thuong xu ly tung dai.
+    _strip_done = set()
+    try:
+        _rects = []
+        for _info in _imgs:
+            _rr = page.get_image_rects(_info[0], transform=True)
+            if _rr:
+                _rects.append((_info, _rr[0][0]))
+        _rects.sort(key=lambda t: (round(t[1].x0), t[1].y0))
+        _groups, _cur = [], []
+        for _info, _r in _rects:
+            if (_cur and abs(_r.x0 - _cur[-1][1].x0) <= 2 and abs(_r.x1 - _cur[-1][1].x1) <= 2
+                    and abs(_r.y0 - _cur[-1][1].y1) <= 2):
+                _cur.append((_info, _r))
+            else:
+                if len(_cur) >= 3:
+                    _groups.append(_cur)
+                _cur = [(_info, _r)]
+        if len(_cur) >= 3:
+            _groups.append(_cur)
+        for _grp in _groups:
+            _tot_h = _grp[-1][1].y1 - _grp[0][1].y0
+            if _tot_h < 0.5 * page.rect.height:
+                continue
+            from PIL import Image as _PILImage
+
+            _parts = []
+            for _info, _r in _grp:
+                _raw = _pic_bytes(doc, _info[0])
+                if not _raw:
+                    _parts = []
+                    break
+                _parts.append((_info, _r, _PILImage.open(io.BytesIO(_raw)).convert("RGB")))
+            if not _parts:
+                continue
+            _W = max(im.width for _i, _r, im in _parts)
+            _scaled = []
+            for _info, _r, im in _parts:
+                _h = max(1, round(im.height * _W / im.width))
+                _scaled.append((_info, _r, im.resize((_W, _h)) if im.width != _W else im))
+            _merged = _PILImage.new("RGB", (_W, sum(im.height for _i, _r, im in _scaled)), "white")
+            _y = 0
+            for _info, _r, im in _scaled:
+                _merged.paste(im, (0, _y))
+                _y += im.height
+            _buf = io.BytesIO()
+            _merged.save(_buf, "PNG")
+            _new, _res = PX.redraw(_buf.getvalue(), _tl, _nr, dst=dst, src=src, settings=opts)
+            if _new is None:
+                continue
+            _out = _PILImage.open(io.BytesIO(_new)).convert("RGB")
+            if _out.size != _merged.size:
+                _out = _out.resize(_merged.size)
+            _y = 0
+            for _info, _r, im in _scaled:
+                _strip = _out.crop((0, _y, _W, _y + im.height))
+                _y += im.height
+                _sb = io.BytesIO()
+                _strip.save(_sb, "PNG")
+                _pic_replace(page, _info[0], _sb.getvalue())
+                _strip_done.add(_info[0])
+            report["pictures_redrawn"] = int(report.get("pictures_redrawn", 0) or 0) + 1
+            report["pic_strip_groups"] = int(report.get("pic_strip_groups", 0) or 0) + 1
+            n_new += 1
+    except Exception as _e_strip:  # noqa: BLE001
+        if type(_e_strip).__name__ == "LensWaitStopped":
+            raise
+        _silent(report, "pic_strips", _e_strip, pno)
+        _strip_done = set()
     for _ii, info in enumerate(_imgs):
         if _pg_prog:  # 1.6.8.3 N4a: "Dang ghi ...: trang x/y - chu trong hinh i/n"
             _progress_detail(_pg_prog[0], _pg_prog[1], _pg_prog[2], "pic", _ii + 1, len(_imgs))
         xref = info[0]
+        if xref in _strip_done:
+            continue  # B3: dai da ve trong hinh ghep
         try:
             rects = page.get_image_rects(xref, transform=True)
         except Exception:  # noqa: BLE001
@@ -12650,12 +12830,22 @@ def _redraw_pdf_pictures(page, translator, opts, report, pno, state):
                 if str(res).startswith("loi:LensPictureFailed"):
                     # 1.6.8.3 R3/X2: Chi Lens - Lens khong doc duoc hinh -> KHONG doc lai (cung anh -> cung ket qua, khong
                     # chu may): giu hinh goc + khung VANG ca hinh + bao (khong giu goc im lang - M3)
-                    _flag_add(report, pno, r0, "pic_kept", style="frame", detail=["(Google Lens không đọc được hình này)"])
+                    # Lane A 15/12: cache-only (ghi tu phan da dich) chua co ban
+                    # doc da luu -> noi dung that, khong noi "Lens khong doc duoc".
+                    _co_pic = "cache_only" in str(res)
+                    _flag_add(report, pno, r0, "pic_kept", style="frame",
+                              detail=["(chưa có bản đọc đã lưu cho hình này - đang ghi từ phần đã dịch, "
+                                       "không gọi Lens lại)" if _co_pic
+                                      else "(Google Lens không đọc được hình này)"])
                     report.setdefault("picture_kept", []).append({"page": pno + 1, "xref": xref, "why": res,
                                                                   "untranslated": True})
                     report["pic_untranslated"] = int(report.get("pic_untranslated", 0) or 0) + 1
-                    report["warnings"].append(f"Trang {pno + 1}: Google Lens không đọc được 1 hình - giữ nguyên hình gốc"
-                                              " và TÔ VÀNG khung hình để bạn kiểm tra")
+                    report["warnings"].append(
+                        f"Trang {pno + 1}: chưa có bản đọc đã lưu cho 1 hình (đang ghi từ phần đã dịch,"
+                        " không gọi Lens lại) - giữ nguyên hình gốc và TÔ VÀNG khung hình để bạn kiểm tra"
+                        if _co_pic else
+                        f"Trang {pno + 1}: Google Lens không đọc được 1 hình - giữ nguyên hình gốc"
+                        " và TÔ VÀNG khung hình để bạn kiểm tra")
                     continue
                 try:
                     from . import imageprep
@@ -12690,6 +12880,23 @@ def _redraw_pdf_pictures(page, translator, opts, report, pno, state):
                         "pc_pic_untranslated_pdf", t=" / ".join(L["text"] for L in raw_lines)[:160]))
                     continue
                 _flag_add(report, pno, r0, "pic_kept", style="frame", detail=trs)
+                # B5 (1.6.8.4): in ban dich chu nho ngay duoi hinh khi cho
+                # trong do duoc du (khong de chu/hinh khac, trong trang).
+                # Het cho -> giu ghi chu nhu cu.
+                try:
+                    _cap = " · ".join(trs)
+                    _lines = max(1, int(len(_cap) / max(10.0, r0.width / 4.2)) + 1)
+                    _cr = fitz.Rect(r0.x0, r0.y1 + 2, r0.x1, r0.y1 + 2 + _lines * 10)
+                    if (_cr.y1 <= page.rect.y1 - 18
+                            and not any(w.intersects(_cr) for w in words)):
+                        _spec = resolve_font(dst)
+                        _rc = page.insert_textbox(
+                            _cr, _cap, fontsize=7.5, fontname=_spec["fontname"],
+                            fontfile=_spec.get("fontfile"), color=(0.25, 0.25, 0.25))
+                        if _rc >= 0:
+                            report["pic_captions"] = int(report.get("pic_captions", 0) or 0) + 1
+                except Exception as _e_cap:  # noqa: BLE001
+                    _silent(report, "pic_caption", _e_cap, pno)
                 report.setdefault("picture_kept", []).append({"page": pno + 1, "xref": xref, "why": res})
                 report["warnings"].append(f"Trang {pno + 1}: " + _wmsg_pt("p7_pic_kept_pdf", t=" / ".join(trs)[:160]))
                 continue
@@ -13035,13 +13242,6 @@ def _inv_visible_words(page, words):
         return words
 
 
-INV03_ON = False  # 1.6.8.3: INV-03 trung audit_page -> tat (xem ghi chu trong _inv_check_page)
-
-
-class _SkipInv03(Exception):
-    pass
-
-
 def _inv_check_page(page, report, pno):
     """FIX-F9b (ROOTCAUSE2 C1) CHOT BAT BIEN CUOI TRANG (sau moi buoc ve, truoc to vang + luu). Voi tung khoi
     da dich (duong text: _inv_plan tu _dnh_plan; duong scan: report['_inv']): INV-01 moi tu cua ban dich co
@@ -13141,32 +13341,6 @@ def _inv_check_page(page, report, pno):
     # 1.6.8.3 (user 21:41 "chất lượng trùng lặp làm kéo dài thời gian quá nhiều mà không có tác dụng gì cả"): TRUNG voi
     # audit_page (chot DNH, all_overlaps=True) da kiem chu de chu tren MOI trang; do PC 14 ca: INV-03 bat 0 lan, ton
     # 2-4 s/trang (so tung cap chu, ~190 nghin phep so) -> bo. Chu de nhau van bi chot DNH bat (Roitt tr.2 that).
-    try:
-        if not INV03_ON:
-            raise _SkipInv03()
-        ws = [w for w in pw if re.search(r"\w", w[4])]
-        # FIX-F9c (PC G5 p4 that: INV-03 "3 chu de len nhau" = 3 chu cua LOP CHU AN (render mode 3, lop tim kiem
-        # cua dong giu goc "Phát triển / do MC2" + manh OCR "Nó") - khong ai nhin thay, khong phai chu de chu):
-        # chi xet chu NHIN THAY (bo chu chi nam trong span an: type 3 / opacity 0).
-        ws = _inv_visible_words(page, ws)
-        hit = set()
-        for i in range(len(ws)):
-            a = fitz.Rect(ws[i][:4])
-            for j in range(i + 1, len(ws)):
-                if (ws[i][5], ws[i][6]) == (ws[j][5], ws[j][6]):
-                    continue
-                b = fitz.Rect(ws[j][:4])
-                if not a.intersects(b):
-                    continue
-                if (a & b).get_area() >= 0.4 * max(0.01, min(a.get_area(), b.get_area())):
-                    hit.update((i, j))
-        if hit:
-            _bad("INV-03", {"id": f"trang {pno + 1}"}, [fitz.Rect(ws[i][:4]) for i in sorted(hit)],
-                 f"{len(hit)} chu de len nhau")
-    except _SkipInv03:
-        pass
-    except Exception as ex:  # noqa: BLE001
-        log_event("WARNING", "E-LAY-01", f"Trang {pno + 1}: kiem chu de nhau loi: {type(ex).__name__}: {ex}")
     if n_bad:
         report["inv_pages"] = sorted(set(report.get("inv_pages") or []) | {pno + 1})
     return n_bad
@@ -13225,18 +13399,6 @@ def _inv_dup_check(page, pw, groups, report, pno, bad):
     return n
 
 
-def _flag_mark_words(page_words, line_rect):
-    """Khung chu that (get_text words) nam trong line_rect -> khung bao sat chu (highlight
-    dung cho chu, khong to ca khung trong)."""
-    lr = fitz.Rect(line_rect)
-    hit = [fitz.Rect(w[:4]) for w in page_words if fitz.Rect(w[:4]).intersects(lr)
-           and (fitz.Rect(w[:4]) & lr).get_area() >= 0.5 * fitz.Rect(w[:4]).get_area()]
-    if not hit:
-        return lr
-    out = hit[0]
-    for h in hit[1:]:
-        out |= h
-    return out
 
 
 def _dnh_bb(b):
@@ -13253,7 +13415,7 @@ def _dnh_bb(b):
 _DNH_PAGE_ONLY = ("E-RECT",)
 # 1.6.8.3 (user 20:44 "vừa tốn thời gian lại còn không đảm bảo chất lượng"; do PC 14 ca: chia doi chi tung chay cho loi
 # DIEM ANH tren bia - ket qua luon la giu goc ca trang, 0 lan cuu duoc khoi nao; lan bat that duy nhat (Roitt tr.2,
-# 3 khoi de nhau) khoanh THEO TOA DO trong 1 lan): toi da 3 lan dung lai / trang, chia doi 1 vong (giu nua co loi).
+# 3 khoi de nhau) khoanh THEO TOA DO trong 1 lan): tran dung lai/chia doi o hang so duoi (6/4; chia doi chi cho loi khong toa do de khoanh dung 1 khoi).
 # 1.6.8.3: loi PIXEL khong bao gio chia doi (phan loai 1 lan: _dnh_pix_by_design); chia doi CHI cho loi KHONG co toa do
 # (o vuong / rac / mat hinh / mat doan - do_no_harm F1-F4: giu DUNG 1 khoi thay vi nua trang). 14 ca PC: 0 lan chia doi,
 # toi da 1 lan dung lai/trang -> tran nay khong ton thoi gian tren sach that; chi chan vong lap.
@@ -13923,6 +14085,12 @@ def _build_dual_pdf(src_path, mono_path, opts, report, force=False):
         return
     style = bilingual_style_from_settings(opts)
     dual_path = _dual_output_path(mono_path)
+    if os.path.exists(dual_path) and force and not opts.get("overwrite", False):
+        # AUDIT 1.6.8.4: dual chua duoc plan/reserve nhu mono - file dual co
+        # san (cua user / dot truoc) khong bi ghi de; dat ten moi (2), (3)...
+        from .save_open import unique_path as _uniq
+
+        dual_path = _uniq(dual_path, reserve=False)
     if os.path.exists(dual_path) and not force and not opts.get("overwrite", False):
         report.setdefault("bilingual", {"path": dual_path, "style": style, "skipped": True})
         return
@@ -14347,12 +14515,6 @@ def _translate_pdf_layout_inner(
     # de vong gan lai la nguon duy nhat (dong thoi sua luon GOTO tren
     # trang xoay nhung _unrotate_link); chi khi thu thap that bai moi
     # de insert_pdf copy nhu cu de khoi mat link.
-    _links_ok = True
-    try:
-        _src_links = [doc[pno].get_links() for pno in range(len(doc))]
-    except Exception:
-        _src_links = []
-        _links_ok = False
     # RANGE (v1.6.7): dich theo khoang trang (opts["page_range"] = "1-5,8", ""
     # = tat ca). Trang NGOAI khoang: chep nguyen trang goc (file ket qua van du
     # moi trang), KHONG OCR, KHONG gui di dich, KHONG tinh la "chua dich" (ghi
@@ -14365,6 +14527,35 @@ def _translate_pdf_layout_inner(
         _range_sel = _pr.from_spec(opts.get("page_range"), len(doc))
         report["page_range"] = _pr.to_spec(_range_sel)
         report["pages_out_of_range"] = [p + 1 for p in sorted(_pr.complement(_range_sel, len(doc)))]
+    # A2 (1.6.8.4): trang ngoai khoang chep ca cum bang insert_pdf(links=1)
+    # - MuPDF giu link URI + GOTO tro trong cum / ve trang da co. Chi link
+    # GOTO/NAMED cua trang ngoai khoang tro TOI trang chua chep (sau cum,
+    # vd trang cuoi cum tro sang trang dich ke tiep) moi bi MuPDF bo khi
+    # chep cum -> thu thap link moi trang (re) nhung chi gan lai dung
+    # nhung link do + link trang dich (nhu cu). Gan lai tat ca = nhan doi.
+    _links_ok = True
+    try:
+        _src_links = [doc[pno].get_links() for pno in range(len(doc))]
+    except Exception:
+        _src_links = []
+        _links_ok = False
+    _run_end_of = {}
+    if _range_sel is not None:
+        _p = 0
+        while _p < len(doc):
+            if _p in _range_sel:
+                _p += 1
+                continue
+            _e = _p + 1
+            while _e < len(doc) and _e not in _range_sel:
+                _e += 1
+            for _q in range(_p, _e):
+                _run_end_of[_q] = _e
+            _p = _e
+    if _range_sel is not None:
+        log_event("INFO", "A2-RANGE", "Dich theo khoang trang - trang ngoai khoang chep nguyen ca cum",
+                  {"pages_total": len(doc), "pages_selected": len(_range_sel),
+                   "pages_out_of_range": len(doc) - len(_range_sel)})
     # FIXM: trang GUI da dich o che do (3) (opts["_mode3_pages"]) -> xuat lai trang do nhu
     # (3): ban offline trong TM / dich offline, KHONG goi Google (khoi (3) giu nguyen).
     try:
@@ -14373,7 +14564,23 @@ def _translate_pdf_layout_inner(
         _m3_pages = set()
     _m3_scope = getattr(translator, "mode3_scope", None) if _m3 is not None else None
     _pic_state = {}  # N-B (PREP-7): hinh da ve lai (dung chung giua cac trang)
+    _bulk_done = set()  # A2: trang ngoai khoang da chep ca cum
     for pno in range(len(doc)):
+        if _range_sel is not None and pno not in _range_sel:
+            if pno not in _bulk_done:
+                _run_end = pno + 1
+                while _run_end < len(doc) and _run_end not in _range_sel:
+                    _run_end += 1
+                # A2: chep ca cum trang ngoai khoang trong 1 lan insert_pdf
+                # (links=1: MuPDF giu link GOTO/URI cua cum, dich trang dung
+                # den dung trang trong file ket qua vi so trang khong doi).
+                out.insert_pdf(doc, from_page=pno, to_page=_run_end - 1, links=1)
+                _bulk_done.update(range(pno, _run_end))
+                if isinstance(out, _SpillDoc) and _run_end < len(doc):
+                    out.spill(dst_path, report)
+                if progress:
+                    progress(_run_end, len(doc))
+            continue
         if _m3_scope is not None and _m3_pages:
             _m3.close()
             if pno in _m3_pages:
@@ -14383,12 +14590,6 @@ def _translate_pdf_layout_inner(
         # va chen chu hoat dong duoc.
         out.insert_pdf(doc, from_page=pno, to_page=pno, links=0 if _links_ok else 1)
         page = out[pno]
-        if _range_sel is not None and pno not in _range_sel:
-            if (pno + 1) % SPILL_EVERY == 0 and pno + 1 < len(doc) and isinstance(out, _SpillDoc):
-                out.spill(dst_path, report)
-            if progress:
-                progress(pno + 1, len(doc))
-            continue
         # A-08: dung chung decide_page_ocr() voi GUI xem truoc (khong
         # tu so nguong rieng): "off" thi khong OCR trang nao, "auto"
         # thi OCR khi trang co it hon 40 ky tu VA co anh scan phu kin
@@ -14673,6 +14874,8 @@ def _translate_pdf_layout_inner(
     # A-19: kiem tra so/lieu tren file DICH (chi trang text - trang
     # scan so lay tu OCR nen khong so duoc voi goc).
     for pno in range(len(doc)):
+        if _range_sel is not None and pno not in _range_sel:
+            continue  # A2: trang ngoai khoang la ban chep y het goc - so khong the mat
         if src_page_is_text(doc, pno):
             src_text = doc[pno].get_text("text")
             dst_text = out[pno].get_text("text")
@@ -14694,6 +14897,12 @@ def _translate_pdf_layout_inner(
                 if kind == 4:  # AE: link NAMED -> GOTO tuong minh (cay /Dests khong theo trang)
                     link = _named_link_to_goto(link, doc) or link
                     kind = link.get("kind")
+                if pno in _run_end_of:
+                    # A2: trang ngoai khoang da chep ca cum - chi gan lai
+                    # GOTO tro toi trang chua co luc chep cum.
+                    if not (kind == 1 and link.get("page") is not None
+                            and int(link["page"]) >= _run_end_of[pno]):
+                        continue
                 tgt = None
                 if kind == 1 and link.get("page") is not None:
                     tgt = doc[link["page"]]
@@ -14770,7 +14979,15 @@ def _translate_pdf_layout_inner(
     # MEM (G10): font ban dich nhung NGUYEN FILE (do that: real_book 2 trang
     # 50 KB -> 837 KB, font = 88%) -> subset tren ban sao, kiem chung tung
     # trang (pixel + chu) roi moi thay; loi -> giu file font day du.
-    _subset_fonts_file(dst_path, report, save_opts=_save_opts)
+    _vp = None
+    if _range_sel is not None and len(_range_sel) < len(doc):
+        # A2: kiem subset tren trang da dich + toi da 4 trang mau ngoai
+        # khoang rai deu (font dung chung ca cuon) - khong render 575 trang
+        # khong dich chi de kiem font.
+        _oor = sorted(set(range(len(doc))) - _range_sel)
+        _sample = {_oor[int(k * (len(_oor) - 1) / 3)] for k in range(4)} if _oor else set()
+        _vp = sorted(_range_sel | _sample)
+    _subset_fonts_file(dst_path, report, save_opts=_save_opts, verify_pages=_vp)
     return report
 
 

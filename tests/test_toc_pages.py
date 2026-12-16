@@ -26,7 +26,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import fitz  # noqa: E402
 
-from app import handoff as H  # noqa: E402
 from app import warn_i18n as W  # noqa: E402
 from app.pdf_translate import translate_pdf_layout  # noqa: E402
 
@@ -234,15 +233,6 @@ try:
         check("references: fr noi ro ly do", "références" in fr and "auteur" in fr, fr)
     S.close()
     OUT.close()
-    # handoff: cung quy tac (muc luc pending, references skipped, so/viet tat skipped)
-    segs = H.extract_segments(src)
-    by = {p: [s for s in segs if s["page"] == p] for p in range(1, 6)}
-    check("handoff: muc luc/index/viet tat co doan pending (duoc dich)",
-          all(any(s["status"] == "pending" for s in by[p]) for p in (1, 2, 3, 4)))
-    check("handoff: references -> toan bo skipped", by[5] and all(s["status"] == "skipped" for s in by[5]))
-    check("handoff: so trang / chu viet tat -> skipped (dst = src)",
-          any(s["status"] == "skipped" and s["src"].split()[0] == "ACE" and s["dst"] == s["src"] for s in by[4])
-          and not any(s["status"] == "pending" and re.search(r"\.{3,}", s["src"]) for s in by[1]))
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 

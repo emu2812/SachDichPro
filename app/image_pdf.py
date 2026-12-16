@@ -242,6 +242,14 @@ def translate_image_layout(src_path, dst_path, translator, opts, tesseract_cmd=N
 
     opts = dict(opts or {})
     opts.pop("image_same_format", None)  # cu (09:xx) - khong con dung
+    if dst_path and os.path.normcase(os.path.abspath(dst_path)) == \
+            os.path.normcase(os.path.abspath(src_path)):
+        # AUDIT 1.6.8.4: khong bao gio ghi de anh goc (PDF/Office da chan,
+        # anh con thieu) - doi sang ten ban dich canh file goc.
+        from .save_open import unique_path as _uniq
+
+        _stem, _ext = os.path.splitext(src_path)
+        dst_path = _uniq(f"{_stem}-vi{_ext}", reserve=False)
     wrap = wrap_image(src_path)
     _io = dict(opts, _image_job=True)  # PDF trong: khong tu ghi viec nang cap (ghi o _record_job)
     if dst_path is None:

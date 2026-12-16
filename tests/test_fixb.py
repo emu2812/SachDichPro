@@ -402,27 +402,10 @@ if _has_gui:
         check(f"E3 {lg}: trang LOI dich that van co chip ma loi", "E-UNK-99" in win.title(), win.title())
         win.destroy()
     c._lang = "vi"
-    # ---- MINOR-5
-    calls_sd, calls_del = [], []
-    from app import model_store as MS  # noqa: E402
-    from app import ocr_vlm as OV  # noqa: E402
-
+    # MINOR-5 (nut Xoa mo hinh OCR) da bo cung cum OCR "Ky nhat" 1.6.8.4 trim.
     logs = []
     _orig_log = c.log
     c.log = lambda m, *a, **k: logs.append(m)
-    with patch.object(OV, "shutdown_all", lambda *a, **k: calls_sd.append(1)), \
-            patch.object(MS, "delete", lambda pid: calls_del.append(pid)), \
-            patch.object(G.App, "_gui_busy", lambda self: True):
-        c._ocrm_delete("ocr_vlm_lighton1b")
-    check("E4 dang dich: Xoa mo hinh OCR KHONG tat server / KHONG xoa",
-          not calls_sd and not calls_del, f"sd={calls_sd} del={calls_del}")
-    check("E5 dang dich: 1 cau giai thich (nhat ky)", any(c.t("ocr_del_busy") in m for m in logs), str(logs[-2:]))
-    with patch.object(OV, "shutdown_all", lambda *a, **k: calls_sd.append(1)), \
-            patch.object(MS, "delete", lambda pid: calls_del.append(pid)), \
-            patch.object(G.App, "_gui_busy", lambda self: False):
-        c._ocrm_delete("ocr_vlm_lighton1b")
-    check("E6 khong dich: Xoa van chay binh thuong", calls_sd == [1] and calls_del == ["ocr_vlm_lighton1b"],
-          f"sd={calls_sd} del={calls_del}")
     # ---- Office tom tat theo ngon ngu (MAJOR-7)
     orep = {"kind": "docx", "file": "Hồ sơ.docx", "translated": 7, "skipped": 1,
             "warnings": ["3 đoạn dịch offline — sẽ tự dịch lại bằng Google khi có mạng",

@@ -16,7 +16,7 @@ import re
 import sys
 
 APP_NAME = "SachDich Pro"
-VERSION = "1.6.8.3"
+VERSION = "1.6.8.4"
 
 
 # ---------------------------------------------------------------- duong dan
@@ -103,7 +103,6 @@ BASE_DIR = app_dir()
 INSTALL_DIR = install_dir() or BASE_DIR
 SETTINGS_PATH = os.path.join(BASE_DIR, "settings.json")
 CACHE_DB = os.path.join(BASE_DIR, "translate_cache.db")
-VOCAB_DB = os.path.join(BASE_DIR, "vocab.db")
 PROJECTS_DIR = os.path.join(BASE_DIR, "projects")
 EXPORTS_DIR = os.path.join(BASE_DIR, "exports")
 LOG_PATH = os.path.join(BASE_DIR, "sachdich.log")
@@ -323,7 +322,6 @@ DEFAULT_SETTINGS = {
     "ocr_psm": 3,
     "ocr_dpi": 300,
     "ocr_min_conf": 60,
-    "ocr_cross_check": True,
     "ocr_two_column": True,
     "ocr_remove_header_footer": True,
     "ocr_deskew": True,
@@ -331,9 +329,19 @@ DEFAULT_SETTINGS = {
     "ocr_denoise": True,
     "ocr_upscale": True,
     "translate_provider": "google",
-    "translate_fallback": True,
-    "translate_free_only": True,
     "translate_delay": 0.4,
+    # 1.6.8.4 (user duyet 14/12): nhip cham cho sach dai - mac dinh TAT;
+    # BAT: Google 12 s/luot, Lens 10 s/luot, nghi 4 phut moi 20 trang.
+    "slow_pace_long_book": False,
+    # 1.6.8.4 (user duyet 14/12, nghien cuu GOOGLE_BLOCK_RESEARCH): ngan sach
+    # khoi luong dich - cham ngan sach o ranh gioi trang thi dung em (tam
+    # dung, tien do da luu), bam Tiep tuc la di tiep ngay. So mac dinh la
+    # DIEM KHOI DAU bao thu (Google khong cong bo nguong chan), sua trong
+    # Nang cao. Xem app/volume_budget.py.
+    "volume_budget_enabled": True,
+    "volume_budget_session_chars": 100000,
+    "volume_budget_day_chars": 250000,
+    "volume_budget_rest_min": 45,
     # v1.6.6: dich OFFLINE (app/offline_mt.py) - luon la buoc tu dong cuoi
     # chuoi khi online het han muc/bi chan/mat mang. offline_only=True:
     # CHI dich offline (khong goi mang, khong gioi han).
@@ -418,7 +426,6 @@ DEFAULT_SETTINGS = {
     "full_power_to": "05:30",
     "full_power_idle": True,
     "dark_mode": False,
-    "font_size": 12,
     "glossary": {},
     "never_translate": [],  # 1.6.8 lean 4: ten khong bao gio dich (vd ten thuoc)
     # 1.6.8 PMT-1: MAC DINH BAT tu V168-NEXT-4 (do Google that LIVE-1: cach sai quanh ky hieu 29 -> 8, mat ky hieu 0/28;
@@ -443,7 +450,6 @@ DEFAULT_SETTINGS = {
     "word_dose_table": False,
     "office_pdf": False,  # R0 CUOI (user 2026-12-07 11:09): mac dinh CHI cung dinh dang; bat tay trong Cai dat
     # (1.6.8.1 R0: tuy chon them ban PDF bang Office tren may - giu lam lua chon, khong bat san)
-    "keep_numbers": True,
     # 1.6.8 B1 (user 2026-12-02 19:52 dong y gui anh trang len Google Lens; 20:10 chon Lens): doc trang
     # scan bang Google Lens (khong dang nhap, khong khoa), chu khac bo doc trong may -> TO VANG. Mac dinh
     # BAT; tat o Cai dat > OCR. Khong gui gi khi tat / che do (3) / cai dat khong doc duoc (ocr_lens.py).
@@ -456,7 +462,6 @@ DEFAULT_SETTINGS = {
     # 1.6.8.3 (user 11:17-11:21): du phong offline CHI khi mat mang that >= 120 s; mac dinh TAT ("thuc su toi khong muon dung no")
     "offline_fallback_on_no_network": False,
     # 1.6.8: huong dan lan dau (chi cai MOI; nguoi nang cap co file cai dat cu -> coi nhu da xem)
-    "first_run_guide_done": False,
     # 1.6.8: bieu tuong khay he thong (Windows); thu nho xuong khay mac dinh TAT
     "tray_icon": True,
     "tray_minimize": False,
@@ -779,8 +784,6 @@ def load_settings():
         _migrate_save(s, data)
     except Exception:  # noqa: BLE001
         s["save_location"] = s.get("save_location") or "beside_source"
-    if isinstance(data, dict) and data and "first_run_guide_done" not in data:
-        s["first_run_guide_done"] = True  # 1.6.8: nguoi nang cap khong bi hien huong dan lan dau
     if s.get("ocr_read_mode") not in ("standard", "best"):
         s["ocr_read_mode"] = "standard"  # gia tri la/hong -> mac dinh an toan
     apply_ocr_reader(s, _migrate_ocr_reader(data))  # 1.6.8: 3 che do OCR

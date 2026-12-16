@@ -66,6 +66,11 @@ class RequestPace:
         self._sleep = sleep
         self._lock = threading.Lock()
         self._ready_at = float("-inf")
+        self.gap = self.GAP  # nhip cham sach dai (1.6.8.4): doi qua set_gap
+
+    def set_gap(self, seconds):
+        self.gap = max(0.0, float(seconds))
+        return self.gap
 
     @contextmanager
     def turn(self) -> Iterator[None]:
@@ -77,7 +82,7 @@ class RequestPace:
             try:
                 yield
             finally:
-                self._ready_at = self._clock() + self.GAP
+                self._ready_at = self._clock() + self.gap
 
 
 GOOGLE_PACE = RequestPace()
@@ -118,11 +123,19 @@ class GoogleBatcher:
     """Translate a page's segments in as few requests as the service allows."""
 
     # The /m endpoint carries the text in the query string and rejects more
-    # than this; it is the service's limit, not a preference.
+    # than 5,000 encoded bytes; it is the service's limit, not a preference.
     # A batch is measured as it travels, percent-encoded: a Vietnamese letter
     # takes up to nine bytes of the URL, an English one a single byte.
-    BATCH_QUERY_BYTES = 5000
-    BATCH_SEGMENTS = 50
+    # SachDich 1.6.8.4 (huong 2, GOOGLE_BLOCK_RESEARCH): dong lo DAY hon -
+    # muc tieu 4.500 byte da encode (duoi tran 5.000 cua dich vu, chừa cho
+    # tham so sl/tl/q= va tranh bi cat lang) va tran doan 50 -> 160: tran
+    # 50 doan cu la nut that khi doan ngan (nhan hinh/o bang ~50 ky tu ->
+    # lo chi ~2.500 ky tu, log that trung binh 900-1.100 ky tu/luot).
+    # Van xuoi dai van bi tran byte chan truoc. Anh xa doan giu nguyen:
+    # 1 dong tra ve / 1 doan + kiem chu so tung dong + chia doi khi lech
+    # (BatchMismatchError) nhu cu, nen lo day hon khong doi dau ra.
+    BATCH_QUERY_BYTES = 4500
+    BATCH_SEGMENTS = 160
     # Google translates each line on its own and keeps the line breaks, so a
     # blank line keeps segments apart without any marker it could translate.
     BATCH_SEPARATOR = "\n\n"
@@ -192,6 +205,7 @@ class GoogleBatcher:
             try:
                 with self.pace.turn(), outage_no_wait():
                     self.stats["requests"] += 1
+                    self.stats["chars"] += len(batch[0])
                     answer = self.send(batch[0])
             except Exception as error:  # noqa: BLE001 - per-line path handles it
                 self._terminal_error = error
@@ -234,7 +248,9 @@ class GoogleBatcher:
             # per-line path waits it out on the same segment (VI schedule).
             # A batch-only 5xx can then never cost two minutes per page.
             self.stats["requests"] += 1
-            answer = self.send(self.BATCH_SEPARATOR.join(text.strip("\n") for text in batch))
+            joined = self.BATCH_SEPARATOR.join(text.strip("\n") for text in batch)
+            self.stats["chars"] += len(joined)
+            answer = self.send(joined)
         lines = result_lines(answer)
         # SachDich FIXT-4 (4 real Office files of the user: a cell "Thứ 2\n23/11/2026",
         # a Word paragraph with a manual line break): Google translates each line on

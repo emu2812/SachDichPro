@@ -13,7 +13,6 @@ ham GHI LAI (khong mo gi, khong nem loi -> luong cua app van chay nhu da mo):
     explorer / xdg-open / open / shutdown / rundll32 / cmd "start" / mot file
     .exe NGOAI thu muc Python (vd FineReader.exe, chrome.exe, AcroRd32.exe)
     -> tra ve tien trinh GIA (returncode 0).
-  - app.after_done._suspend (ngu may that) -> ghi lai, tra True.
 Moi lan chan: ghi vao HITS + dong ``[NO_OPEN] blocked: ...`` ra stderr.
 
 Tien trinh con: module dat PYTHONPATH tro vao ``tests/_guard_site`` (co
@@ -174,24 +173,9 @@ for _n in ("open", "open_new", "open_new_tab"):
         setattr(webbrowser, _n, _wb)
 
 
-def _patch_after_done(mod):
-    f = getattr(mod, "_suspend", None)
-    if f is None or getattr(f, "_sd_guard", False):
-        return
-
-    def _suspend(*a, **kw):
-        if _state["allow"]:
-            return f(*a, **kw)
-        _hit("after_done._suspend (SetSuspendState)")
-        return True
-
-    _suspend._sd_guard = True
-    mod._suspend = _suspend
-
-
 import importlib.abc  # noqa: E402
 
-_PATCHERS = {"app.after_done": _patch_after_done}
+_PATCHERS = {}
 
 
 class _PostImportFinder(importlib.abc.MetaPathFinder):

@@ -185,21 +185,6 @@ _LEGIT_DOUBLES = {
 }
 
 
-def _norm_num(n):
-    """Chuan hoa so de so sanh ban goc - ban dich.
-    - Dau phan cach hang nghin duoc bo: '1,000' (Anh) va '1.000'
-      (Viet) deu la mot nghin -> '1000', khong phai mat so.
-    - So co ca hai dau ('1,000.50' / '1.000,50'): dau phan cach CUOI
-      la thap phan, cac dau truoc la hang nghin -> '1000.50'.
-    - Dau thap phan DON: xem compare_numbers (realfix G - so sanh theo
-      GIA TRI va quy uoc ngon ngu; ham nay giu lai cho tuong thich)."""
-    if "." in n and "," in n:
-        if n.rfind(".") > n.rfind(","):
-            return n.replace(",", "")
-        return n.replace(".", "").replace(",", ".", 1)
-    if re.fullmatch(r"\d{1,3}(?:[.,]\d{3})+", n):
-        return n.replace(".", "").replace(",", "")
-    return n
 
 
 _MONTHS = {"january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6, "july": 7,

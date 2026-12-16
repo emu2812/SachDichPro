@@ -144,8 +144,6 @@ try {
 """
 
 
-def is_legacy(path) -> bool:
-    return os.path.splitext(str(path or ""))[1].lower() in LEGACY_EXTS
 
 
 def legacy_target_ext(path):

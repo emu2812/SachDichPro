@@ -543,12 +543,12 @@ TEMPLATES = {
     },
     # ---- N3: online mat giua chung (app/online_policy.py)
     "online_wait_blocked": {
-        "vi": "Google Dịch đang tạm chặn - đã tạm dừng ở ranh giới đoạn, các đoạn đã dịch được giữ nguyên; đang chờ Google (chất lượng tốt nhất), tự thử lại lúc {t}",
-        "en": "Google Translate is temporarily blocking requests - paused at a passage boundary, translated passages are kept; waiting for Google (best quality), retrying automatically at {t}",
-        "fr": "Google Traduction bloque temporairement les requêtes - pause à la limite d'un passage, les passages traduits sont conservés ; attente de Google (meilleure qualité), nouvel essai automatique à {t}",
+        "vi": "Google đang chặn tạm thời vì dịch quá nhiều — không có ô xác minh nào để tích. Đã tạm dừng, phần đã dịch được giữ nguyên. App sẽ tự thử lại lúc {t}, bạn không cần làm gì",
+        "en": "Google is temporarily blocking requests because of heavy use — there is no verification box to tick. Paused, translated passages are kept. The app will retry automatically at {t}; you do not need to do anything",
+        "fr": "Google bloque temporairement les requêtes en raison d'un usage intensif — il n'y a aucune case de vérification à cocher. Pause, les passages traduits sont conservés. Nouvel essai automatique à {t} ; vous n'avez rien à faire",
     },
     "online_wait_verify": {
-        "vi": "Google Dịch cần xác minh - đã tạm dừng ở ranh giới đoạn, các đoạn đã dịch được giữ nguyên; đang chờ Google (chất lượng tốt nhất), tự thử lại lúc {t}",
+        "vi": "Google cần bạn xác minh — hãy tích vào ô trong cửa sổ Google Dịch. Đã tạm dừng, phần đã dịch được giữ nguyên; tự thử lại lúc {t}",
         "en": "Google Translate needs verification - paused at a passage boundary, translated passages are kept; waiting for Google (best quality), retrying automatically at {t}",
         "fr": "Google Traduction demande une vérification - pause à la limite d'un passage, les passages traduits sont conservés ; attente de Google (meilleure qualité), nouvel essai automatique à {t}",
     },

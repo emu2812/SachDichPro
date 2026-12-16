@@ -36,12 +36,8 @@ check("tien trinh Python CON cung bi chan (sitecustomize)", "[NO_OPEN] blocked" 
       r.stderr[-300:])
 r = subprocess.run([sys.executable, "-c", "print(1+1)"], capture_output=True, text=True)
 check("Python/tien trinh binh thuong van chay", r.stdout.strip() == "2", r.stdout)
-from app import after_done  # noqa: E402
-
-# KHONG goi that (neu chan hong se lam ngu/tat may user): chi kiem lop chan da gan dung cho
-check("ngu may that (SetSuspendState) da duoc thay bang ham chan", getattr(after_done._suspend, "_sd_guard", False))
 check("lenh tat may 'shutdown /s /t 0' se bi chan",
-      _no_open._should_block(after_done.command_for("shutdown", os_name="nt") or ["shutdown", "/s", "/t", "0"], {}))
+      _no_open._should_block(["shutdown", "/s", "/t", "0"], {}))
 check("cmd /c start <file> se bi chan", _no_open._should_block(["cmd", "/c", "start", "", "x.pdf"], {}))
 check("trinh xem ngoai (FineReader.exe) se bi chan",
       _no_open._should_block([r"C:\Program Files (x86)\ABBYY FineReader 15\FineReader.exe", "x.pdf"], {}))
@@ -116,26 +112,6 @@ from app import word_flow as W  # noqa: E402
 check("src_line: goc khac ban dich -> co", W.src_line([{"src_text": "Serum", "trans_text": "Huyết thanh"}]) == "Serum")
 check("src_line: giu nguyen goc -> khong lap", W.src_line([{"src_text": "IgG (γ)", "trans_text": "IgG (γ)"}]) == "")
 check("src_line: rong -> rong", W.src_line([{"src_text": "", "trans_text": "x"}]) == "")
-
-# PDF tim duoc chu: lop chu an phai co DAU CACH THAT giua cac tu (truoc day "tếbào", "Ởngười" -> tim "tế bào" = 0)
-try:
-    import pymupdf as fitz  # noqa: E402
-except ImportError:  # pragma: no cover
-    import fitz  # noqa: E402
-from PIL import Image as _Img  # noqa: E402
-from app import searchable_pdf as SP  # noqa: E402
-
-_d = fitz.open()
-_pg = _d.new_page(width=595, height=842)
-_img = _Img.new("RGB", (1240, 1754), "white")
-_line = "Ở người tế bào vị trí đơn vị quốc tế là 10 từ 20 sự sản xuất"
-_st = SP.add_text_layer(_pg, _img, [{"text": _line, "bbox": [100, 200, 1140, 250]}], SP._Fonts())
-_d2 = fitz.open("pdf", _d.tobytes())
-_p2 = _d2[0]
-_ws = [w[4] for w in _p2.get_text("words")]
-check("lop chu: so tu trich ra = so tu OCR (khong dinh tu)", len(_ws) == len(_line.split()), (len(_ws), _ws))
-for _q in ("tế bào", "Ở người", "vị trí", "từ 20", "quốc tế là"):
-    check(f"lop chu: tim duoc '{_q}'", len(_p2.search_for(_q)) >= 1, _q)
 
 print(f"\nTONG: {len(P)} pass, {len(F)} fail")
 if F:

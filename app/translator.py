@@ -615,6 +615,17 @@ class TranslationMemory:
                 "CREATE TABLE IF NOT EXISTS tm "
                 "(h TEXT PRIMARY KEY, src TEXT, dst TEXT, orig TEXT, trans TEXT, ts REAL)"
             )
+            # AUDIT 1.6.8.4: bo nho ngu canh + doan gan co BEN qua tat/mo app
+            # (truoc chi trong phien -> xuat lai sau khi mo lai app gui Google
+            # lai moi doan tach khac / doan co co). Cung file DB, khoa bam.
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS ctx_mem "
+                "(h TEXT PRIMARY KEY, trans TEXT, ts REAL)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS flag_mem "
+                "(h TEXT PRIMARY KEY, data TEXT, ts REAL)"
+            )
             conn.commit()
         except Exception:
             conn.close()
@@ -704,19 +715,79 @@ class TranslationMemory:
         except Exception as _sd_e:
             _sd_note("translator.put", _sd_e)
 
+    def srcs_for(self, text, dst):
+        """Cac ngon ngu nguon da luu cho dung van ban goc + dich nay."""
+        try:
+            with self._lock:
+                rows = self._ensure().execute(
+                    "SELECT DISTINCT src FROM tm WHERE orig=? AND dst=?",
+                    (text, dst),
+                ).fetchall()
+            return [r[0] for r in rows if r and r[0]]
+        except Exception:
+            return []
 
-def chunk_paragraphs(paragraphs, max_chars=3500):
-    """Gom doan thanh khoi vua du gui 1 lan (giu nguyen ngu canh cau)."""
-    chunks, cur = [], ""
-    for p in paragraphs:
-        if len(cur) + len(p) + 2 > max_chars and cur:
-            chunks.append(cur)
-            cur = p
-        else:
-            cur = (cur + "\n\n" + p) if cur else p
-    if cur:
-        chunks.append(cur)
-    return chunks
+    # -- AUDIT 1.6.8.4: ctx/flag ben qua tat/mo app -------------------------
+    @staticmethod
+    def _mem_key(*parts):
+        return hashlib.sha256("\x00".join(str(p or "") for p in parts).encode()).hexdigest()
+
+    def ctx_get(self, cfg_dst, norm_text):
+        try:
+            with self._lock:
+                row = self._ensure().execute(
+                    "SELECT trans FROM ctx_mem WHERE h=?",
+                    (self._mem_key(cfg_dst, norm_text),),
+                ).fetchone()
+            return row[0] if row else None
+        except Exception:
+            return None
+
+    def ctx_put_many(self, cfg_dst, pairs):
+        try:
+            rows = [(self._mem_key(cfg_dst, a), b, time.time())
+                    for a, b in pairs if a and str(b or "").strip()]
+            if not rows:
+                return
+            with self._lock:
+                conn = self._ensure()
+                conn.executemany("INSERT OR REPLACE INTO ctx_mem VALUES (?,?,?)", rows)
+                conn.execute(
+                    "DELETE FROM ctx_mem WHERE h IN (SELECT h FROM ctx_mem "
+                    "ORDER BY ts DESC LIMIT -1 OFFSET 60000)")
+                conn.commit()
+        except Exception as _sd_e:
+            _sd_note("translator.ctx_put_many", _sd_e)
+
+    def flag_get(self, key_hash):
+        try:
+            with self._lock:
+                row = self._ensure().execute(
+                    "SELECT data FROM flag_mem WHERE h=?", (key_hash,)
+                ).fetchone()
+            if not row:
+                return None
+            out, term, rev = json.loads(row[0])
+            return out, term, (tuple(rev) if rev else None)
+        except Exception:
+            return None
+
+    def flag_put(self, key_hash, out, term, rev):
+        try:
+            with self._lock:
+                conn = self._ensure()
+                conn.execute(
+                    "INSERT OR REPLACE INTO flag_mem VALUES (?,?,?)",
+                    (key_hash, json.dumps([out, term, rev], ensure_ascii=False), time.time()),
+                )
+                conn.execute(
+                    "DELETE FROM flag_mem WHERE h IN (SELECT h FROM flag_mem "
+                    "ORDER BY ts DESC LIMIT -1 OFFSET 20000)")
+                conn.commit()
+        except Exception as _sd_e:
+            _sd_note("translator.flag_put", _sd_e)
+
+
 
 
 def detect_language(text):
@@ -1130,6 +1201,18 @@ def _window_closed_error(exc):
     return "đã bị đóng" in s or "Mất kết nối trình duyệt" in s
 
 
+def _record_google_volume(text):
+    """1.6.8.4 huong 1+3: ghi 1 luot goi Google that vao so luong goi
+    (thoi diem + so ky tu, khong noi dung) cho ngan sach phien/ngay va
+    log tu hoc nguong khi bi chan. Loi ghi so khong bao gio hong dich."""
+    try:
+        from . import volume_budget as _vb
+
+        _vb.record_request(len(text or ""), kind="google")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _google_translate_once(text, src, dst):
     """Goi truc tiep translate.google.com/m va tu phan loai ket qua.
 
@@ -1139,6 +1222,7 @@ def _google_translate_once(text, src, dst):
     duong nao de mo trinh duyet cho nguoi dung xac minh. Tu fetch thi
     phan biet duoc: 429 / redirect /sorry/ / chu CAPTCHA / mat ket qua.
     HTML CAPTCHA khong bao gio duoc tra ve lam 'ban dich'."""
+    _record_google_volume(text)
     r = _paced(
         lambda: requests.get(
             GOOGLE_TRANSLATE_URL,
@@ -2593,6 +2677,8 @@ class Translator:
             from .google_batch import call_through_outage
 
             def _ask():
+                if self.browser_client_factory is None:
+                    _record_google_volume(text)  # chi luot goi that, khong ghi bo gia test
                 self._browser_wait_worker = worker
                 self._wait_cancel_reason = None
                 self._browser_wait_done.clear()
@@ -2841,6 +2927,16 @@ class Translator:
         if p == "argos" and offline_disabled(self.settings):
             return "google"  # G3a "Chỉ dịch online"
         return p if p in config.KEYLESS_PROVIDERS else "google"
+
+    def _called_providers(self, providers):
+        """1.6.8.4 A1: ten dich vu THAT SU da goi de ghi log. Khi offline
+        tat, "argos" chi la moc cuoi chuoi cho cong cho Google - khong bao
+        gio duoc goi, nen khong duoc xuat hien trong log (loi 13/12:
+        'providers=google,argos' lam tuong offline da chay)."""
+        out = list(providers or ())
+        if offline_disabled(self.settings):
+            out = [p for p in out if p != "argos"]
+        return out
 
     def _provider_chain(self):
         s = self.settings
@@ -3314,7 +3410,7 @@ class Translator:
                 "ERROR",
                 "E-NET-03",
                 "Tat ca nha cung cap deu dang bi chan",
-                {"providers": ",".join(chain)},
+                {"providers": ",".join(self._called_providers(chain))},
             )
             _vurl = self._verification_url_for_blocked(
                 text, src, dst, google_cooldown_skipped, rate_limited_google=False
@@ -3656,7 +3752,7 @@ class Translator:
                 "ERROR",
                 "E-NET-03",
                 "Tất cả nhà cung cấp đều bị giới hạn tốc độ",
-                {"providers": ",".join(active)},
+                {"providers": ",".join(self._called_providers(active))},
             )
             _vurl = self._verification_url_for_blocked(
                 text,
@@ -3713,7 +3809,7 @@ class Translator:
             # do lam nguoi dung tuong mat mang / Google hong). Bao DUNG: doan giu goc + to vang, ly do kiem tra.
             log_event("WARNING", "E-TR-05", "Google đã trả lời nhưng bản dịch không qua kiểm tra (số / thuật ngữ) "
                       "- giữ nguyên bản gốc đoạn này và tô vàng",
-                      {"providers": ",".join(active)})
+                      {"providers": ",".join(self._called_providers(active))})
             _exc = AllProvidersBlocked(
                 "Google đã trả lời nhưng bản dịch không qua kiểm tra (số / thuật ngữ): "
                 + " | ".join(self._user_errors(errors)),
@@ -3728,7 +3824,7 @@ class Translator:
             "Bản dịch offline không đạt kiểm tra chất lượng"
             if _qa_only
             else "Tất cả nhà cung cấp miễn phí đều lỗi",
-            {"providers": ",".join(active)},
+            {"providers": ",".join(self._called_providers(active))},
         )
         _exc = AllProvidersBlocked(
             "Tất cả nhà cung cấp miễn phí đều lỗi: "
@@ -3942,8 +4038,21 @@ class Translator:
         if src != "auto":
             return src
         detected = detect_language(text)
-        hint = getattr(self, "src_lang_hint", None)
+        # AUDIT 1.6.8.4 (loi that 14/12: pha ghi file dich lai 81% doan): goi y
+        # ngon ngu cua tai lieu phai song qua cac pha. Pha ghi trang scan / xuat
+        # lai sau khi mo lai app khong co src_lang_hint cua trang -> doan ngan
+        # roi ve 'auto', khoa cache lech voi pha dich ('en'). Chuoi goi y:
+        # trang -> tai lieu (doan dai da doan duoc trong phien) -> dot dich vua
+        # chay (last_src_lang). Doan dai doan chac -> ghi nho lam goi y tai lieu.
+        hint = (getattr(self, "src_lang_hint", None)
+                or getattr(self, "_doc_src_lang", None)
+                or getattr(self, "last_src_lang", None))
+        if hint == "auto":
+            hint = None
         hint_ok = bool(hint) and _hint_script_ok(text, hint)
+        if (detected and len(_PH_ANY_RE.sub("", text).strip()) >= SHORT_DETECT_CHARS
+                and (not hint or detected == hint)):
+            self._doc_src_lang = detected
         if detected and (not hint_ok or detected == hint):
             return detected
         if detected and len(_PH_ANY_RE.sub("", text).strip()) >= SHORT_DETECT_CHARS:
@@ -3971,7 +4080,7 @@ class Translator:
     def prefetch_google(self, paras, src, dst, glossary=None, specialty="general"):
         """fix45 - port VI-Translate translate_many (pdf2zh/translator.py):
         gui CA TRANG len Google trong it request nhat (gop dong bang dong
-        trong, <=5000 byte URL, <=50 doan/lo, gian cach 5 s giua cac lo -
+        trong, <=4500 byte URL da encode, <=160 doan/lo (1.6.8.4 dong lo day), gian cach theo nhip -
         RequestPace), thay vi 1 request/dong. IP nha user bi Google 429 ->
         it request hon 10-50 lan = it CAPTCHA/chan hon han.
 
@@ -3983,6 +4092,8 @@ class Translator:
         di duong tung dong nhu cu (da xu ly day du cac loi do) -> lop nay
         KHONG BAO GIO lam ket qua te hon duong tung dong.
         Tra ve so doan da lay duoc."""
+        if self._tl_depth("_cache_only_depth"):
+            return 0  # D1: xuat phan da dich khong gui Google
         s = self.settings
         # FIXEYE-3 (G3 v2: lo dau bi CAPTCHA -> 94 request tung o): lop tren biet lo da DUNG giua
         # chung (bi chan / CAPTCHA / mat mang) de lay truoc lai phan con lai khi Google tra loi lai.
@@ -4012,13 +4123,13 @@ class Translator:
             # Cung khoa voi translate_paragraph (VI translate_many: keys =
             # normalise_number_abbreviation(text)).
             para = normalise_number_abbreviation(para)
-            _psrc = _effective_src(para, src, dst)  # FIX-GREAL C2: cung khoa voi translate_paragraph
+            _psrc = self._resolve_src(para, src, dst)  # AUDIT 1.6.8.4: khoa da chot, cung khoa voi translate_paragraph
             try:
-                if self.tm.get(para, _psrc, dst, specialty, glossary, _mg, _provider):
-                    continue
+                if self._tm_lookup_any(para, _psrc, dst, specialty, glossary, _mg, _provider):
+                    continue  # AUDIT 1.6.8.4: da co ban dich (bat ky khoa src kha thi nao)
                 if self._flag_memo_has(para, _psrc, dst, specialty, glossary, _mg, _provider):
                     continue  # PREP-8 lean 1: da co ban (co co) trong phien -> khong gui lai
-                if self._ctx_lookup(para, dst, self._ctx_cfg(specialty, glossary, _mg, _provider)) is not None:
+                if self._ctx_lookup(para, dst, self._ctx_cfg(specialty, glossary, _mg, _provider), src=_psrc) is not None:
                     continue  # FIXEYE-4 RC2: da co ban luot 1 (du ngu canh) -> khong gui lai
                 if self._heading_gloss(para, _psrc, dst) is not None or self._label_gloss(para, _psrc, dst) is not None:
                     continue  # FIXEYE-3/4: tieu de / nhan theo tu dien - khong gui Google
@@ -4070,13 +4181,13 @@ class Translator:
             if not para or not para.strip():
                 continue
             para = normalise_number_abbreviation(para)
-            _psrc = _effective_src(para, src, dst)  # FIX-GREAL C2
+            _psrc = self._resolve_src(para, src, dst)  # AUDIT 1.6.8.4: khoa da chot
             try:
-                if self.tm.get(para, _psrc, dst, specialty, glossary, _mg, _provider):
-                    continue
+                if self._tm_lookup_any(para, _psrc, dst, specialty, glossary, _mg, _provider):
+                    continue  # AUDIT 1.6.8.4: da co ban dich (bat ky khoa src kha thi nao)
                 if self._flag_memo_has(para, _psrc, dst, specialty, glossary, _mg, _provider):
                     continue  # PREP-8 lean 1: da co ban (co co) trong phien -> khong gui lai
-                if self._ctx_lookup(para, dst, self._ctx_cfg(specialty, glossary, _mg, _provider)) is not None:
+                if self._ctx_lookup(para, dst, self._ctx_cfg(specialty, glossary, _mg, _provider), src=_psrc) is not None:
                     continue
                 text, slots, slot_open, _pg, _terms = self._protect_para(para, glossary, specialty, _psrc)
                 g, type_n = self._gloss_dict_for(dst)
@@ -4154,6 +4265,7 @@ class Translator:
 
             self._google_batcher.send = _send
             before = self._google_batcher.stats["requests"]
+            before_chars = self._google_batcher.stats["chars"]
             answers = self._google_batcher.translate_many(texts)
             stopped = None
             for t, a in zip(texts, answers):
@@ -4170,6 +4282,11 @@ class Translator:
                     "segments": len(texts),
                     "prefetched": got,
                     "requests": self._google_batcher.stats["requests"] - before,
+                    # 1.6.8.4 dong lo day: ky tu/luot de thay lo co day that khong
+                    "chars": self._google_batcher.stats["chars"] - before_chars,
+                    "avg_chars_per_request": (
+                        (self._google_batcher.stats["chars"] - before_chars)
+                        // max(1, self._google_batcher.stats["requests"] - before)),
                     "stopped": type(stopped).__name__ if stopped else "",
                 },
             )
@@ -4224,6 +4341,22 @@ class Translator:
                 return key
 
             text = pat.sub(_rep, text)
+        # B1 (1.6.8.4): ten tac gia dang "Ten H. Ho" / "Ho, Ten H." giu
+        # NGUYEN chu (Google doi "Delves" thanh "Delf" khong vang - dich
+        # that Roitt 11/12). Chi mau co chu cai viet tat giua (initial) -
+        # cum 2 tu Viet Hoa thuong ("Clinical Immunology") KHONG bao ve,
+        # van dich nhu thuong. Slot khoi phuc nguyen chu sau dich.
+        if not self._vi_source(src, para):
+            _name_re = re.compile(
+                r"\b[A-Z][a-zA-Z'\-]{1,30}(?:\s+[A-Z]\.){1,3}\s+[A-Z][a-zA-Z'\-]{1,30}\b"
+                r"|\b[A-Z][a-zA-Z'\-]{1,30},\s+[A-Z][a-zA-Z'\-]{1,30}(?:\s+[A-Z]\.){1,3}\b")
+
+            def _rep_name(m, slots=slots):
+                key = f"{slot_open}{len(slots)}{SLOT_CLOSE}"
+                slots[key] = m.group(0)
+                return key
+
+            text = _name_re.sub(_rep_name, text)
         # 1b. FIXEYE F4 (EYEBALL 01/12, file Word/Excel that): goc TIENG VIET -> chu viet tat IN
         #     HOA (KN, TB, ĐHY...), diem "1,5đ", ten nguoi trong ngoac giu NGUYEN (Google doan
         #     nghia sai im lang: KN -> "skills", ĐHY -> "Cardinal University", 1,5đ -> "1.5 VND").
@@ -4351,6 +4484,42 @@ class Translator:
                 out = fixed
         return out
 
+    def _tm_lookup_any(self, para, src, dst, specialty, glossary, mg, provider):
+        """AUDIT 1.6.8.4: tra TM theo khoa da chot, roi khoa 'auto' cu, roi cac
+        goi y ngon ngu cua trang/tai lieu/dot truoc. Doan ngan chot src phu
+        thuoc hint tung pha/phien (pha dich co hint 'en', xuat lai sau mo lai
+        app khong hint -> 'auto') -> thieu chieu nay la gui Google lai. Trung
+        khoa nao thi chuyen ban dich sang khoa da chot."""
+        cands = []
+        for c in (src, "auto", getattr(self, "src_lang_hint", None),
+                  getattr(self, "_doc_src_lang", None),
+                  getattr(self, "last_src_lang", None)):
+            if c and c not in cands:
+                cands.append(c)
+        for c in cands:
+            hit = self.tm.get(para, c, dst, specialty, glossary, mg, provider)
+            if hit:
+                if c != src and provider != "argos":
+                    self.stats["cache_alt_src_hit"] = self.stats.get("cache_alt_src_hit", 0) + 1
+                    self.tm.put(para, hit, src, dst, specialty, glossary, mg, provider)
+                return hit
+        # Doan ngan dung mot minh, khong hint nao (xuat lai 1 trang scan sau mo
+        # lai app): hoi DB cac src da luu cho dung van ban goc nay, van kiem
+        # du specialty/glossary/co y khoa/provider qua hash.
+        try:
+            for c in self.tm.srcs_for(para, dst):
+                if c in cands:
+                    continue
+                hit = self.tm.get(para, c, dst, specialty, glossary, mg, provider)
+                if hit:
+                    if provider != "argos":
+                        self.stats["cache_alt_src_hit"] = self.stats.get("cache_alt_src_hit", 0) + 1
+                        self.tm.put(para, hit, src, dst, specialty, glossary, mg, provider)
+                    return hit
+        except Exception:
+            pass
+        return None
+
     def _label_gloss(self, para, src, dst):
         """FIXEYE-4 (G1 v2 that, Anh -> Viet): khoi CHI gom so La Ma / 1 chu cai (nhan hinh "(I)",
         "a" -> Google dich "(tôi)", "một") -> giu nguyen; nhan ngan trong medical.EN_VI_LABELS
@@ -4404,7 +4573,15 @@ class Translator:
         # "ref. no. 305" -> "ref. KHÔNG. 305"). Khoa TM = text da chuan hoa,
         # nhu VI (ban dich sai cu cua doan co "no.<so>" khong con duoc dung).
         para = normalise_number_abbreviation(para)
-        src = _effective_src(para, src, dst)  # FIX-GREAL C2: khoa cache + duong dich cung 'auto'
+        # AUDIT 1.6.8.4 (loi that 14/12, Chapel 387 trang): khoa cache PHAI theo
+        # ngon ngu nguon DA CHOT o MOI duong. Pha dich qua translate_text chot
+        # 'auto' -> 'en' roi luu cache 'en'; pha ghi file goi thang ham nay voi
+        # src='auto' -> tra khoa 'auto' truot 81% doan giong het, gui Google
+        # dich lai ca cuon. Nay chot bang _resolve_src (cung ham cua request:
+        # doan dai doan ngon ngu, doan ngan theo goi y trang/tai lieu, khoi ngan
+        # chac khong phai tieng Viet tren trang tieng Viet van 'auto' - FIX-GREAL
+        # C2 giu nguyen) TRUOC khi tra/luu cache, flag memo va duong dich.
+        src = self._resolve_src(para, src, dst)
         # Key cache phai phan anh dung cau hinh dich hien tai (M-1):
         # co tu dien y khoa + provider nao - doi 1 trong 2 ma tra
         # cache cu thi ban dich sai.
@@ -4426,10 +4603,10 @@ class Translator:
         if _lg is not None:
             return _lg
         if _provider != "argos" and not self.settings.get("offline_only"):
-            _cx = self._ctx_lookup(para, dst, self._ctx_cfg(specialty, glossary, _mg, _provider))
+            _cx = self._ctx_lookup(para, dst, self._ctx_cfg(specialty, glossary, _mg, _provider), src=src)
             if _cx is not None:
                 return _cx
-        cached = self.tm.get(para, src, dst, specialty, glossary, _mg, _provider)
+        cached = self._tm_lookup_any(para, src, dst, specialty, glossary, _mg, _provider)
         if cached and _provider != "argos" and self._symbol_bad(para, cached):
             # realfix F: ban cache ONLINE cu (luu truoc khi co cong ky hieu)
             # mat < > ≤ ≥ ± ... -> KHONG tra lai im lang, dich lai qua cong.
@@ -4443,6 +4620,13 @@ class Translator:
         _fm = self._flag_memo_get(para, src, dst, specialty, glossary, _mg, _provider)
         if _fm is not None:
             return _fm
+        if self._tl_depth("_cache_only_depth"):
+            # D1 (1.6.8.4): xuat phan da dich khi tam dung/bi chan - chi dung
+            # ban dich da co, KHONG goi Google/Lens/offline. Doan chua co ban
+            # dich -> giu nguyen + co can soat (lop tren to vang).
+            self.stats["cache_only_miss"] = self.stats.get("cache_only_miss", 0) + 1
+            self._mark_review(["chưa có bản dịch (xuất phần đã dịch)"], "cache_only")
+            return para
         off_cached = None
         if _provider != "argos" and not offline_disabled(self.settings):  # G3a: chi online
             # Da co ban offline DA KIEM cho doan nay (cache rieng khoa "argos"):
@@ -4653,10 +4837,16 @@ class Translator:
             mem = self.__dict__.setdefault("_ctx_mem", {})
             if len(mem) > 20000:
                 mem.clear()
-            key = (str(dst or "") + "\x00" + str(cfg or ""), self._ctx_norm(para))
+            # AUDIT 1.6.8.4: khoa ctx PHAI co ngon ngu nguon - "Gift" (Duc=chat
+            # doc / Anh=qua), "pain" (Phap=banh mi / Anh=dau) cung dst+cfg ma
+            # khac src -> dung lai ban dich sach truoc la sai im lang, lai ben
+            # tren o. src rong (duong cu) giu khoa cu.
+            key = (str(src or "") + "\x00" + str(dst or "") + "\x00" + str(cfg or ""),
+                   self._ctx_norm(para))
             if len(key[1]) < 2 or not str(out or "").strip():
                 return
             mem[key] = out
+            _db_pairs = [(key[1], out)]  # AUDIT 1.6.8.4: ghi ben xuong o
             so = self._CTX_SENT.split(key[1])
             st = self._CTX_SENT.split(" ".join(str(out).split()))
             if 2 <= len(so) == len(st):
@@ -4666,21 +4856,42 @@ class Translator:
                     for a, b in pairs:
                         if len(a.split()) >= 3:
                             sm.setdefault((key[0], a), b)
+                            _db_pairs.append((a, b))
+            try:
+                self.tm.ctx_put_many(key[0], _db_pairs)
+            except Exception:
+                pass
         except Exception as _sd_e:  # noqa: BLE001 - chi la bo nho phu
             _sd_note("translator._ctx_remember", _sd_e)
 
-    def _ctx_lookup(self, para, dst, cfg=""):
+    def _ctx_lookup(self, para, dst, cfg="", src=""):
         try:
-            mem = self.__dict__.get("_ctx_mem")
-            if not mem:
-                return None
+            mem = self.__dict__.setdefault("_ctx_mem", {})
             n = self._ctx_norm(para)
-            d = str(dst or "") + "\x00" + str(cfg or "")
+            d = str(src or "") + "\x00" + str(dst or "") + "\x00" + str(cfg or "")
             hit = mem.get((d, n))
             if hit is None:
-                sm = self.__dict__.get("_ctx_sent_mem") or {}
+                # AUDIT 1.6.8.4: phien moi (mo lai app) -> tra ban ben tren o.
+                try:
+                    hit = self.tm.ctx_get(d, n)
+                except Exception:
+                    hit = None
+                if hit is not None:
+                    mem[(d, n)] = hit
+            if hit is None:
+                sm = self.__dict__.setdefault("_ctx_sent_mem", {})
                 parts = self._CTX_SENT.split(n)
-                outs = [sm.get((d, x)) for x in parts]
+                outs = []
+                for x in parts:
+                    v = sm.get((d, x))
+                    if v is None:
+                        try:
+                            v = self.tm.ctx_get(d, x)
+                        except Exception:
+                            v = None
+                        if v is not None:
+                            sm[(d, x)] = v
+                    outs.append(v)
                 if parts and all(outs) and len(n.split()) >= 3:
                     hit = " ".join(outs)
             if hit is not None and self._symbol_bad(para, hit):
@@ -4831,30 +5042,74 @@ class Translator:
             if getattr(self, "review_count", 0) > rv0 and getattr(self, "review_flags", None):
                 rev = (self.review_flags[-1].get("why", ""), self.review_flags[-1].get("provider", ""))
             if term is None and rev is None:
-                return
+                # Lane A 15/12 (gate Roitt): doan DA gan co (ham nay chi goi khi
+                # _flagged) ma khong co thuat ngu/review counter nao ghi lai ->
+                # truoc day khong luu gi, xuat/resume sau gui Google lai doan do.
+                # Luu co chung de dung lai + to vang y nhu lan dau.
+                rev = (REVIEW_MARK, provider or "")
             if len(memo) >= self._FLAG_MEMO_MAX:
                 memo.pop(next(iter(memo)))
-            memo[self._flag_memo_key(para, src, dst, specialty, glossary, mg, provider)] = (out, term, rev)
+            _fk = self._flag_memo_key(para, src, dst, specialty, glossary, mg, provider)
+            memo[_fk] = (out, term, rev)
+            try:
+                self.tm.flag_put(_fk, out, term, rev)  # AUDIT 1.6.8.4: ben qua tat/mo app, giu co vang
+            except Exception:
+                pass
         except Exception as _sd_e:  # noqa: BLE001 - chi la toi uu, khong bao gio lam hong doan
             _sd_note("translator._flag_memo_put", _sd_e)
 
     def _flag_memo_has(self, para, src, dst, specialty, glossary, mg, provider):
-        if not self.__dict__.get("_reuse_depth") or not self.settings.get("export_reuse_flagged", True):
+        if not self._tl_depth("_reuse_depth") or not self.settings.get("export_reuse_flagged", True):
             return False
-        memo = self.__dict__.get("_flag_memo")
-        return bool(memo) and self._flag_memo_key(para, src, dst, specialty, glossary, mg, provider) in memo
+        memo = self.__dict__.get("_flag_memo") or {}
+        _fk = self._flag_memo_key(para, src, dst, specialty, glossary, mg, provider)
+        if _fk in memo:
+            return True
+        try:
+            return self.tm.flag_get(_fk) is not None  # AUDIT 1.6.8.4: ban ben tren o
+        except Exception:
+            return False
+
+    def _tl_depth(self, name):
+        """NB-6 (dem 14/12): co cache_only/reuse_flagged la cua RIENG
+        luong dang xuat file. Truoc day co toan cuc: bam "Xuất file đã
+        dịch" trong luc luong nang cap offline dang dich -> doan cua
+        luong nang cap bi giu goc im lang (tuong chua co ban dich)."""
+        tl = self.__dict__.setdefault("_depth_tls", _threading_mod.local())
+        return int(getattr(tl, name, 0) or 0)
+
+    def _tl_add(self, name, delta):
+        tl = self.__dict__.setdefault("_depth_tls", _threading_mod.local())
+        setattr(tl, name, max(0, int(getattr(tl, name, 0) or 0) + delta))
 
     class _ReuseFlagged:
         def __init__(self, tr):
             self.tr = tr
 
         def __enter__(self):
-            self.tr.__dict__["_reuse_depth"] = self.tr.__dict__.get("_reuse_depth", 0) + 1
+            self.tr._tl_add("_reuse_depth", 1)
             return self.tr
 
         def __exit__(self, *exc):
-            self.tr.__dict__["_reuse_depth"] = max(0, self.tr.__dict__.get("_reuse_depth", 1) - 1)
+            self.tr._tl_add("_reuse_depth", -1)
             return False
+
+    class _CacheOnly:
+        def __init__(self, tr):
+            self.tr = tr
+
+        def __enter__(self):
+            self.tr._tl_add("_cache_only_depth", 1)
+            return self.tr
+
+        def __exit__(self, *exc):
+            self.tr._tl_add("_cache_only_depth", -1)
+            return False
+
+    def cache_only(self):
+        """D1: trong buoc xuat phan da dich, chi tra ban dich da co trong TM/
+        memo; doan chua dich giu nguyen + vang, khong goi dich vu nao."""
+        return Translator._CacheOnly(self)
 
     def reuse_flagged(self):
         """lean 1 (PREP-8): CHI trong buoc XUAT FILE (gui._run_layout_export) moi dung lai doan co co da dich trong
@@ -4866,12 +5121,18 @@ class Translator:
         try:
             if not self.settings.get("export_reuse_flagged", True):
                 return None
-            if not self.__dict__.get("_reuse_depth"):
+            if not self._tl_depth("_reuse_depth"):
                 return None
-            memo = self.__dict__.get("_flag_memo")
-            if not memo:
-                return None
-            hit = memo.get(self._flag_memo_key(para, src, dst, specialty, glossary, mg, provider))
+            memo = self.__dict__.setdefault("_flag_memo", {})
+            _fk = self._flag_memo_key(para, src, dst, specialty, glossary, mg, provider)
+            hit = memo.get(_fk)
+            if hit is None:
+                try:
+                    hit = self.tm.flag_get(_fk)  # AUDIT 1.6.8.4: phien moi tra o, co vang dat lai y cu
+                except Exception:
+                    hit = None
+                if hit is not None:
+                    memo[_fk] = hit
             if hit is None:
                 return None
             out, term, rev = hit
@@ -5163,6 +5424,21 @@ class Translator:
         pieces = _split_sentences_keep(para)
         code0 = self.reject_code(first_exc)
         if len(pieces) <= 1:
+            # Lane A 15/12: cau don bi loai cung luu ben (giu goc + co) de
+            # ghi/xuat/resume sau khong gui lai cung cau ay len Google.
+            try:
+                _para_n = normalise_number_abbreviation(para)
+                _src_r = self._resolve_src(_para_n, src, dst)
+                _mg_r = self.settings.get("medical_glossary", False)
+                _prov_r = self._primary_provider()
+                if _prov_r != "argos" and self.settings.get("export_reuse_flagged", True):
+                    _fk = self._flag_memo_key(_para_n, _src_r, dst, specialty,
+                                              glossary, _mg_r, _prov_r)
+                    _rev = (f"{code0}: cau giu goc khi tach doan bi loai", _prov_r)
+                    self.__dict__.setdefault("_flag_memo", {})[_fk] = (para, None, _rev)
+                    self.tm.flag_put(_fk, para, None, _rev)
+            except Exception as _sd_e:  # noqa: BLE001
+                _sd_note("translator._translate_rejected_split.store1", _sd_e)
             return para, [(para, code0)]
         budget = self._split_budget_page
         kept = []
@@ -5198,13 +5474,41 @@ class Translator:
         finally:
             self._split_budget = old
             # cau lay truoc ma khong dung (het tran) -> bo, khong de lai cho trang sau
+        _joined = "".join(outs)
+        # Lane A 15/12 (gate Roitt resume pha ghi goi lai Google + CAPTCHA):
+        # ban dich ghep tu cac cau PHAI luu ben duoi khoa CUA DOAN NGUYEN, cung
+        # khoa tra cuu cua translate_paragraph (src da chot + chuan hoa "no.").
+        # Truoc day chi tung cau duoc luu -> lan ghi/xuat/resume sau tra doan
+        # nguyen truot, gui Google lai ca doan (roi bi loai + tach lai y het).
+        # Khong con cau giu goc -> ban sach vao TM; con cau giu goc -> flag memo
+        # ben (dung lai o pham vi xuat + dat lai co vang, khong gui lai).
+        try:
+            _para_n = normalise_number_abbreviation(para)
+            _src_r = self._resolve_src(_para_n, src, dst)
+            _mg_r = self.settings.get("medical_glossary", False)
+            _prov_r = self._primary_provider()
+            if _prov_r != "argos":
+                if not kept:
+                    self.tm.put(_para_n, _joined, _src_r, dst, specialty,
+                                glossary, _mg_r, _prov_r)
+                    self._ctx_remember(_para_n, _joined, _src_r, dst,
+                                       self._ctx_cfg(specialty, glossary, _mg_r, _prov_r))
+                elif self.settings.get("export_reuse_flagged", True):
+                    _fk = self._flag_memo_key(_para_n, _src_r, dst, specialty,
+                                              glossary, _mg_r, _prov_r)
+                    _rev = (f"{code0}: cau giu goc khi tach doan bi loai", _prov_r)
+                    memo = self.__dict__.setdefault("_flag_memo", {})
+                    memo[_fk] = (_joined, None, _rev)
+                    self.tm.flag_put(_fk, _joined, None, _rev)
+        except Exception as _sd_e:  # noqa: BLE001 - luu ben loi khong hong ban dich
+            _sd_note("translator._translate_rejected_split.store", _sd_e)
         log_event(
             "WARNING",
             "E-TR-02",
             "Đoạn bị loại vì số/giá trị bảo vệ lệch - đã tách câu, chỉ giữ gốc câu lỗi",
             {"pieces": len(pieces), "kept": len(kept), "budget_left": budget[0]},
         )
-        return "".join(outs), kept
+        return _joined, kept
 
     def translate_text(self, text, src, dst, glossary=None, specialty="general", progress=None):
         """Dich toan bo van ban: tach doan -> dich tung doan (giu ngu canh)."""

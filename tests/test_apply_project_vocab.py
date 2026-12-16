@@ -32,7 +32,6 @@ def check(name, cond, extra=""):
 
 
 from app import project as P  # noqa: E402
-from app import vocab as V  # noqa: E402
 
 TMP = tempfile.mkdtemp(prefix="r3b-project-vocab-")
 
@@ -136,74 +135,6 @@ try:
     check("R3-B project: save vao thu muc khong co -> raise", False)
 except FileNotFoundError:
     check("R3-B project: save vao thu muc khong co -> raise", True)
-
-# ------------------------------------------------------------------ vocab: add
-v = V.VocabDB(os.path.join(TMP, "v.db"))
-check("R3-B vocab: add tu thuong -> True", v.add("Hello", "Xin chao") is True)
-check("R3-B vocab: add tu rong -> False", v.add("", "rong") is False)
-check("R3-B vocab: add tu None -> False", v.add(None, "none") is False)
-check("R3-B vocab: add tu chi khoang trang -> False", v.add("   ", "s") is False)
-check(
-    "R3-B vocab: khong co hang rong/NULL trong DB",
-    all(r["word"] for r in v.list_all()),
-    str(v.list_all()),
-)
-check("R3-B vocab: add ' Hello ' chuan hoa khoang trang", v.add(" Hello ", "spaced") is True)
-check(
-    "R3-B vocab: ' Hello ' gop vao 'Hello' (khong tao hang thua)",
-    [r["word"] for r in v.list_all()] == ["Hello"],
-    str(v.list_all()),
-)
-check(
-    "R3-B vocab: chu hoa/thuong giu rieng (Apple != apple)",
-    v.add("hello", "xin chao") is True and len(v.list_all()) == 2,
-    str(v.list_all()),
-)
-v.delete("khong-co", "en", "vi")
-check("R3-B vocab: delete tu khong co khong raise", True)
-v.mark_reviewed("khong-co", "en", "vi")
-check("R3-B vocab: mark_reviewed tu khong co khong raise", True)
-check(
-    "R3-B vocab: delete dung cap ngon ngu",
-    (v.delete("Hello", "en", "vi"), len(v.list_all()) == 1)[1],
-    str(v.list_all()),
-)
-
-# DB hong -> cach ly + tao moi, app van chay (khong raise nhu truoc).
-cpath = os.path.join(TMP, "corrupt.db")
-with open(cpath, "w", encoding="utf-8") as f:
-    f.write("this is not a sqlite database" * 10)
-try:
-    vc = V.VocabDB(cpath)
-    check(
-        "R3-B vocab: DB hong init khong raise",
-        vc.corrupt_backup is not None and os.path.exists(vc.corrupt_backup),
-        f"backup={vc.corrupt_backup}",
-    )
-    check(
-        "R3-B vocab: DB hong duoc cach ly xong dung duoc tiep",
-        vc.add("sau-hong", "nghia") is True and len(vc.list_all()) == 1,
-        str(vc.list_all()),
-    )
-except Exception as e:  # noqa
-    check("R3-B vocab: DB hong init khong raise", False, f"{type(e).__name__}: {e}")
-    check("R3-B vocab: DB hong duoc cach ly xong dung duoc tiep", False)
-
-# Duong dan khong ghi duoc -> DB trong bo nho, app van chay.
-try:
-    vm = V.VocabDB(os.path.join(TMP, "afile", "v.db"))
-    check(
-        "R3-B vocab: duong dan khong ghi duoc init khong raise (in-memory)",
-        vm.in_memory is True,
-    )
-    check(
-        "R3-B vocab: in-memory van them/doc duoc trong phien",
-        vm.add("tam", "nghia") is True and len(vm.list_all()) == 1,
-        str(vm.list_all()),
-    )
-except Exception as e:  # noqa
-    check("R3-B vocab: duong dan khong ghi duoc init khong raise", False, f"{type(e).__name__}: {e}")
-    check("R3-B vocab: in-memory van them/doc duoc trong phien", False)
 
 print()
 print(f"PASSED {len(passed)}/{len(passed) + len(failed)}")

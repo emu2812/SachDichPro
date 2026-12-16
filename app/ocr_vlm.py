@@ -2062,17 +2062,6 @@ def decide_tokens(lines, vlm_text, lang, min_conf, rule="S"):
     return out
 
 
-def _replace_tokens(text, repl):
-    """repl: {token_index_in_text: new}. Giu nguyen khoang trang/xuong dong."""
-    parts = re.split(r"(\s+)", text)
-    k = 0
-    for pi, p in enumerate(parts):
-        if not p or p.isspace():
-            continue
-        if k in repl:
-            parts[pi] = repl[k]
-        k += 1
-    return "".join(parts)
 
 
 def merge_into_result(res, vlm_text, src_lang, min_conf, rule="S"):

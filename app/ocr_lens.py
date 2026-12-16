@@ -35,6 +35,16 @@ from . import config
 
 LENS_TIMEOUT_S = 30.0
 MIN_GAP_S = 4.0  # khoang cach toi thieu giua 2 lan gui (nhip nhu nguoi dung binh thuong)
+_GAP_S = [MIN_GAP_S]  # nhip cham sach dai (1.6.8.4): doi qua set_min_gap
+
+
+def min_gap_s():
+    return _GAP_S[0]
+
+
+def set_min_gap(seconds):
+    _GAP_S[0] = max(0.0, float(seconds))
+    return _GAP_S[0]
 FAIL_STREAK_MAX = 3  # loi lien tiep -> tam ngung
 PAUSE_S = 20 * 60  # tam ngung Lens sau FAIL_STREAK_MAX loi lien tiep
 LENS_FLAG_CONF = 40.0  # = CROSSCHECK_FLAG_CONF (chu bat dong -> vang)
@@ -52,10 +62,71 @@ _STATE = {"last": 0.0, "fails": 0, "paused_until": 0.0, "sent": 0}
 
 # Moi trang scan duoc OCR 2 lan trong 1 lan Dich (khung xem trang + luc xuat PDF, o dpi khac nhau).
 # Lens tra toa do CHUAN HOA (0..1) nen dung lai duoc cho anh bat ky do phan giai -> nho theo khoa
-# trang (duong dan, so trang, kich thuoc + mtime file) de KHONG gui lan 2. Chi trong bo nho.
+# trang (duong dan, so trang, kich thuoc + mtime file) de KHONG gui lan 2.
+# Lane A 15/12 (gate Roitt: dong app giua pha ghi, resume doc lai Lens tung
+# hinh cached=False): ban tra loi Lens tho con luu BEN tren o (cache/lens_raw,
+# khoa bam cua khoa trang/anh + ngon ngu + goc xoay) -> mo lai app / xuat lai /
+# doi dinh dang dung lai, 0 lan gui. File doi (mtime/co) hoac anh khac (bam
+# anh khac) -> khoa khac -> doc lai dung. Tran dung luong, don file cu nhat.
 _CACHE = {}
 _CACHE_MAX = 256  # PICLENS: + anh trong file (1 file Word that co 75 anh)
 _TL = threading.local()
+_DISK_CACHE_MAX_BYTES = 300 * 1024 * 1024
+
+
+def _disk_cache_path(key):
+    import hashlib
+    import os
+
+    h = hashlib.sha256(repr(key).encode("utf-8", "replace")).hexdigest()
+    return os.path.join(config.BASE_DIR, "cache", "lens_raw", h + ".json")
+
+
+def _disk_cache_get(key):
+    try:
+        import json
+
+        with open(_disk_cache_path(key), encoding="utf-8") as fh:
+            raw = json.load(fh)
+        return raw if isinstance(raw, dict) else None
+    except Exception:  # noqa: BLE001 - nho tren o chi la phu tro
+        return None
+
+
+def _disk_cache_put(key, raw):
+    try:
+        import json
+        import os
+
+        path = _disk_cache_path(key)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(raw, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+        d = os.path.dirname(path)
+        files = [(os.path.getmtime(os.path.join(d, f)), os.path.getsize(os.path.join(d, f)),
+                  os.path.join(d, f)) for f in os.listdir(d) if f.endswith(".json")]
+        total = sum(sz for _m, sz, _p in files)
+        for _m, sz, fp in sorted(files):
+            if total <= _DISK_CACHE_MAX_BYTES:
+                break
+            try:
+                os.remove(fp)
+                total -= sz
+            except OSError:
+                pass
+    except Exception:  # noqa: BLE001 - khong luu duoc thi lan sau doc lai nhu cu
+        pass
+
+
+def disk_cache_clear():
+    """Nut xoa nho Lens tren o (Nang cao): xoa ca ban tho lens_raw."""
+    import os
+    import shutil
+
+    shutil.rmtree(os.path.join(config.BASE_DIR, "cache", "lens_raw"),
+                  ignore_errors=True)
 
 
 class page_key:
@@ -127,6 +198,11 @@ def lens_allowed(settings):
     s = settings or {}
     import os
 
+    if s.get("_cache_only"):
+        # Lane A 15/12: ghi/resume/xuat phan da dich/doi dinh dang chi dung ban
+        # da luu - TUYET DOI khong gui Lens (apply_lens van tra ban nho tren o
+        # neu co; chua co -> giu goc + vang o lop tren).
+        return False, "cache_only"
     if os.environ.get("SACHDICH_TEST_NO_LENS") == "1":  # chi bo test cu (tests/_isolate.py) dat
         return False, "test_off"
     if s.get("ocr_lens") is not True:
@@ -1304,6 +1380,14 @@ def quick_page(img, src_lang, settings, machine_read, fetcher=None):
     User doi che do trong luc cho / chu khong La-tinh -> bo doc may (khong vang) + bao nhu apply_lens."""
     res = {"blocks": [], "text": "", "low_conf_words": [], "low_sticky": [], "failed_regions": [], "warnings": [],
            "_lens_standalone": True, "engine": "lens", "avg_conf": 0.0}
+    if config.ocr_reader_of(settings) == "lens_only" and not lens_allowed(settings)[0]:
+        # AUDIT 1.6.8.4: Chi Lens ma Lens khong duoc phep (cai dat khong doc
+        # duoc / che do dich offline...) -> giu anh + bao, TUYET DOI khong roi
+        # xuong Tesseract (truoc day roi qua apply_lens -> machine_read).
+        res.pop("_lens_standalone", None)
+        res["warnings"] = [_lmsg("quick_bad", why=_why_text(lens_allowed(settings)[1] or "error"))]
+        res["lens"] = {"used": False, "kept_page": True, "why": lens_allowed(settings)[1]}
+        return res
     if config.ocr_reader_of(settings) == "lens_only" and lens_allowed(settings)[0]:
         # 1.6.8.3 R4 (user 10:12 "việc ai thì người đó làm"): Chi Lens -> KHONG bo doc may du phong. Lens khong doc duoc
         # -> bao "Lens không đọc được ảnh này", giu anh, khong chu. Doi che do trong luc cho -> doc theo che do moi.
@@ -1372,6 +1456,11 @@ class LensWaitStopped(_OnlineWaitStopped):
 # cho; on_ok(info) khi het cho (Lens doc lai duoc / user doi che do). retry_now() = nut "Tiếp tục" cua the cho.
 WAIT_HOOKS = {"should_stop": None, "on_wait": None, "on_ok": None}
 _RETRY_NOW = threading.Event()
+def blocked_gap_s(streak):
+    """AUDIT 1.6.8.4: Lens bi chan -> cho gian dan 10/30/60/120 phut."""
+    return (600.0, 1800.0, 3600.0, 7200.0)[min(max(int(streak), 1) - 1, 3)]
+
+
 WAIT_GAP_S = {"network": 60.0, "timeout": 60.0, "blocked": 600.0, "missing": 300.0, "error": 120.0,
               "bad_reply": 30.0, "empty": 30.0}
 # V168-NEXT-6: ly do KHONG tu het (thieu thu vien Lens trong ban cai) -> khong thu lai dinh ky vo ich; bao NGAY bang the
@@ -1392,9 +1481,6 @@ def retry_now():
     _RETRY_NOW.set()
 
 
-def wait_state():
-    with _LOCK:
-        return dict(_WAIT_STATE)
 
 
 def _hook(name, *a):
@@ -1413,7 +1499,7 @@ def _try_once(img, res, src, lang, settings, fetcher, picture, key):
     with _LOCK:
         if _STATE["paused_until"] > t_now:
             return False, "paused"
-        wait = _STATE["last"] + MIN_GAP_S - t_now
+        wait = _STATE["last"] + min_gap_s() - t_now
     if wait > 0:
         time.sleep(wait)
     t0 = _now()
@@ -1424,6 +1510,15 @@ def _try_once(img, res, src, lang, settings, fetcher, picture, key):
         with _LOCK:
             _STATE["last"] = _now()
             _STATE["sent"] += 1
+        if fetcher is None:
+            # 1.6.8.4 huong 3: dem luot Lens that vao so luong goi (quota
+            # rieng nhung chung uy tin IP) cho log tu hoc nguong khi chan.
+            try:
+                from . import volume_budget as _vb
+
+                _vb.record_request(0, kind="lens")
+            except Exception:  # noqa: BLE001
+                pass
         raw = (fetcher or fetch)(src, lang)
         if not isinstance(raw, dict):
             raise LensUnavailable("bad_reply", type(raw).__name__)
@@ -1441,8 +1536,10 @@ def _try_once(img, res, src, lang, settings, fetcher, picture, key):
                 if len(_CACHE) >= _CACHE_MAX:
                     _CACHE.pop(next(iter(_CACHE)))
                 _CACHE[key] = raw
+            _disk_cache_put(key, raw)  # lane A 15/12: ben qua dong/mo app
         with _LOCK:
             _STATE["fails"] = 0
+            _STATE["blocked_streak"] = 0
         return True, out
     except Exception as e:  # noqa: BLE001
         w = getattr(e, "why", None) or "error"
@@ -1486,12 +1583,21 @@ def reread_region(img, box, src_lang, settings):
         with _LOCK:
             if _STATE["paused_until"] > t_now:
                 return None
-            wait = _STATE["last"] + MIN_GAP_S - t_now
+            wait = _STATE["last"] + min_gap_s() - t_now
         if wait > 0:
             time.sleep(wait)
         with _LOCK:
             _STATE["last"] = _now()
             _STATE["sent"] += 1
+        # NB-3 (dem 14/12): luot Lens that nay cung ghi so luong goi nhu
+        # _try_once - truoc day doc lai vung sot khong vao so (log tu hoc
+        # nguong thieu luot, dem Lens trong ngay thieu).
+        try:
+            from . import volume_budget as _vb
+
+            _vb.record_request(0, kind="lens")
+        except Exception:  # noqa: BLE001
+            pass
         crop = img.crop((cx0, cy0, cx1, cy1))
         raw = fetch(crop, src_lang)
         if not isinstance(raw, dict):
@@ -1515,8 +1621,11 @@ def reread_region(img, box, src_lang, settings):
     except Exception as e:  # noqa: BLE001 - lop phu: loi -> giu 'khong doc duoc' nhu cu
         w = getattr(e, "why", None)
         if w == "blocked":
+            # NB-3: bi chan o duong doc lai cung cho GIAN DAN nhu duong
+            # chinh (AUD-6), khong thu lai deu 20 phut mai.
             with _LOCK:
-                _STATE["paused_until"] = _now() + PAUSE_S
+                _STATE["blocked_streak"] = int(_STATE.get("blocked_streak") or 0) + 1
+                _STATE["paused_until"] = _now() + blocked_gap_s(_STATE["blocked_streak"])
         try:
             from .error_codes import log_event
 
@@ -1576,10 +1685,13 @@ def apply_lens(img, res, src_lang, settings, fetcher=None, picture=False):
     ok, why = lens_allowed(settings)
     # 1.6.8.3 R1: Chi Lens, khong co khoi may (bo cuc tu Lens / Quet nhanh _lens_pure) -> khong bao gio chu may
     layout = bool(res.get("_lens_layout") or res.get("_lens_pure"))
-    if not ok:
+    _cache_only = bool((settings or {}).get("_cache_only"))
+    if not ok and not _cache_only:
         if layout:
             raise LensModeChanged(why)
         return _machine(res, why, mode, picture)
+    # cache-only (lane A 15/12): van tra ban Lens da nho (phien + tren o) o
+    # duoi; khong co ban nho -> giu goc + vang, TUYET DOI khong gui Lens.
     lang = str(res.get("ocr_lang_detected") or src_lang or "")
     try:
         from .ocr_engine import canon_lang, script_of
@@ -1593,7 +1705,7 @@ def apply_lens(img, res, src_lang, settings, fetcher=None, picture=False):
             # 1.6.8.3 R2 (10:08/10:12): Chi Lens -> VAN gui Lens (khong co bo doc may de chuyen sang). Chu khong La-tinh
             # (Ba Tu...) = diem CHUA CHUNG MINH -> ghi vao lens_layout['script'] de cong PC do.
             res["_lens_script"] = str(lang)
-        else:
+        elif not _cache_only:
             # chua do Lens voi chu khong phai La-tinh -> bo doc trong may + bao that (Tu dong)
             return _machine(res, "script", mode, picture, "ocr_lens_script" if not picture else None)
     rot = _rot_from_prep(res)
@@ -1603,17 +1715,34 @@ def apply_lens(img, res, src_lang, settings, fetcher=None, picture=False):
         key = key + (str(lang), rot)
         with _LOCK:
             raw = _CACHE.get(key)
+        if raw is None:
+            raw = _disk_cache_get(key)  # lane A 15/12: ban ben tren o (mo lai app)
+            if raw is not None:
+                with _LOCK:
+                    if len(_CACHE) >= _CACHE_MAX:
+                        _CACHE.pop(next(iter(_CACHE)))
+                    _CACHE[key] = raw
         if raw is not None:
             backup = copy.deepcopy({k: res.get(k) for k in ("blocks", "text", "low_conf_words", "low_sticky", "failed_regions")})
             try:
                 return _finish(res, raw, src, 0.0, cached=True, picture=picture)
             except Exception:  # noqa: BLE001
                 res.update(backup)  # tra loi da nho khong ghep duoc -> gui lai nhu lan dau
+    if _cache_only:
+        # Chua co ban Lens da luu: giu nguyen goc + vang o lop tren, khong gui,
+        # khong xep viec doc lai nen (pending=False -> khong tu goi Lens sau).
+        if picture:
+            raise LensPictureFailed("cache_only")
+        if layout:
+            return lens_keep_page(res, "cache_only", src.size, pending=False,
+                                  picture=picture)
+        return _machine(res, "cache_only", mode, picture)
     bad = 0
     waited = False
     while True:
         okk, out = _try_once(img, res, src, lang, settings, fetcher, picture, key)
         if okk:
+            _TL.blocked_streak = 0
             _net_ok()
             if waited:
                 with _LOCK:
@@ -1705,6 +1834,13 @@ def apply_lens(img, res, src_lang, settings, fetcher=None, picture=False):
                 gap = max(WAIT_TICK_S, _STATE["paused_until"] - _now())
         elif net_gap is not None:
             gap = float(net_gap)
+        elif why == "blocked":
+            # AUDIT 1.6.8.4: Lens bi chan -> cho gian dan nhu Google
+            # (10 -> 30 -> 60 -> 120 phut), khong thu lai deu 10 phut mai
+            # (anh em loi thu lai moi phut keo dai chan Google 13/12).
+            _bstreak = getattr(_TL, "blocked_streak", 0) + 1
+            _TL.blocked_streak = _bstreak
+            gap = blocked_gap_s(_bstreak)
         else:
             gap = WAIT_GAP_S.get(why, 120.0)
         retry_at = time.time() + gap
@@ -1841,7 +1977,7 @@ def probe(settings, fetcher=None):
     with _LOCK:
         if _STATE["paused_until"] > _now():
             return False, "paused"
-        wait = _STATE["last"] + MIN_GAP_S - _now()
+        wait = _STATE["last"] + min_gap_s() - _now()
     if wait > 0:
         time.sleep(wait)
     try:
@@ -1935,6 +2071,7 @@ _WHY_VI = {
     "bad_reply": "Google trả về dữ liệu lạ",
     "empty": "Google trả về trang trống",
     "missing": "thiếu thư viện Lens trong bản cài",
+    "cache_only": "chưa có bản đọc đã lưu (đang ghi từ phần đã dịch, không gọi Lens lại)",
     "error": "lỗi không rõ",
 }
 

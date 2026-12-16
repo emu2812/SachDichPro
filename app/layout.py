@@ -184,9 +184,6 @@ def split_page_columns(img, cols, margin=6):
     return out
 
 
-def is_page_number(text):
-    t = text.strip()
-    return bool(t) and (PAGE_NUM_RE.match(t) or PAGE_NUM2_RE.match(t))
 
 
 # fix45 S2b: so La Ma 1..99 (trang loi noi dau "iv", "xii", "XLIV"), cung 1 kieu
@@ -700,10 +697,6 @@ _NOMEN_HEAD_RE = re.compile(r"^\s*([^\s]{1,10}\s+[-–—:=]\s+)")
 _ABBR_TOKEN_RE = re.compile(r"^[^\s]{1,10}$")
 
 
-def preserve_whole_page(text):
-    """Loai trang con giu nguyen CA TRANG (chi 'references') hoac None."""
-    kind = classify_preserved_page(text)
-    return kind if kind in PRESERVE_WHOLE_KINDS else None
 
 
 def _rect_union(rs):
