@@ -1107,6 +1107,12 @@ def _mark_header_row(table):
 
 
 def build_docx(struct_path, pdf_path, out_path, opts=None):
+    from . import stage_timing as _st  # S10 chi do
+    with _st.stage("write"):
+        return _build_docx_impl(struct_path, pdf_path, out_path, opts)
+
+
+def _build_docx_impl(struct_path, pdf_path, out_path, opts=None):
     """Dung .docx chay. Tra report: {ok, path, stats, spots, errors, checks}. Ghi tam roi doi ten (khong hong file cu)."""
     from docx import Document  # noqa: PLC0415
     from docx.enum.section import WD_SECTION  # noqa: PLC0415

@@ -10,8 +10,10 @@ sổ của chính app, không phải hạn mức bảo đảm:
 - nghỉ thật >= 30-60 phút giữa các phiên,
 - tổng ngày <= ~250.000 ký tự (giữa khoảng 200.000-300.000 của nghiên cứu).
 Chạm ngân sách ở ranh giới trang -> dừng êm (tạm dừng, tiến độ đã lưu),
-báo rõ giờ nên dịch tiếp; user bấm Tiếp tục là đi tiếp ngay (không bao
-giờ khóa cứng), mỗi lần bấm Tiếp tục được cấp thêm một phiên nữa.
+báo rõ giờ dịch tiếp và TỰ dịch tiếp đúng giờ đó (sửa 16/12/2026 theo
+khiếu nại của user: bản 1.6.8.4 ghi "dịch tiếp lúc HH:MM" nhưng qua giờ
+vẫn đứng chờ bấm tay); user bấm Tiếp tục sớm là đi tiếp ngay (không bao
+giờ khóa cứng), mỗi lần qua điểm dừng được cấp thêm một phiên nữa.
 
 Sổ lượng gọi: mỗi lượt gọi Google Dịch thật ghi 1 dòng (thời điểm, số ký
 tự gửi), mỗi lượt Lens thật ghi 1 dòng riêng. Không ghi nội dung sách.
@@ -203,6 +205,8 @@ class BudgetGate:
             return None
         if done <= 0 or (total > 0 and done >= total):
             return None  # xong đợt thì không dừng
+        if self.waiting:
+            return None  # dang cho ngan sach: khong quyet dinh lai/ghi de hen
         return self._decide(done, total, session_chars, day_chars)
 
     def _decide(self, done, total, session_chars=None, day_chars=None):
@@ -220,19 +224,23 @@ class BudgetGate:
         allowance = sess_budget * (1 + self._grants)
         today = datetime.datetime.fromtimestamp(self._clock()).date()
         kind = None
-        if session_chars >= allowance:
-            kind = "session"
-        elif day_chars >= day_budget and self._day_override_date != today:
+        # Ngay truoc phien: ca hai cung vuot ma xet phien truoc thi cap
+        # phien se bo qua tran ngay ca ngay (kiem toan dem 16/12).
+        if day_chars >= day_budget and self._day_override_date != today:
             kind = "day"
+        elif session_chars >= allowance:
+            kind = "session"
         if kind is None:
             return None
         now = self._clock()
         if kind == "day":
-            # Nên dịch tiếp sáng mai; vẫn bấm Tiếp tục được ngay.
-            tomorrow = (datetime.datetime.fromtimestamp(now).replace(
+            # 07:00 dau tien SAU hien tai: cham luc 02:00 thi sang nay,
+            # khong phai sang ngay kia (+24 gio thua, kiem toan dem 16/12).
+            nxt = datetime.datetime.fromtimestamp(now).replace(
                 hour=7, minute=0, second=0, microsecond=0)
-                + datetime.timedelta(days=1))
-            resume_at = tomorrow.timestamp()
+            if nxt.timestamp() <= now:
+                nxt += datetime.timedelta(days=1)
+            resume_at = nxt.timestamp()
         else:
             resume_at = now + rest_min * 60
         self.waiting = True
@@ -245,14 +253,80 @@ class BudgetGate:
         return self.last_decision
 
     def user_continue(self):
-        """User bấm Tiếp tục qua điểm dừng ngân sách: cấp thêm một phiên."""
+        """User bấm Tiếp tục qua điểm dừng ngân sách: cấp thêm một phiên.
+
+        Chi quyet dinh NGAY moi bo qua tran ngay toi het ngay; cap phien
+        khong duoc dat day-override (kiem toan dem 16/12: phien cham
+        truoc lam tran ngay bi bo qua ca ngay)."""
         if not self.waiting:
             return False
         self.waiting = False
         self._grants += 1
-        self._day_override_date = datetime.datetime.fromtimestamp(
-            self._clock()).date()
+        if (self.last_decision or {}).get("kind") == "day":
+            self._day_override_date = datetime.datetime.fromtimestamp(
+                self._clock()).date()
         return True
+
+    def auto_continue(self):
+        """Hết giờ nghỉ ngân sách: TỰ cấp thêm một phiên như bấm Tiếp tục.
+
+        Sửa 16/12/2026: trước đây resume_at chỉ để hiển thị, không có hẹn
+        giờ nào dậy nên app đứng chờ bấm tay qua cả giờ đã báo. Chỉ cấp
+        khi cổng còn đang chờ (waiting) nên hẹn cũ không cấp phiên hai lần.
+        """
+        return self.user_continue()
+
+
+class BudgetResumeScheduler:
+    """Hẹn tự dịch tiếp khi chạm ngân sách (logic thuần, kiểm được).
+
+    arm(resume_at) -> token; cancel() vô hiệu mọi hẹn cũ (bấm Tiếp tục
+    sớm / Tạm dừng tay / Dừng hẳn); poll(now, waiting, paused, stopped)
+    trả True đúng một lần khi tới giờ và đợt vẫn đang chờ ngân sách.
+    Đồng hồ là time.time() (giờ tường) để máy ngủ/thức dậy vẫn đúng giờ
+    đã báo cho user, không trôi theo thời gian ngủ của tiến trình.
+    """
+
+    def __init__(self):
+        self._token = 0
+        self.resume_at = None
+        self.kind = None
+
+    def arm(self, resume_at, kind=None):
+        self._token += 1
+        self.resume_at = float(resume_at)
+        self.kind = kind
+        return self._token
+
+    def cancel(self):
+        self._token += 1
+        self.resume_at = None
+        self.kind = None
+        return self._token
+
+    @property
+    def armed(self):
+        return self.resume_at is not None
+
+    def poll(self, now, waiting, paused, stopped):
+        """True = tới giờ tự dịch tiếp (và tự huỷ hẹn để không bắn hai lần)."""
+        if self.resume_at is None:
+            return False
+        if stopped or not waiting:
+            # Đợt đã dừng / đã bấm Tiếp tục sớm / không còn chờ: hẹn hết nghĩa.
+            self.cancel()
+            return False
+        if float(now) < self.resume_at:
+            return False  # chua toi gio: khong huy hen du paused tam thoi False
+        if not paused:
+            return False  # toi gio nhung chua tam dung xong: giu hen, xet lai
+        self.cancel()
+        return True
+
+    def seconds_left(self, now):
+        if self.resume_at is None:
+            return None
+        return max(0.0, self.resume_at - float(now))
 
 
 def fmt_chars(n):

@@ -136,6 +136,11 @@ ERROR_CODES = {
         "action": "Google đã trả lời nhưng bản dịch làm lệch số, liều, đơn vị hoặc thuật ngữ được bảo vệ. App giữ nguyên bản gốc ĐÚNG câu/đoạn đó và tô vàng để bạn dịch tay; phần còn lại vẫn dịch bình thường. Không phải lỗi mạng.",
         "category": "dich",
     },
+    "E-TR-06": {
+        "title": "Đã dùng bản dịch gần khớp lệch 1–2 ký tự",
+        "action": "Đoạn này đã được dịch bằng bản dịch đã lưu của đoạn gần giống hệt và tô vàng; đối chiếu bản gốc ở chỗ vàng trước khi dùng.",
+        "category": "dich",
+    },
     "E-OFF-01": {
         "title": "Chưa có bộ dịch offline cho cặp ngôn ngữ này",
         "action": "Chế độ «Chỉ dịch offline» không dùng mạng và không gửi gì lên Google. Cần tải bộ dịch offline cho cặp ngôn ngữ này (nút «Tải bộ dịch offline…» hoặc Cài đặt › Dịch offline); tải xong, ứng dụng tự dịch tiếp các đoạn chưa dịch.",

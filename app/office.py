@@ -140,6 +140,7 @@ def _translate_para_text(para_text, translator, opts):
     rv0 = _tr_counter(translator, "review_count")
     nr0 = _tr_counter(translator, "num_reject_count")
     tf0 = _tr_counter(translator, "term_flag_count")
+    nc0 = _tr_counter(translator, "near_cache_count")
     try:
         try:
             out = translator.translate_text(
@@ -248,7 +249,16 @@ def _translate_para_text(para_text, translator, opts):
         if _tr_counter(translator, "num_reject_count") > nr0:
             sink["_last_flag"] = "review"
             sink["num_fallback"] = sink.get("num_fallback", 0) + 1
-        if _tr_counter(translator, "review_count") > rv0:
+        _near_n = _tr_counter(translator, "near_cache_count") - nc0
+        _review_n = _tr_counter(translator, "review_count") - rv0
+        if _near_n:
+            # User 17/12: ban gan khop lech 1-2 ky tu van dung + TO VANG.
+            sink["_last_flag"] = "near_cache"
+            sink["near_cache"] = sink.get("near_cache", 0) + _near_n
+            sink.setdefault("review_items", []).append(
+                {"page": None, "block": "", "src": para_text, "dst": out or "",
+                 "symbols": "bản dịch gần khớp lệch 1–2 ký tự do phân đoạn khác"})
+        if _review_n > _near_n:
             from .quality import symbol_diff
 
             sink["_last_flag"] = "review"
@@ -2419,6 +2429,35 @@ _MEDIA_RX = re.compile(r"^(word|xl|ppt)/media/[^/]+\.(png|jpe?g|gif|bmp|tiff?)$"
 _PIC_SKIP_OK = ("khong_co_chu", "da_la_ngon_ngu_dich", "khong_doi")
 
 
+def enumerate_office_picture_lines(path, opts):
+    """S2-b/S1-full: dong chu trong moi hinh media cua file Office ma
+    _redraw_office_pictures SE gui dich (cung PX.enumerate_lines/loc voi
+    redraw). Hinh trung byte chi liet ke 1 lan."""
+    import hashlib
+    import zipfile
+
+    from . import picture_text as PX
+
+    src, dst = opts.get("src_lang", "auto"), opts.get("dst_lang", "vi")
+    out, seen = [], set()
+    try:
+        with zipfile.ZipFile(path) as z:
+            names = [i.filename for i in z.infolist() if _MEDIA_RX.match(i.filename)]
+            for name in names:
+                raw = z.read(name)
+                dig = hashlib.md5(raw).hexdigest()
+                if dig in seen:
+                    continue
+                seen.add(dig)
+                out.extend(PX.enumerate_lines(raw, dst=dst, src=src, settings=opts))
+    except Exception as e:  # noqa: BLE001 - liet ke chi la toi uu
+        if type(e).__name__ == "LensWaitStopped":
+            raise
+        _sd_note("office.enumerate_office_picture_lines", e)
+        return []
+    return out
+
+
 def _redraw_office_pictures(path, ext, translator, opts, report):
     """N-A (1.6.8, PREP-6; user 2026-12-03 14:03 "Sửa luôn trên ảnh ấy"). MAC DINH BAT tu PICON 2026-12-04 (user 07:42
     "Tôi đã bảo mọi chữ đều nhận diện đủ cơ mà", 07:46 "Cả PowerPoint nữa chứ"): chu TRONG ANH Word/Excel/PowerPoint
@@ -2443,6 +2482,11 @@ def _redraw_office_pictures(path, ext, translator, opts, report):
     def _nr(_s, _t):
         return bool(getattr(translator, "last_needs_review", False) or getattr(translator, "last_was_offline", False))
 
+    def _pf_lines(texts):  # S2: gom lo chu trong hinh
+        fn = getattr(translator, "prefetch_google", None)
+        if fn is not None and texts:
+            fn(list(texts), src, dst, gl, sp)
+
     try:
         with zipfile.ZipFile(path) as z:
             infos = z.infolist()
@@ -2452,8 +2496,32 @@ def _redraw_office_pictures(path, ext, translator, opts, report):
         return
     changed, captions = {}, []
     PX.drain_warnings()  # PICLENS: bo dem thong bao Lens chi cho file nay
+    # S2-b: liet ke dong chu MOI hinh trong file vao cua so miss chung,
+    # tieu thu 1 lan theo lo day vao TM ben; ve tung hinh sau do hit cache
+    # (truoc: moi hinh 1 lo nho rieng). Loi -> duong cu tung hinh.
+    _wq = getattr(translator, "window_queue", None)
+    if callable(_wq):
+        try:
+            import hashlib as _hl
+
+            _lines, _seen = [], set()
+            for _name in [i.filename for i in infos if _MEDIA_RX.match(i.filename)]:
+                _dig = _hl.md5(data[_name]).hexdigest()
+                if _dig in _seen:
+                    continue
+                _seen.add(_dig)
+                _lines.extend(PX.enumerate_lines(data[_name], dst=dst, src=src, settings=opts))
+            if _lines:
+                _wq(_lines, src, dst, gl, sp)
+            _wc = getattr(translator, "window_consume", None)
+            if callable(_wc):
+                _wc()
+        except Exception as _e_win:  # noqa: BLE001
+            if type(_e_win).__name__ == "LensWaitStopped":
+                raise
+            _sd_note("office.pic_window", _e_win)
     for name in [i.filename for i in infos if _MEDIA_RX.match(i.filename)]:
-        new, info = PX.redraw(data[name], _tl, _nr, dst=dst, src=src, settings=opts)
+        new, info = PX.redraw(data[name], _tl, _nr, dst=dst, src=src, settings=opts, prefetch_lines=_pf_lines)
         if new is not None:
             changed[name] = new
             report["pictures_redrawn"] = int(report.get("pictures_redrawn", 0) or 0) + 1
@@ -3602,6 +3670,19 @@ def _office_prefetch(src_path, ext, translator, opts, state=None):
                 paras = _split_rec(rec2) if rec2 else paras
     if pre is None or not paras:
         return 0
+    # S1-full (Office): dong chu trong hinh liet ke cung ham loc voi redraw
+    # va vao CUNG lo lay truoc voi van ban file (truoc: hinh dich rieng o
+    # cuoi, lo nho). Cache-only (xuat phan da dich) thi KHONG liet ke -
+    # liet ke se goi Lens. Loi -> chi van ban nhu cu.
+    if opts.get("picture_text_redraw", True):
+        _depth = getattr(translator, "_tl_depth", None)
+        if not (callable(_depth) and _depth("_cache_only_depth")):
+            try:
+                paras = paras + enumerate_office_picture_lines(src_path, opts)
+            except Exception as _e_pic:  # noqa: BLE001
+                if type(_e_pic).__name__ == "LensWaitStopped":
+                    raise
+                _sd_note("office._office_prefetch.pic", _e_pic)
     try:
         got = int(pre(paras, opts["src_lang"], opts["dst_lang"], opts.get("glossary", {}),
                       opts.get("specialty", "general")) or 0)

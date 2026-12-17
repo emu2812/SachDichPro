@@ -79,6 +79,11 @@ class RequestPace:
             delay = self._ready_at - self._clock()
             if delay > 0:
                 self._sleep(delay)
+                try:  # S10: chi do, khong doi hanh vi
+                    from . import stage_timing as _st
+                    _st.add("pace_wait", delay)
+                except Exception:
+                    pass
             try:
                 yield
             finally:
@@ -206,7 +211,9 @@ class GoogleBatcher:
                 with self.pace.turn(), outage_no_wait():
                     self.stats["requests"] += 1
                     self.stats["chars"] += len(batch[0])
-                    answer = self.send(batch[0])
+                    from . import stage_timing as _st
+                    with _st.stage("google"):
+                        answer = self.send(batch[0])
             except Exception as error:  # noqa: BLE001 - per-line path handles it
                 self._terminal_error = error
                 answers[batch[0]] = error
@@ -250,7 +257,9 @@ class GoogleBatcher:
             self.stats["requests"] += 1
             joined = self.BATCH_SEPARATOR.join(text.strip("\n") for text in batch)
             self.stats["chars"] += len(joined)
-            answer = self.send(joined)
+            from . import stage_timing as _st
+            with _st.stage("google"):
+                answer = self.send(joined)
         lines = result_lines(answer)
         # SachDich FIXT-4 (4 real Office files of the user: a cell "Thứ 2\n23/11/2026",
         # a Word paragraph with a manual line break): Google translates each line on

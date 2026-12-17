@@ -790,7 +790,147 @@ def _fit_match(draw, text, x0, y0, x1, y1, a_ink, W, H, orig_text=None, px_ref=N
     return None, 0, None, None
 
 
-def redraw(img_bytes, translate_line, needs_review=None, keep_line=None, dst=None, src="auto", settings=None):
+def _redraw_cache_key(img_bytes, lines, src, dst, settings, translations=None):
+    """S1: khoa nho anh da ve lai theo NOI DUNG anh + dong chu da loc
+    (keep_line/dst da ap) + ngon ngu + che do OCR. Anh/dong khac -> khoa
+    khac -> ve lai dung. Xuat lai/resume/doi dinh dang: chi lap, 0 luot
+    Lens/Google cho hinh nay."""
+    import hashlib
+    import json as _json
+    h = hashlib.sha256(img_bytes)
+    h.update(_json.dumps(
+        {"src": src, "dst": dst,
+         "ocr": (settings or {}).get("ocr_mode"),
+         "glossary": (settings or {}).get("glossary"),
+         "specialty": (settings or {}).get("specialty"),
+         "lines": [[L.get("text"), [round(float(v), 1) for v in L.get("bbox") or ()],
+                    bool(L.get("keep_orig")), bool(L.get("doubt"))]
+                   for L in lines],
+         # Ban dich thuc te nam trong khoa: TM/user-fix doi ban dich thi
+         # khong phuc vu anh ve cu (hoi quy dem 16/12 na_picture_text F1).
+         "translations": list(translations or [])},
+        ensure_ascii=False, sort_keys=True).encode("utf-8", "replace"))
+    return h.hexdigest()
+
+
+def _redraw_cache_get(key):
+    try:
+        import json as _json
+        import os
+        from . import config
+        d = os.path.join(config.BASE_DIR, "cache", "pic_redraw")
+        with open(os.path.join(d, key + ".json"), encoding="utf-8") as fh:
+            info = _json.load(fh)
+        with open(os.path.join(d, key + ".bin"), "rb") as fh:
+            data = fh.read()
+        if not data or not isinstance(info, dict):
+            return None
+        info["size"] = tuple(info.get("size") or ())
+        info["yellow_boxes"] = [tuple(x) for x in info.get("yellow_boxes") or ()]
+        info["yellow_outside"] = [tuple(x) for x in info.get("yellow_outside") or ()]
+        info["from_cache"] = True
+        return data, info
+    except Exception:  # noqa: BLE001 - nho chi la phu tro
+        return None
+
+
+def _redraw_cache_put(key, data, info, base_key=None):
+    try:
+        import json as _json
+        import os
+        from . import config
+        d = os.path.join(config.BASE_DIR, "cache", "pic_redraw")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, key + ".bin.tmp"), "wb") as fh:
+            fh.write(data)
+        os.replace(os.path.join(d, key + ".bin.tmp"), os.path.join(d, key + ".bin"))
+        if base_key:
+            with open(os.path.join(d, "idx_" + base_key + ".json.tmp"), "w", encoding="utf-8") as fh:
+                _json.dump({"key": key}, fh)
+            os.replace(os.path.join(d, "idx_" + base_key + ".json.tmp"),
+                       os.path.join(d, "idx_" + base_key + ".json"))
+        clean = {k: v for k, v in info.items() if k != "from_cache"}
+        with open(os.path.join(d, key + ".json.tmp"), "w", encoding="utf-8") as fh:
+            _json.dump(clean, fh, ensure_ascii=False, default=list)
+        os.replace(os.path.join(d, key + ".json.tmp"), os.path.join(d, key + ".json"))
+        # tran 300 MB, don cu nhat (nhu nho Lens)
+        files = [(os.path.getmtime(os.path.join(d, f)), os.path.getsize(os.path.join(d, f)),
+                  os.path.join(d, f)) for f in os.listdir(d)]
+        total = sum(sz for _m, sz, _p in files)
+        for _m, sz, fp in sorted(files):
+            if total <= 300 * 1024 * 1024:
+                break
+            try:
+                os.remove(fp)
+                total -= sz
+            except OSError:
+                pass
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _filtered_lines(img_bytes, keep_line=None, dst=None, src="auto", settings=None):
+    """S2-b/S1-full: loc dong chu DUNG nhu redraw se dich (mot ham chung).
+
+    Tra (orig, rgb, lines, n_noise) hoac (None, ly_do) voi ly_do
+    'khong_co_chu' / 'da_la_ngon_ngu_dich'. redraw va enumerate_lines deu
+    di qua day -> tap liet ke truoc == tap redraw thuc su dich, theo cau
+    truc, khong phai hai ban loc song song de lech nhau."""
+    from PIL import Image
+
+    from . import imageprep
+
+    orig = Image.open(io.BytesIO(img_bytes))
+    orig.load()
+    rgb = imageprep.load_image(io.BytesIO(img_bytes))  # KS-8: ghep nen trang truoc OCR
+    lines = ocr_lines_checked(rgb, src, settings)
+    n_noise = len(lines)
+    lines = [L for L in lines if is_text_like(L, rgb)]  # FIX-PC1 (a)
+    n_noise -= len(lines)
+    if keep_line is not None:
+        lines = [L for L in lines if keep_line(L)]
+    if not lines:
+        return None, "khong_co_chu"
+    if dst:
+        lines = [L for L in lines if not is_dst_lang(L["text"], dst)]
+        if not lines:
+            return None, "da_la_ngon_ngu_dich"
+    return orig, rgb, lines, n_noise
+
+
+def enumerate_lines(img_bytes, keep_line=None, dst=None, src="auto", settings=None):
+    """S2-b/S1-full: cac dong redraw SE gui dich cho hinh nay, liet ke truoc
+    de gom lo xuyen hinh/trang hoac dich som trong pha dich.
+
+    Cung _filtered_lines voi redraw; anh da co ban ve lai trong nho ben
+    (S1) -> [] (pha ghi chi lap, khong can dich gi). Loi doc (Lens...) ->
+    [] va redraw tu xu ly + vang nhu cu; ket qua OCR duoc nho (memo + nho
+    Lens ben) nen liet ke truoc KHONG them luot Lens nao so voi redraw."""
+    try:
+        got = _filtered_lines(img_bytes, keep_line, dst, src, settings)
+        if got[0] is None:
+            return []
+        _orig, _rgb, lines, _n = got
+        try:
+            _base = _redraw_cache_key(img_bytes, lines, src, dst, settings)
+            if _redraw_cache_get(_base) is not None:
+                return []
+            import json as _json
+            import os as _os
+            from . import config as _cfg
+            with open(_os.path.join(_cfg.BASE_DIR, "cache", "pic_redraw",
+                                    "idx_" + _base + ".json"), encoding="utf-8") as _fh:
+                _full = _json.load(_fh).get("key")
+            if _full and _redraw_cache_get(_full) is not None:
+                return []
+        except Exception:  # noqa: BLE001
+            pass
+        return [L["text"] for L in lines if not L.get("keep_orig")]
+    except Exception:  # noqa: BLE001 - liet ke chi la toi uu
+        return []
+
+
+def redraw(img_bytes, translate_line, needs_review=None, keep_line=None, dst=None, src="auto", settings=None, prefetch_lines=None):
     """Ve ban dich len anh. translate_line(text)->ban dich; needs_review(src, tr)->bool (tuy chon).
     Tra (png_bytes_moi, info) hoac (None, ly_do). info: {'lines','yellow','rule_touch','yellow_boxes'}.
     keep_line(L)->bool (tuy chon, N-B PDF PREP-7): dong tra False -> de NGUYEN (khong xoa, khong ve).
@@ -805,22 +945,45 @@ def redraw(img_bytes, translate_line, needs_review=None, keep_line=None, dst=Non
         from . import imageprep
         from .ocr_inpaint import clean_line_patch
 
-        orig = Image.open(io.BytesIO(img_bytes))
-        orig.load()
+        _got = _filtered_lines(img_bytes, keep_line, dst, src, settings)
+        if _got[0] is None:
+            return None, _got[1]
+        orig, rgb, lines, n_noise = _got
         has_alpha = _really_transparent(orig)  # FIX-PC1 (b): RGBA duc (alpha 255 het) = anh DUC
-        rgb = imageprep.load_image(io.BytesIO(img_bytes))  # KS-8: ghep nen trang truoc OCR
-        lines = ocr_lines_checked(rgb, src, settings)
-        n_noise = len(lines)
-        lines = [L for L in lines if is_text_like(L, rgb)]  # FIX-PC1 (a): net ve doc thanh 'chu' -> khong phai chu
-        n_noise -= len(lines)
-        if keep_line is not None:
-            lines = [L for L in lines if keep_line(L)]
-        if not lines:
-            return None, "khong_co_chu"
-        if dst:  # tung DONG (anh tron Anh + Viet: chi dong khac ngon ngu dich duoc dich)
-            lines = [L for L in lines if not is_dst_lang(L["text"], dst)]
-            if not lines:
-                return None, "da_la_ngon_ngu_dich"
+        if prefetch_lines is not None:
+            # S2: gom lo moi dong chu trong hinh thanh lo day truoc khi dich
+            # tung dong (truoc: moi dong 1 request nho ~854 ky tu/luot pha ghi).
+            # Chi lay truoc; dich tung dong van kiem tra day du, loi lay truoc
+            # thi di duong tung dong nhu cu.
+            try:
+                prefetch_lines([L["text"] for L in lines if not L.get("keep_orig")])
+            except Exception:  # noqa: BLE001
+                pass
+        # Dich truoc (hit TM sau prefetch = 0 luot Google) de khoa nho anh
+        # gom ban dich thuc te; anh da ve voi CUNG ban dich -> lap lai.
+        _trs = {}
+        for L in lines:
+            if L.get("keep_orig"):
+                continue
+            try:
+                _tr = translate_line(L["text"])
+            except Exception as e:  # noqa: BLE001
+                return None, f"loi_dich:{type(e).__name__}"
+            if not _tr or not str(_tr).strip():
+                return None, "ban_dich_rong"
+            _trs[id(L)] = str(_tr)
+        _cache_key = None
+        _cache_base = None
+        try:
+            _cache_base = _redraw_cache_key(img_bytes, lines, src, dst, settings)
+            _cache_key = _redraw_cache_key(
+                img_bytes, lines, src, dst, settings,
+                [_trs.get(id(L)) for L in lines])
+            _hit = _redraw_cache_get(_cache_key)
+            if _hit is not None:
+                return _hit
+        except Exception:  # noqa: BLE001
+            _cache_key = None
         rule = None
         try:
             from .scan_rules import page_rule_mask
@@ -851,10 +1014,7 @@ def redraw(img_bytes, translate_line, needs_review=None, keep_line=None, dst=Non
             if L.get("keep_orig"):
                 hl.append(L)  # PICLENS-2: Lens khong doc dong nay -> giu net goc + vang (khong dich chu may)
                 continue
-            try:
-                tr = translate_line(L["text"])
-            except Exception as e:  # noqa: BLE001 - loi bo dich: KHONG im lang (lop tren giu anh + vang + bao)
-                return None, f"loi_dich:{type(e).__name__}"
+            tr = _trs.get(id(L))
             if not tr or not str(tr).strip():
                 return None, "ban_dich_rong"
             _doubt0 = bool(L.get("doubt")) or any(c < DOUBT_CONF for _, c in L["words"]) or bool(
@@ -978,7 +1138,10 @@ def redraw(img_bytes, translate_line, needs_review=None, keep_line=None, dst=Non
             out.save(buf, "PNG" if fmt in ("PNG", "GIF") else fmt)  # GIF -> PNG khong mat mau (ten phan giu nguyen)
         else:
             return None, f"dinh_dang_{fmt}"
-        return buf.getvalue(), info
+        _out_bytes = buf.getvalue()
+        if _cache_key:
+            _redraw_cache_put(_cache_key, _out_bytes, info, _cache_base)
+        return _out_bytes, info
     except Exception as e:  # noqa: BLE001 - fail soft: anh giu nguyen
         if type(e).__name__ == "LensWaitStopped":
             raise  # che do Chi Lens: user bam Dung khi cho Lens -> dung dot

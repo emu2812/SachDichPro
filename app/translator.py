@@ -592,6 +592,97 @@ def _hash(
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+_NEAR_CACHE_MIN_CHARS = 120
+_NEAR_CACHE_MAX_EDIT = 2
+_NEAR_PLACEHOLDER_RE = re.compile(r"__\s*(SD(?:F)?)\s*(\d+)\s*__", re.IGNORECASE)
+
+
+def _near_cache_norm(text):
+    """Chuan hoa khac biet phan doan de tim ban dich GAN KHOP.
+
+    Chi chuan hoa hinh thuc phan doan: Unicode/ligature, gach noi cuoi
+    dong, khoang trang, khoang trang quanh dau cau/gach cheo, dau cau
+    cong va placeholder. Khong bo so, don vi, phu dinh hay ten rieng.
+    Ban dich gan khop luon bi to vang o lop tren (quyet dinh user
+    17/12/2026), ke ca khi cac phan do khac nhau.
+    """
+    t = unicodedata.normalize("NFC", str(text or ""))
+    for a, b in (("ﬁ", "fi"), ("ﬂ", "fl"), ("ﬀ", "ff"), ("ﬃ", "ffi"),
+                 ("ﬄ", "ffl"), ("­", ""), ("‐", "-"), ("‑", "-"),
+                 ("‒", "-"), ("–", "-"), ("—", "-"), ("‘", "'"),
+                 ("’", "'"), ("“", '"'), ("”", '"')):
+        t = t.replace(a, b)
+    t = _NEAR_PLACEHOLDER_RE.sub(
+        lambda m: f"__{m.group(1).upper()}{int(m.group(2))}__", t)
+    # Tu bi cat bang gach noi o cuoi dong / sau khoang trang phan doan.
+    t = re.sub(r"(?<=[A-Za-zÀ-ỹ])-\s+(?=[a-zà-ỹ])", "", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    t = re.sub(r"\s+([,.;:!?%\)\]])", r"\1", t)
+    t = re.sub(r"([\(\[])\s+", r"\1", t)
+    t = re.sub(r"\s*/\s*", "/", t)
+    t = re.sub(r"\s*-\s*", "-", t)
+    # Khoang trang quanh chu Hy Lap / dau phay tren / chi so duoi mot ky tu
+    # la khac biet phan doan cua sach y khoa ("beta -sheet", "NFk B",
+    # "V lambda genes", "C 1", "3 '-UT"), khong phai noi dung khac.
+    t = re.sub(r"\s*([′])\s*", r"\1", t)
+    t = re.sub(r"(?<=[α-ωΑ-Ω])\s+", "", t)
+    t = re.sub(r"\s+(?=[α-ωΑ-Ω])", "", t)
+    for _ in range(3):
+        t = re.sub(
+            r"(?<=[A-Za-z0-9α-ωΑ-Ω])\s+(?=[A-Za-z0-9](?:\s|[.,;:!?\)\]]|$))",
+            "", t)
+    return t
+
+
+def _near_edit_distance(a, b, limit=_NEAR_CACHE_MAX_EDIT):
+    """Levenshtein co tran ``limit`` (band DP), tra limit+1 neu vuot."""
+    if a == b:
+        return 0
+    la, lb = len(a), len(b)
+    if abs(la - lb) > limit:
+        return limit + 1
+    # Cat tien to/hau to chung: phan con lai cua doan dai thuong rat ngan.
+    start = 0
+    while start < la and start < lb and a[start] == b[start]:
+        start += 1
+    enda, endb = la, lb
+    while enda > start and endb > start and a[enda - 1] == b[endb - 1]:
+        enda -= 1
+        endb -= 1
+    a, b = a[start:enda], b[start:endb]
+    la, lb = len(a), len(b)
+    if not la:
+        return lb if lb <= limit else limit + 1
+    if not lb:
+        return la if la <= limit else limit + 1
+    if abs(la - lb) > limit:
+        return limit + 1
+    inf = limit + 1
+    prev = [inf] * (lb + 1)
+    for j in range(min(lb, limit) + 1):
+        prev[j] = j
+    for i in range(1, la + 1):
+        cur = [inf] * (lb + 1)
+        if i <= limit:
+            cur[0] = i
+        lo = max(1, i - limit)
+        hi = min(lb, i + limit)
+        row_min = inf
+        ai = a[i - 1]
+        for j in range(lo, hi + 1):
+            cur[j] = min(
+                prev[j] + 1,
+                cur[j - 1] + 1,
+                prev[j - 1] + (ai != b[j - 1]),
+            )
+            if cur[j] < row_min:
+                row_min = cur[j]
+        if row_min > limit and i > limit:
+            return inf
+        prev = cur
+    return prev[lb] if prev[lb] <= limit else inf
+
+
 class TranslationMemory:
     """Cache dich trong SQLite: doan nao dich roi thi khong gui lai
     (tiet kiem thoi gian, tranh bi chan, dam bao nhat quan)."""
@@ -606,6 +697,8 @@ class TranslationMemory:
         self.db_path = db_path or config.CACHE_DB
         self._lock = _threading_mod.RLock()
         self.conn = None
+        self._near_index = {}
+        self._near_index_stamp = None
         self._init()
 
     def _init(self):
@@ -646,6 +739,8 @@ class TranslationMemory:
         duoc; dung lai sau do -> tu mo lai."""
         with self._lock:
             conn, self.conn = self.conn, None
+            self._near_index = {}
+            self._near_index_stamp = None
             if conn is not None:
                 try:
                     conn.commit()
@@ -712,6 +807,7 @@ class TranslationMemory:
                     ),
                 )
                 conn.commit()
+                self._near_index_stamp = None
         except Exception as _sd_e:
             _sd_note("translator.put", _sd_e)
 
@@ -726,6 +822,110 @@ class TranslationMemory:
             return [r[0] for r in rows if r and r[0]]
         except Exception:
             return []
+
+    def _near_stamp(self, conn):
+        try:
+            data_version = conn.execute("PRAGMA data_version").fetchone()[0]
+        except Exception:
+            data_version = None
+        return (self.db_path, data_version, conn.total_changes)
+
+    @staticmethod
+    def _near_anchors(norm):
+        if len(norm) < 48:
+            return (norm,) if norm else ()
+        mid = max(0, len(norm) // 2 - 24)
+        return (norm[:48], norm[mid:mid + 48], norm[-48:])
+
+    def _near_rows(self, dst):
+        """Chi muc ung vien gan khop cho 1 ngon ngu dich, dung lai trong phien.
+
+        Chi nap doan dai; khoa cau hinh (chuyen nganh/tu dien/co y khoa/
+        provider) duoc kiem bang hash cua tung dong khi chon ung vien, nen
+        khong lay ban dich cua cau hinh khac. Chi muc tu dung lai khi DB
+        doi (data_version/total_changes/duong dan).
+        """
+        with self._lock:
+            conn = self._ensure()
+            stamp = self._near_stamp(conn)
+            cached = self._near_index.get(dst)
+            if cached is not None and self._near_index_stamp == stamp:
+                return cached
+            rows = conn.execute(
+                "SELECT h, src, orig, trans, ts FROM tm "
+                "WHERE dst=? AND length(orig)>=80",
+                (dst,),
+            ).fetchall()
+            by_norm = {}
+            by_anchor = {}
+            kept = []
+            for h, src, orig, trans, ts in rows:
+                if not orig or not str(trans or "").strip():
+                    continue
+                if str(trans).strip() == str(orig).strip():
+                    continue
+                norm = _near_cache_norm(orig)
+                if len(norm) < _NEAR_CACHE_MIN_CHARS:
+                    continue
+                row = (h, src, orig, trans, float(ts or 0), norm)
+                kept.append(row)
+                by_norm.setdefault(norm, []).append(row)
+                for anchor in self._near_anchors(norm):
+                    by_anchor.setdefault(anchor, []).append(row)
+            cached = (kept, by_norm, by_anchor)
+            self._near_index = {dst: cached}
+            self._near_index_stamp = stamp
+            return cached
+
+    def near_get(self, text, dst, specialty="general", glossary=None,
+                 medical_glossary=False, provider=None):
+        """Ban dich gan khop nhat cho doan dai lech phan doan 1-2 ky tu.
+
+        Tra (trans, distance, orig, ambiguous) hoac None. Chuan hoa phan
+        doan bang nhau = distance 0. Khong tu choi vi so/lieu/don vi/phu
+        dinh/ten thuoc khac nhau: user 17/12/2026 chot dung ban gan khop
+        va TO VANG de soat. Nhieu ung vien ngang nhau thi chon gan nhat
+        theo (distance, lech do dai, moi nhat) va bao ambiguous=True de
+        lop tren van to vang/dem, khong giu ca doan tieng Anh.
+        """
+        norm = _near_cache_norm(text)
+        if len(norm) < _NEAR_CACHE_MIN_CHARS:
+            return None
+        try:
+            _rows, by_norm, by_anchor = self._near_rows(dst)
+        except Exception as _sd_e:  # noqa: BLE001 - gan khop loi -> duong cu
+            _sd_note("translator.near_get", _sd_e)
+            return None
+        candidates = {}
+        for row in by_norm.get(norm, ()):
+            candidates[row[0]] = row
+        for anchor in self._near_anchors(norm):
+            for row in by_anchor.get(anchor, ()):
+                if abs(len(row[5]) - len(norm)) <= _NEAR_CACHE_MAX_EDIT:
+                    candidates[row[0]] = row
+        scored = []
+        for h, src, orig, trans, ts, cand_norm in candidates.values():
+            # Dung cau hinh dich hien tai: hash dong phai khop hash tinh lai
+            # tu orig + src da luu + specialty/glossary/mg/provider hien tai.
+            if h != _hash(orig, src, dst, specialty, glossary,
+                          medical_glossary, provider):
+                continue
+            distance = _near_edit_distance(norm, cand_norm)
+            if distance > _NEAR_CACHE_MAX_EDIT:
+                continue
+            if distance == 0 and orig == text:
+                continue  # trung het la viec cua tra cache thuong
+            scored.append((distance, abs(len(cand_norm) - len(norm)), -ts, h,
+                           trans, orig))
+        if not scored:
+            return None
+        scored.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+        best = scored[0]
+        ambiguous = any(
+            s[0] == best[0] and s[1] == best[1] and s[4] != best[4]
+            for s in scored[1:]
+        )
+        return best[4], best[0], best[5], ambiguous
 
     # -- AUDIT 1.6.8.4: ctx/flag ben qua tat/mo app -------------------------
     @staticmethod
@@ -2105,6 +2305,9 @@ class Translator:
         self.should_stop = None  # GUI gan: lambda -> True khi user bam Dung
         self._upgrade_thread = None
         self.stats = {"cache_hit": 0, "translated": 0, "fallback": 0, "offline": 0, "offline_engines": {}, "errors": []}
+        self.review_count = 0
+        self.near_cache_count = 0
+        self.review_flags = []
         self.last_provider = None
         self._offline_hint = None
         # FIXC5 §18-L5a: translate_raw vua tra ban dich offline THO
@@ -2149,6 +2352,15 @@ class Translator:
         # (chunk, src, dst). Batcher song theo Translator (= 1 tai lieu / 1
         # phien), giong VI: 3 lo hong lien tiep -> ngung gop lo.
         self._google_prefetch = {}
+        # S2-b/S1-full (1.6.8.5): cua so doan THIEU (miss-window) dung chung
+        # xuyen trang/hinh/muc luc. Chi chua doan needed_segments() xac nhan
+        # chua co ban dich (cache khong bao gio vao cua so); flush = 1 lan
+        # prefetch_google cho ca cua so (lo day), consume = flush + dich tung
+        # doan qua translate_paragraph de ban dich vao TM/flag-memo BEN tren o.
+        self._miss_window = []  # [(para, src, dst, glossary_key, specialty)]
+        self._miss_window_glossaries = {}
+        self.miss_window_stats = {"queued": 0, "flushes": 0, "flushed_paras": 0,
+                                  "consumed": 0}
         # FIXT addendum B: doan bi KIEM TRA loai (E-NUM-01/E-PLACE-01) trong dot nay ->
         # khong gui lai Google y het (cung ban goc -> cung ket qua, chi them CAPTCHA).
         self._reject_memo = {}
@@ -4077,6 +4289,143 @@ class Translator:
         return detected or "auto"
 
     # -- dich co bao ve chuyen nganh ------------------------------------
+    def _needed_items(self, paras, src, dst, glossary=None, specialty="general"):
+        """S2-b/S1-full: LIET KE CHUNG duy nhat cac doan THUC SU can gui Google.
+
+        Dung chung cho: prefetch_google (pha ghi), cua so miss xuyen
+        trang/hinh/muc luc, va phat hien doan phu trong pha dich (S1).
+        Mot doan chi vao danh sach khi TAT CA dung: chua co trong TM (bat ky
+        khoa src kha thi), chua co ban gan co dung lai duoc, chua co ban ngu
+        canh, khong phai tieu de/nhan tu dien, sau bao ve van con chu de
+        dich, vua 1 chunk Google, chua nam trong lo lay truoc. Doan da cache
+        KHONG BAO GIO nam trong danh sach -> khong bao gio bi gui lai.
+        Tra [(para_chuan_hoa, text_da_bao_ve, src_da_chot)] duy nhat theo
+        (text, src, dst), giu thu tu xuat hien dau tien."""
+        s = self.settings
+        _mg = s.get("medical_glossary", False)
+        _provider = self._primary_provider()
+        items = []
+        seen = set()
+        for para in paras or []:
+            if not para or not str(para).strip():
+                continue
+            para = normalise_number_abbreviation(para)
+            _psrc = self._resolve_src(para, src, dst)
+            try:
+                if self._tm_lookup_any(para, _psrc, dst, specialty, glossary, _mg, _provider):
+                    continue
+                if self._flag_memo_has(para, _psrc, dst, specialty, glossary, _mg, _provider):
+                    continue
+                if self._ctx_lookup(para, dst, self._ctx_cfg(specialty, glossary, _mg, _provider), src=_psrc) is not None:
+                    continue
+                if self._near_cache_candidate(para, dst, specialty, glossary, _mg, _provider) is not None:
+                    continue  # da co ban gan khop: dung + vang, khong gui Google lai
+                if self._heading_gloss(para, _psrc, dst) is not None or self._label_gloss(para, _psrc, dst) is not None:
+                    continue
+                text = self._protect_para(para, glossary, specialty, _psrc)[0]
+            except Exception:  # noqa: BLE001 - liet ke khong bao gio lam hong trang
+                continue
+            if not text.strip() or _nothing_to_translate(text):
+                continue
+            _src = self._resolve_src(text, _psrc, dst)
+            chunks = _split_google_chunks(text)
+            if len(chunks) != 1:
+                continue
+            key = (chunks[0], _src, dst)
+            if key in self._google_prefetch or key in seen:
+                continue
+            seen.add(key)
+            items.append((para, chunks[0], _src))
+        return items
+
+    def needed_segments(self, paras, src, dst, glossary=None, specialty="general"):
+        """Danh sach doan (para) thuc su thieu ban dich - xem _needed_items.
+        Day la tap 'can gui' de so sanh bang nhau voi tap da gui khi kiem."""
+        return [p for p, _t, _s in self._needed_items(paras, src, dst, glossary, specialty)]
+
+    # -- S2-b: cua so doan thieu xuyen trang/hinh/muc luc ------------------
+    _MISS_WINDOW_FLUSH_CHARS = 3700  # ~1 lo day (1.6.8.4: ~3.700 ky tu/luot)
+
+    def _window_key(self, para, src, dst, specialty):
+        return (para, src, dst, specialty)
+
+    def window_queue(self, paras, src, dst, glossary=None, specialty="general",
+                     flush_chars=None):
+        """Gom doan THIEU vao cua so chung; du ~1 lo day thi flush ngay.
+
+        Chi doan needed_segments() xac nhan thieu moi vao cua so (doan cache
+        khong vao, khong gui lai). Tra so doan moi duoc gom. Flush chi lay
+        truoc (prefetch) - dung khi sap tieu thu ngay (pha ghi); pha dich
+        dung window_consume() de ban dich ben tren o."""
+        if self._tl_depth("_cache_only_depth"):
+            return 0  # xuat phan da dich: khong gui Google, khong gom
+        need = self.needed_segments(paras, src, dst, glossary, specialty)
+        if not need:
+            return 0
+        have = {self._window_key(p, s, d, sp) for p, s, d, _g, sp in self._miss_window}
+        gkey = id(glossary) if glossary else 0
+        if glossary:
+            self._miss_window_glossaries[gkey] = dict(glossary)
+        added = 0
+        for p in need:
+            k = self._window_key(p, src, dst, specialty)
+            if k in have:
+                continue
+            have.add(k)
+            self._miss_window.append((p, src, dst, gkey, specialty))
+            added += 1
+        self.miss_window_stats["queued"] += added
+        limit = flush_chars or self._MISS_WINDOW_FLUSH_CHARS
+        if sum(len(p) for p, _s, _d, _g, _sp in self._miss_window) >= limit:
+            self.window_flush()
+        return added
+
+    def window_flush(self):
+        """Gui CA cua so trong it lo day nhat (1 lan prefetch_google cho moi
+        nhom src/dst/specialty/tu dien). prefetch tu liet ke lai nen doan vua
+        co ban dich trong luc cho se bi bo - khong gui thua. Tra so doan lay
+        duoc."""
+        if not self._miss_window or self._tl_depth("_cache_only_depth"):
+            return 0  # xuat phan da dich: giu cua so, khong gui gi
+        win, self._miss_window = self._miss_window, []
+        groups = {}
+        for p, s, d, g, sp in win:
+            groups.setdefault((s, d, g, sp), []).append(p)
+        got = 0
+        for (s, d, g, sp), paras in groups.items():
+            gl = self._miss_window_glossaries.get(g) if g else None
+            try:
+                got += int(self.prefetch_google(paras, s, d, gl, sp) or 0)
+            except Exception:  # noqa: BLE001 - lay truoc loi -> duong tung doan
+                pass
+        self.miss_window_stats["flushes"] += 1
+        self.miss_window_stats["flushed_paras"] += len(win)
+        return got
+
+    def window_consume(self):
+        """S1-full: tieu thu cua so vao cache BEN (TM / flag-memo tren o).
+
+        Flush theo lo day truoc, roi dich tung doan qua translate_paragraph
+        (hit lo lay truoc, kiem tra day du, luu TM hoac flag-memo ben).
+        Pha ghi sau do chi hit cache: 0 luot Google cho cac doan nay, ke ca
+        sau dong/mo app, doi dinh dang, xuat phan da dich. Doan loi dich:
+        giu trong cua so? Khong - bo qua (duong ghi se thu lai + vang nhu
+        cu), khong lam hong dot dich. Tra so doan da tieu thu."""
+        if not self._miss_window:
+            return 0
+        win = list(self._miss_window)
+        self.window_flush()  # xoa cua so + lay truoc theo lo
+        done = 0
+        for p, s, d, g, sp in win:
+            gl = self._miss_window_glossaries.get(g) if g else None
+            try:
+                self.translate_paragraph(p, s, d, gl, sp)
+                done += 1
+            except Exception:  # noqa: BLE001 - doan phu loi khong hong dot
+                pass
+        self.miss_window_stats["consumed"] += done
+        return done
+
     def prefetch_google(self, paras, src, dst, glossary=None, specialty="general"):
         """fix45 - port VI-Translate translate_many (pdf2zh/translator.py):
         gui CA TRANG len Google trong it request nhat (gop dong bang dong
@@ -4114,39 +4463,11 @@ class Translator:
         if self.browser_block.is_blocked("google") and self._use_browser():
             self.last_prefetch_stopped = True
             return 0
-        _mg = s.get("medical_glossary", False)
-        _provider = self._primary_provider()
+        # S2-b/S1-full: tap gui = dung tap liet ke chung _needed_items
+        # (doan cache/flag/ngu canh/tu dien khong bao gio bi gui lai).
         groups = {}
-        for para in paras:
-            if not para or not para.strip():
-                continue
-            # Cung khoa voi translate_paragraph (VI translate_many: keys =
-            # normalise_number_abbreviation(text)).
-            para = normalise_number_abbreviation(para)
-            _psrc = self._resolve_src(para, src, dst)  # AUDIT 1.6.8.4: khoa da chot, cung khoa voi translate_paragraph
-            try:
-                if self._tm_lookup_any(para, _psrc, dst, specialty, glossary, _mg, _provider):
-                    continue  # AUDIT 1.6.8.4: da co ban dich (bat ky khoa src kha thi nao)
-                if self._flag_memo_has(para, _psrc, dst, specialty, glossary, _mg, _provider):
-                    continue  # PREP-8 lean 1: da co ban (co co) trong phien -> khong gui lai
-                if self._ctx_lookup(para, dst, self._ctx_cfg(specialty, glossary, _mg, _provider), src=_psrc) is not None:
-                    continue  # FIXEYE-4 RC2: da co ban luot 1 (du ngu canh) -> khong gui lai
-                if self._heading_gloss(para, _psrc, dst) is not None or self._label_gloss(para, _psrc, dst) is not None:
-                    continue  # FIXEYE-3/4: tieu de / nhan theo tu dien - khong gui Google
-                text = self._protect_para(para, glossary, specialty, _psrc)[0]
-            except Exception:  # noqa: BLE001 - lay truoc khong bao gio lam hong trang
-                continue
-            if not text.strip():
-                continue
-            if _nothing_to_translate(text):
-                continue  # 1.6.8.2 D12: doan chi con placeholder/so/dau cau -> KHONG gui Google (ca trong lo gop)
-            _src = self._resolve_src(text, _psrc, dst)  # FIXT-4: cung khoa voi translate_raw
-            chunks = _split_google_chunks(text)
-            if len(chunks) != 1:
-                continue
-            if (chunks[0], _src, dst) in self._google_prefetch:
-                continue
-            groups.setdefault(_src, []).append(chunks[0])
+        for _para, _chunk, _src in self._needed_items(paras, src, dst, glossary, specialty):
+            groups.setdefault(_src, []).append(_chunk)
         if not groups:
             return 0
         got, stopped = self._prefetch_groups(groups, dst)
@@ -4520,6 +4841,43 @@ class Translator:
             pass
         return None
 
+    def _near_cache_candidate(self, para, dst, specialty, glossary, mg, provider):
+        """Ung vien gan khop (khong danh dau) de liet ke/dich dung chung."""
+        try:
+            return self.tm.near_get(para, dst, specialty, glossary, mg, provider)
+        except Exception as _sd_e:  # noqa: BLE001 - loi gan khop -> duong cu
+            _sd_note("translator._near_cache_candidate", _sd_e)
+            return None
+
+    def _mark_near_cache(self, distance, ambiguous, provider):
+        """Dung ban dich gan khop + TO VANG/dem/ghi ly do (user 17/12/2026).
+
+        Khong tu choi vi so/lieu/don vi/phu dinh/ten thuoc lech; vang la
+        de user soat dung cho do. Khong luu ban gan khop thanh khoa trung
+        het, nen lan sau van vang thay vi im lang thanh ban sach.
+        """
+        why = (f"bản dịch gần khớp lệch {distance} ký tự do phân đoạn khác"
+               + ("; có nhiều ứng viên ngang nhau, đã chọn gần nhất" if ambiguous else ""))
+        self.last_needs_review = True
+        self.review_count = getattr(self, "review_count", 0) + 1
+        self.near_cache_count = getattr(self, "near_cache_count", 0) + 1
+        self.stats["near_cache_hit"] = self.stats.get("near_cache_hit", 0) + 1
+        if ambiguous:
+            self.stats["near_cache_ambiguous"] = (
+                self.stats.get("near_cache_ambiguous", 0) + 1)
+        flags = getattr(self, "review_flags", None)
+        if flags is None:
+            flags = self.review_flags = []
+        flags.append({"code": "E-TR-06", "mark": REVIEW_MARK,
+                      "provider": provider or "", "why": why})
+        del flags[:-200]
+        log_event(
+            "WARNING",
+            "E-TR-06",
+            f"Đã dùng bản dịch gần khớp và gắn cờ '{REVIEW_MARK}' để soát",
+            {"provider": provider or "", "why": why},
+        )
+
     def _label_gloss(self, para, src, dst):
         """FIXEYE-4 (G1 v2 that, Anh -> Viet): khoi CHI gom so La Ma / 1 chu cai (nhan hinh "(I)",
         "a" -> Google dich "(tôi)", "một") -> giu nguyen; nhan ngan trong medical.EN_VI_LABELS
@@ -4620,6 +4978,15 @@ class Translator:
         _fm = self._flag_memo_get(para, src, dst, specialty, glossary, _mg, _provider)
         if _fm is not None:
             return _fm
+        _near = self._near_cache_candidate(
+            para, dst, specialty, glossary, _mg, _provider)
+        if _near is not None:
+            _near_trans, _near_dist, _near_orig, _near_amb = _near
+            self.stats["cache_hit"] += 1
+            self._mark_near_cache(_near_dist, _near_amb, _provider)
+            if _provider == "argos" or self.settings.get("offline_only"):
+                self._mark_offline()
+            return _near_trans
         if self._tl_depth("_cache_only_depth"):
             # D1 (1.6.8.4): xuat phan da dich khi tam dung/bi chan - chi dung
             # ban dich da co, KHONG goi Google/Lens/offline. Doan chua co ban

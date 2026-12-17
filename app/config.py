@@ -16,7 +16,7 @@ import re
 import sys
 
 APP_NAME = "SachDich Pro"
-VERSION = "1.6.8.4"
+VERSION = "1.6.8.5"
 
 
 # ---------------------------------------------------------------- duong dan

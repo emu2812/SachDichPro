@@ -1502,6 +1502,11 @@ def _try_once(img, res, src, lang, settings, fetcher, picture, key):
         wait = _STATE["last"] + min_gap_s() - t_now
     if wait > 0:
         time.sleep(wait)
+        try:  # S10
+            from . import stage_timing as _st
+            _st.add("pace_wait", wait)
+        except Exception:
+            pass
     t0 = _now()
     ok, why = lens_allowed(settings)  # kiem lai NGAY truoc khi gui (doi sang (3) / Chi may -> khong gui)
     if not ok:
@@ -1519,7 +1524,9 @@ def _try_once(img, res, src, lang, settings, fetcher, picture, key):
                 _vb.record_request(0, kind="lens")
             except Exception:  # noqa: BLE001
                 pass
-        raw = (fetcher or fetch)(src, lang)
+        from . import stage_timing as _st
+        with _st.stage("lens"):
+            raw = (fetcher or fetch)(src, lang)
         if not isinstance(raw, dict):
             raise LensUnavailable("bad_reply", type(raw).__name__)
         if not picture and not res.get("_lens_layout") and not parse_lines(raw, src.size[0], src.size[1]) and (

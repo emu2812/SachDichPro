@@ -1575,6 +1575,10 @@ class App(_BASE_TK):
         self._auto_resume_attempts = 0
         self._auto_resume_action = None
         self._auto_resume_failures_before = 0
+        # Hen tu dich tiep khi cham ngan sach khoi luong (sua 16/12/2026:
+        # truoc day chi bao gio dich tiep roi dung cho bam tay qua ca gio do).
+        self._budget_sched = None
+        self._budget_sched_token = 0
         self._pending_layout_targets = None
         self._update_state = None
         self._update_downloading = False
@@ -10031,6 +10035,11 @@ class App(_BASE_TK):
         """Bat dau dot dich. resume=True chi dung khi user bam 'Da xac minh,
         dich tiep' o hop xac minh Google (giu co _verified_once de E27
         khong mo lai trinh duyet vo han)."""
+        try:  # S10: dem thoi gian theo giai doan tu dau dot
+            from . import stage_timing as _st10
+            _st10.reset()
+        except Exception:
+            pass
         # FIXC (G3c NEW-MAJOR-4): settings.json dang bi khoa -> chua biet user
         # chon che do gi -> KHONG dich (ke ca phim tat Ctrl+Enter): mo hop bao
         # + de user bam Thu lai truoc.
@@ -10302,6 +10311,7 @@ class App(_BASE_TK):
                 _vb_g.reset_session()
                 self._budget_gate = _vb_g.BudgetGate(self.settings)
                 self._budget_notice = None
+                self._budget_cancel_auto_resume()
             elif getattr(self, "_budget_gate", None) is None:
                 self._budget_gate = _vb_g.BudgetGate(self.settings)
         except Exception:  # noqa: BLE001 - ngan sach khong bao gio chan dot
@@ -10512,6 +10522,7 @@ class App(_BASE_TK):
             self._cancel_auto_resume()
         except Exception:  # noqa: BLE001
             pass
+        self._budget_cancel_auto_resume()
         for _attr in ("_pending_upgrade_after_id", "_offline_upgrade_after_id", "_image_upgrade_after_id"):
             _aid = getattr(self, _attr, None)
             if _aid is not None:
@@ -10626,6 +10637,120 @@ class App(_BASE_TK):
         except Exception:
             pass
 
+    # ------------------------------------------------ hen tu dich tiep ngan sach
+    def _budget_scheduler(self):
+        _sched = getattr(self, "_budget_sched", None)
+        if _sched is None:
+            from . import volume_budget as _vb_s
+
+            _sched = _vb_s.BudgetResumeScheduler()
+            self._budget_sched = _sched
+        return _sched
+
+    def _budget_arm_auto_resume(self, dec):
+        """Cham ngan sach -> hen TU dich tiep dung gio resume_at da bao.
+
+        Luong hen chi danh thuc luong chinh qua hang doi; quyet dinh day
+        (cap them phien, mo cong tam dung) lam tren luong chinh trong
+        _budget_auto_fire. Bam Tiep tuc som / Tam dung tay / Dung han deu
+        huy hen (token doi) nen khong cap phien hai lan.
+        """
+        try:
+            _sched = self._budget_scheduler()
+            _token = _sched.arm(dec["resume_at"], dec.get("kind"))
+            self._budget_sched_token = _token
+
+            def _waiter(_tok=_token):
+                while True:
+                    if getattr(self, "_budget_sched_token", None) != _tok:
+                        return
+                    if self.job_stop.is_set():
+                        return
+                    _left = _sched.seconds_left(time.time())
+                    if _left is None:
+                        return
+                    if _left <= 0:
+                        self.job_queue.put(("budget_auto_resume", _tok))
+                        return
+                    time.sleep(min(30.0, max(0.2, _left)))
+
+            threading.Thread(target=_waiter, daemon=True,
+                             name="budget-auto-resume").start()
+        except Exception:  # noqa: BLE001 - hen loi khong hong dot, van bam tay duoc
+            pass
+
+    def _budget_cancel_auto_resume(self):
+        try:
+            self._budget_sched_token = self._budget_scheduler().cancel()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _budget_auto_fire(self, token):
+        """Luồng chính, tới giờ nghỉ ngân sách: tự dịch tiếp đúng chỗ.
+
+        Đang xuất phần đã dịch / hộp xác minh đang mở -> hoãn 60 s rồi xét
+        lại, không nuốt mất hẹn. Đợt đã dừng hoặc đã bấm Tiếp tục sớm thì
+        hẹn tự hết nghĩa (scheduler.poll tự huỷ).
+        """
+        if getattr(self, "_budget_sched_token", None) != token:
+            return
+        _gate = getattr(self, "_budget_gate", None)
+        _sched = self._budget_scheduler()
+        _verify_open = False
+        try:
+            _verify_open = bool(self._verify_dialog_open())
+        except Exception:  # noqa: BLE001 - dialog da huy con tham chieu
+            _verify_open = False
+        if getattr(self, "_partial_exporting", False) or _verify_open:
+            _kind = _sched.kind
+            _tok = _sched.arm(time.time() + 60.0, _kind)
+            self._budget_sched_token = _tok
+
+            def _retry(_t=_tok):
+                time.sleep(60.0)
+                if getattr(self, "_budget_sched_token", None) == _t:
+                    self.job_queue.put(("budget_auto_resume", _t))
+
+            threading.Thread(target=_retry, daemon=True,
+                             name="budget-auto-resume-retry").start()
+            return
+        if not (self.job_thread and self.job_thread.is_alive()):
+            # Luong dot da chet: khong nuot hen im lang (kiem toan dem
+            # 16/12) - huy hen va bao ro, cong van cho bam tay.
+            self._budget_cancel_auto_resume()
+            try:
+                self.log("⏸ " + self.t("log_budget_auto_cancelled"))
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        _fire = _sched.poll(
+            time.time(),
+            waiting=bool(_gate is not None and _gate.waiting),
+            paused=self._user_pause.is_set(),
+            stopped=self.job_stop.is_set())
+        self._budget_sched_token = _sched._token
+        if not _fire:
+            return
+        _gate.auto_continue()
+        self._budget_notice = None
+        self._user_pause.clear()
+        self._hide_pause_card()
+        _done, _total = self._paused_at or (0, 0)
+        _msg = self.t("status_budget_auto_resume",
+                      done=_done, total=_total or "?")
+        self.set_status(_msg)
+        self.log("▶ " + self.t("log_budget_auto_resume",
+                               done=_done, total=_total or "?"))
+        self._paused_at = None
+        _f = getattr(self, "_active_file", None)
+        if _f in self.files and self.file_statuses.get(_f) == FILE_STATUS_PAUSED:
+            self.file_statuses[_f] = FILE_STATUS_TRANSLATING
+            _row = self._queue_rows.get(_f)
+            if _row is not None:
+                self._update_queue_row(_f, _row)
+        self._update_live_row()
+        self._refresh_start_button()
+
     def _budget_mid_check(self):
         """NB-4 (dem 14/12): cham ngan sach phien/ngay GIUA file (Office
         lon, trang PDF dai) -> dung em bang co che Tam dung san co ngay
@@ -10661,6 +10786,7 @@ class App(_BASE_TK):
             self._paused_at = getattr(self, "_job_done_total", None) or (0, 0)
             self._pause_idle_seen = False
             self._user_pause.set()
+            self._budget_arm_auto_resume(_dec)
         except Exception:  # noqa: BLE001 - ngan sach khong bao gio hong dot
             pass
 
@@ -10712,6 +10838,16 @@ class App(_BASE_TK):
         """Nut Tam dung: dot dang chay HOAC dang ghi file (1.6.8.3 K1). Bao "Đang tạm dừng…" toi khi luong dung han
         (paused_idle) roi moi "Đã tạm dừng — trang x/y. Đã lưu tiến độ." (truoc: bao 'da tam dung' ngay luc bam)."""
         if self._user_pause.is_set():
+            # Dang cho ngan sach ma user bam Tam dung = giu tay: huy hen tu
+            # dich tiep, chi dich lai khi user bam Tiep tuc.
+            _sched = getattr(self, "_budget_sched", None)
+            if _sched is not None and _sched.armed:
+                self._budget_cancel_auto_resume()
+                self._budget_notice = None
+                self.log("⏸ " + self.t("log_budget_auto_cancelled"))
+                self._show_paused_status()
+                self._refresh_start_button()
+                return True
             return False
         _lt = getattr(self, "_layout_thread", None)
         if not (self.job_thread and self.job_thread.is_alive()):
@@ -11137,6 +11273,8 @@ class App(_BASE_TK):
             done, total = self._paused_at or (0, 0)
             # 1.6.8.4 ngan sach: bam Tiep tuc qua diem dung ngan sach ->
             # cap them mot phien nua, khong bao gio khoa cung user.
+            # Bam som thi huy hen tu dich tiep, khong cap phien hai lan.
+            self._budget_cancel_auto_resume()
             try:
                 _gate = getattr(self, "_budget_gate", None)
                 if _gate is not None:
@@ -12497,6 +12635,8 @@ class App(_BASE_TK):
                         # trang dang do vua xong truoc khi dung -> cap nhat moc
                         self._paused_at = (done, total)
                         self._show_paused_status()
+                elif kind == "budget_auto_resume":
+                    self._budget_auto_fire(payload)
                 elif kind == "slow_rest":
                     _done, _total, _when = payload
                     _msg = self.t("status_slow_pace_rest", done=_done,
@@ -13001,6 +13141,11 @@ class App(_BASE_TK):
                     self._hide_browser_wait_notice()
                     # 1.6.8.3 (user 11:15): tom tat dot CHI khi co file con phan chua dich / loi (moi file xong -> thong
                     # bao xong da noi ten + dang + thu muc; "Hoàn thành 1/1 · 0 · 0" la thua).
+                    try:  # S10: mot dong thoi gian theo giai doan cuoi dot
+                        from . import stage_timing as _st10
+                        self.log(_st10.format_line())
+                    except Exception:
+                        pass
                     _bsum = self.t("batch_summary", x=_done_n, t=len(self.files), p=_part_n, e=_err_n) \
                         if (_part_n or _err_n) else ""
                     if _will_export or _hard:
@@ -13339,6 +13484,15 @@ class App(_BASE_TK):
                                                               "translating")))
                         self.job_queue.put(("page", None))
                         self._slow_pace_after_page(done, total_pages)
+                    # S1-full: tieu thu phan cua so doan phu con lai cua file
+                    # vao TM ben truoc khi sang pha ghi (pha ghi 0 luot goi).
+                    try:
+                        if not self.job_stop.is_set():
+                            _wc = getattr(self.translator, "window_consume", None)
+                            if callable(_wc):
+                                _wc()
+                    except Exception:  # noqa: BLE001
+                        pass
                     # Xong 1 file PDF: chot trang thai tong hop cua no.
                     self.job_queue.put(("file_status", (f, self._file_status_for(f))))
                 elif kind == "office":
@@ -13527,7 +13681,44 @@ class App(_BASE_TK):
             except Exception:  # noqa: BLE001 - lay truoc chi la toi uu
                 pass
             self._translate_page_data(page, opts)
+            if page.get("no_ocr"):
+                self._discover_aux(path, pg, opts)
         self.pages.append(page)
+
+    def _discover_aux(self, path, pg, opts):
+        """S1-full: phat hien doan phu (chu trong hinh + muc luc) NGAY trong
+        pha dich, cung ham liet ke voi pha ghi (pdf_translate.enumerate_*),
+        gom vao cua so miss chung; du ~1 lo day thi tieu thu vao TM ben.
+        Pha ghi sau do chi hit cache (0 luot Google/Lens cho cac doan nay).
+        Chi trang co lop chu (trang scan khong ve lai hinh rieng). Loi bat
+        ky -> bo qua, pha ghi lam nhu cu. Khong chay khi user da bam Dung."""
+        try:
+            if self.job_stop.is_set() or not opts.get("picture_text_redraw", True):
+                return
+            tr = self.translator
+            wq = getattr(tr, "window_queue", None)
+            if not callable(wq):
+                return
+            from .pdf_translate import enumerate_pdf_picture_lines, enumerate_toc_titles
+
+            lines = enumerate_pdf_picture_lines(path, pg, opts)
+            toc_done = getattr(self, "_aux_toc_done", None)
+            if toc_done is None:
+                toc_done = self._aux_toc_done = set()
+            if path not in toc_done:
+                toc_done.add(path)
+                lines = lines + enumerate_toc_titles(path, opts)
+            if lines:
+                wq(lines, opts["src_lang"], opts["dst_lang"],
+                   dict(opts.get("glossary", {})), opts["specialty"],
+                   flush_chars=10 ** 9)  # khong tu flush: tieu thu ben o duoi
+            win = getattr(tr, "_miss_window", None) or []
+            if sum(len(p) for p, *_r in win) >= 3700:
+                wc = getattr(tr, "window_consume", None)
+                if callable(wc):
+                    wc()
+        except Exception:  # noqa: BLE001 - phat hien chi la toi uu
+            pass
 
     def _office_report_text(self, rep):
         """FIXB (G3b MAJOR-7): tom tat file Office theo NGON NGU GIAO DIEN (truoc day
@@ -15892,6 +16083,7 @@ class App(_BASE_TK):
                     self._paused_at = (done, total)
                     self._pause_idle_seen = False
                     self._user_pause.set()
+                    self._budget_arm_auto_resume(_dec)
                     return
         except Exception:  # noqa: BLE001 - ngan sach khong bao gio hong dot
             pass
