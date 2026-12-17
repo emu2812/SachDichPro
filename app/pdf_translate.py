@@ -3276,7 +3276,7 @@ def _translate_one(translator, text, src, dst, glossary, specialty, report=None,
     # FIXP (luat user 21:54): chot giu-goc dung lai trang nhieu lan -> dung lai DUNG ban dich
     # da co cua doan (ket qua + co offline/kiem tra/so lech), KHONG goi bo dich lan nua.
     _rt = getattr(_DNH_TL, "rt", None)
-    _key = (text, src, dst, specialty)
+    _key = (text, src, dst, specialty, str(where or ""))
     _hit = _rt["memo"].get(_key) if _rt is not None else None
     _flags = None
     try:
@@ -3288,10 +3288,21 @@ def _translate_one(translator, text, src, dst, glossary, specialty, report=None,
             if _rt is not None and _rt.get("retry"):
                 _rt["miss"] = _rt.get("miss", 0) + 1
             try:
-                if hasattr(translator, "translate_paragraph"):
-                    out = translator.translate_paragraph(text, src, dst, glossary, specialty)
-                else:
-                    out = translator.translate_text(text, src, dst, glossary, specialty)
+                _pgm = re.match(r"Trang (\d+):\s*(.*)", str(where or ""))
+                _seg_ctx = translator.segment_context(
+                    int(_pgm.group(1)) if _pgm else None,
+                    _pgm.group(2) if _pgm else None) \
+                    if hasattr(translator, "segment_context") else None
+                if _seg_ctx is not None:
+                    _seg_ctx.__enter__()
+                try:
+                    if hasattr(translator, "translate_paragraph"):
+                        out = translator.translate_paragraph(text, src, dst, glossary, specialty)
+                    else:
+                        out = translator.translate_text(text, src, dst, glossary, specialty)
+                finally:
+                    if _seg_ctx is not None:
+                        _seg_ctx.__exit__(None, None, None)
             except Exception as _e:
                 if _rt is not None:
                     _rt["memo"][_key] = ("exc", _e, None)
@@ -3311,8 +3322,16 @@ def _translate_one(translator, text, src, dst, glossary, specialty, report=None,
         if _sp is None:
             _raise_kept(e, report, where)
         out, _flags = _sp, (False, 0, False, None, False, 0)
+    _ue = bool(getattr(translator, "last_user_edit", False))
+    if _ue:
+        _flags = (False, 0, False, None, False, 0)  # sua tay = het vang, khong co phu
+        if report is not None:
+            # GATE 17/12: ban sua tay thang cong so lieu DNH (lech so chi
+            # nhac, khong chan/giữ goc ban sua cua user).
+            report.setdefault("_user_edit_texts", set()).add(
+                " ".join(str(text or "").split()))
     _term_bad = bool(_flags and len(_flags) > 4 and _flags[4])
-    if report is not None and out and (_term_bad or _lone_short(translator, text, src, dst)):
+    if report is not None and not _ue and out and (_term_bad or _lone_short(translator, text, src, dst)):
         # FIXEYE-3 (G2 v2 that: "5. DỰ PHÒNG" -> "5. BACKUP", "Phân tử lượng" -> "Quantum fraction",
         # khong co co): cum tieng Viet NGAN dung 1 minh (tieu de / nhan / tieu de cot) khong co trong
         # tu dien tieu de -> Google dich thieu ngu canh -> TO VANG dung khoi do de xem lai.
@@ -3321,13 +3340,13 @@ def _translate_one(translator, text, src, dst, glossary, specialty, report=None,
         report.setdefault("_lone_txt", {})[" ".join(str(text).split())] = 1
         if where:
             report.setdefault("_flag_where", []).append((str(where), _why))
-    if report is not None and out and _num_words_differ(text, out, src, dst):
+    if report is not None and not _ue and out and _num_words_differ(text, out, src, dst):
         # FIXEYE-5 (nhom 1): so viet bang CHU lech ("thứ hai" -> "second", "cùng một loại" ->
         # "the same") - chu so van du -> doan DUOC DICH (khong giu goc) nhung TO VANG khoi "num".
         report["num_word_blocks"] = report.get("num_word_blocks", 0) + 1
         if where:
             report.setdefault("_flag_where", []).append((str(where), "num"))
-    if (report is not None and out and isinstance(where, str) and where
+    if (report is not None and not _ue and out and isinstance(where, str) and where
             and getattr(_SIL_TL, "copy_chk", False)):
         # V168-NEXT-8 B2: tu GIU NGUYEN bi may dich lam mat 1-2 chu ('neuramini-dase' -> 'neuramin-dase') - truoc chi trang
         # scan co (NEXT-7 d). Trang PDF chu: to vang CA KHOI (ly do 'copy_lost'), khong sua chu.
@@ -3344,7 +3363,7 @@ def _translate_one(translator, text, src, dst, glossary, specialty, report=None,
                 report.setdefault("_copy_lost_words", {}).setdefault(str(where), []).extend(str(b) for a, b in _cd)
         except Exception as _e_cd:  # noqa: BLE001 - chi la co, khong chan ban dich
             _silent(report, "copy_lost_text", _e_cd)
-    if report is not None and out:
+    if report is not None and not _ue and out:
         # V1682 lane D (G-6): may dich LAP 1 cau (>=5 tu) ma ban goc khong lap -> TO VANG ca khoi 'dup' + Can soat
         # (khong sua chu; do tren 956 cap that: 0 bao nham).
         try:
@@ -4467,9 +4486,21 @@ def _plain_cache_fallback_ph(translator, plain, variant_groups, src, dst,
         for v in sorted({str(x) for x in variants if str(x).strip()},
                         key=len, reverse=True):
             # Bien the chi so: "1011" / "10 11" / "10^11" deu chap nhan.
-            pat = re.escape(v).replace(r"\ ", r"\s*")
+            # 1.6.8.6 C (do that Roitt trang 46): cong thuc "IL-1β" trong
+            # ban dich da luu viet "IL-1 β" / gach khac dang -> khop mem
+            # khoang trang/gach quanh dau phan cach va chu Hy Lap, van
+            # phai du moi ky tu cua bien the theo dung thu tu (khong doan
+            # chu, khong bo so/ky hieu).
+            pat = ""
+            for _ch in v:
+                if _ch in " \t-‐‑–—":
+                    pat += r"[\s\-‐‑–—]*"
+                elif "Ͱ" <= _ch <= "Ͽ":
+                    pat += r"\s*" + re.escape(_ch) + r"\s*"
+                else:
+                    pat += re.escape(_ch)
             m = re.search(pat, out)
-            if m:
+            if m and m.end() > m.start():
                 out = out[:m.start()] + ph + out[m.end():]
                 done = True
                 break
@@ -10008,6 +10039,17 @@ def _src_line_pt(b, img, sy, rules=None):
             # thap), chu Han 0.92 em (chu Han dung tren baseline)
             t = b.get("text") or ""
             r = 0.92 if _CJK_CHAR_RE.search(t) else (0.72 if _ASC_RE.search(t) else 0.53)
+            # 1.6.8.6 (do lai font doan 2 dong nhieu dau): dong chu thuong
+            # nhieu dau tieng Viet co muc cao hon han (dinh dau ~0.80 em +
+            # dau nang ~0.14 em) - dung ty le 0.53/0.72 cu uoc co chu to
+            # hon that ~1,3 lan. Chi ap khi dong co chu co dau va khong co
+            # chu hoa/chu cao (tranh doi cac dong thuong da dung).
+            import unicodedata as _ud
+
+            if (not _CJK_CHAR_RE.search(t) and not _ASC_RE.search(t)
+                    and any(ch.isalpha() and _ud.decomposition(ch) for ch in t)):
+                _top, _bot = _text_ink_extent(t)
+                r = max(r, _top + _bot)
             est = max(MIN_FONT_SIZE, min(28.0, ih * sy / r))
     if est is None:
         est = _scan_line_metrics(b.get("text"), box_pt)[0]
@@ -12907,8 +12949,51 @@ def _redraw_pdf_pictures(page, translator, opts, report, pno, state):
     done = state.setdefault("produced", {})  # md5 byte MOI -> info (hinh dung chung nhieu trang)
     n_new = 0
 
-    def _tl(t):
-        return _translate_one(translator, t, src, dst, gl, sp, report, ("pic", pno))
+    # 1.6.8.6 tich hop lane A: sua occurrence tung dong chu trong hinh
+    # PDF phai mang dung trang + ma doan nhu danh muc (pic<md5[:6]>-lNN;
+    # dai bia ghep khong co md5 tung dai -> pic-lNN), ban sua tay xoa
+    # vang nghi OCR cua dung dong (user_edit), va moi dong ghi vao
+    # report["pic_lines"] cho so pha ghi (persist_write_ledger).
+    def _pic_seg(dig6, idx):
+        if dig6:
+            return f"p{pno + 1:04d}-pic{dig6}-l{idx or 0:02d}"
+        return f"p{pno + 1:04d}-pic-l{idx or 0:02d}"
+
+    def _make_tl(dig6, capture):
+        def _tl(t, idx=None, line=None):
+            seg = _pic_seg(dig6, idx)
+            out = _translate_one(
+                translator, t, src, dst, gl, sp, report,
+                f"Trang {pno + 1}: {seg}")
+            _ue = bool(getattr(translator, "last_user_edit", False))
+            capture.append({
+                "page": pno + 1, "seg_id": seg, "bbox": None,
+                "orig": str(t or ""), "trans": str(out or ""),
+                "flags": ["edited"] if _ue else []})
+            if _ue:
+                return out, {"user_edit": True}
+            return out
+
+        return _tl
+
+    def _make_line_ctx(dig6):
+        def _line_ctx(idx, _line):
+            fn = getattr(translator, "segment_context", None)
+            return fn(pno + 1, _pic_seg(dig6, idx)) if fn else None
+
+        return _line_ctx
+
+    def _ledger_pic_lines(capture, kept=False):
+        if not capture:
+            return
+        rows = []
+        for _r in capture:
+            _row = dict(_r)
+            if kept and "edited" not in _row["flags"]:
+                _row["trans"] = _row["orig"]
+                _row["flags"] = list(_row["flags"]) + ["pic_kept"]
+            rows.append(_row)
+        report.setdefault("pic_lines", []).extend(rows)
 
     def _nr(_s, _t):
         return bool(getattr(translator, "last_needs_review", False) or getattr(translator, "last_was_offline", False))
@@ -12986,9 +13071,15 @@ def _redraw_pdf_pictures(page, translator, opts, report, pno, state):
                 _y += im.height
             _buf = io.BytesIO()
             _merged.save(_buf, "PNG")
-            _new, _res = PX.redraw(_buf.getvalue(), _tl, _nr, dst=dst, src=src, settings=opts, prefetch_lines=_pf_lines)
+            _cap = []
+            _new, _res = PX.redraw(
+                _buf.getvalue(), _make_tl("", _cap), _nr, dst=dst, src=src,
+                settings=opts, prefetch_lines=_pf_lines,
+                line_context=_make_line_ctx(""))
             if _new is None:
+                _ledger_pic_lines(_cap, kept=True)
                 continue
+            _ledger_pic_lines(_cap)
             _out = _PILImage.open(io.BytesIO(_new)).convert("RGB")
             if _out.size != _merged.size:
                 _out = _out.resize(_merged.size)
@@ -13034,18 +13125,34 @@ def _redraw_pdf_pictures(page, translator, opts, report, pno, state):
             continue
         dig = hashlib.md5(raw).hexdigest()
         if dig in done:  # hinh da ve lai o trang truoc -> KHONG dich lai; xref khac cung byte -> thay cung byte moi
-            new0, res = done[dig]
+            _done_v = done[dig]
+            new0, res = _done_v[0], _done_v[1]
+            _done_lines = _done_v[2] if len(_done_v) > 2 else []
             if new0 is not None and isinstance(res, dict):
                 try:
                     _pic_replace(page, xref, new0)
                     report["pictures_redrawn"] = int(report.get("pictures_redrawn", 0) or 0) + 1
+                    # So pha ghi: dong chu hinh dung chung van la doan cua
+                    # trang nay (ma doan doi theo trang, khong dich lai).
+                    _ledger_pic_lines([
+                        dict(_r, page=pno + 1,
+                             seg_id=_pic_seg(
+                                 dig[:6],
+                                 int(str(_r.get("seg_id") or "l0")
+                                     .rsplit("-l", 1)[-1] or 0)))
+                        for _r in _done_lines])
                 except Exception as e:  # noqa: BLE001
                     _silent(report, "pic_replace", e, pno)
                     continue
         else:
             _keep = _pic_keep_fn(words, m0, (int(info[2]), int(info[3])))
+            _cap = []
             try:
-                new, res = PX.redraw(raw, _tl, _nr, keep_line=_keep, dst=dst, src=src, settings=opts, prefetch_lines=_pf_lines)
+                new, res = PX.redraw(
+                    raw, _make_tl(dig[:6], _cap), _nr, keep_line=_keep,
+                    dst=dst, src=src, settings=opts,
+                    prefetch_lines=_pf_lines,
+                    line_context=_make_line_ctx(dig[:6]))
             except Exception as e:  # noqa: BLE001
                 if type(e).__name__ == "LensWaitStopped":
                     raise
@@ -13058,17 +13165,19 @@ def _redraw_pdf_pictures(page, translator, opts, report, pno, state):
                     _silent(report, "pic_replace", e, pno)
                     new, res = None, "khong_thay_duoc_hinh"
             if new is not None:
-                done[dig] = (new, res)  # byte GOC -> ket qua (hinh cung byte o trang sau: thay ngay, khong dich lai)
+                done[dig] = (new, res, list(_cap))  # byte GOC -> ket qua (hinh cung byte o trang sau: thay ngay, khong dich lai)
                 try:
-                    done[hashlib.md5(_pic_bytes(doc, xref) or b"").hexdigest()] = (None, res)  # xref da thay
+                    done[hashlib.md5(_pic_bytes(doc, xref) or b"").hexdigest()] = (None, res, [])  # xref da thay
                 except Exception:  # noqa: BLE001
                     pass
+                _ledger_pic_lines(_cap)
                 report["pictures_redrawn"] = int(report.get("pictures_redrawn", 0) or 0) + 1
                 report["pic_doubt_lines"] = int(report.get("pic_doubt_lines", 0) or 0) + len(res.get("yellow_boxes") or ())
                 n_new += 1
             elif res in ("khong_co_chu", "da_la_ngon_ngu_dich", "khong_doi"):
                 continue
             else:
+                _ledger_pic_lines(_cap, kept=True)
                 # PICON: moi truong hop khac (ke ca loi / bo dich loi) -> hinh giu nguyen + khung VANG + bao (khong im lang)
                 trs, raw_lines, failed = [], [], False
                 if str(res).startswith("loi:LensPictureFailed"):
@@ -13682,7 +13791,7 @@ _DNH_PIXEL_CODES = ("E-IMAGE-DAMAGED", "E-PROTECTED")
 
 
 
-def _dnh_number_errors(sp, dp, pno, plan, nc_text=None):
+def _dnh_number_errors(sp, dp, pno, plan, nc_text=None, user_edit_texts=None):
     """FIXS-6 (luat user 21:46-21:57 + 18:48): kiem tra SO THEO KHOI tren trang co lop chu vua
     viet - truoc day chi co canh bao cap trang "Thieu so trong ban dich" (A-19, khong tim ra
     cho, khong to vang). Moi khoi goc co chu so: so cua khoi phai con trong vung cua no tren
@@ -13731,6 +13840,13 @@ def _dnh_number_errors(sp, dp, pno, plan, nc_text=None):
                     break
             if not any(ch.isdigit() for ch in stext):
                 continue
+            if user_edit_texts:
+                # Ban sua tay cua user thang cong so: lech so chi nhac o
+                # trinh sua, khong giu goc de ban sua (gate 17/12 p82).
+                _sn = " ".join(stext.split())
+                if any(u and (u in _sn or _sn in u)
+                       for u in user_edit_texts):
+                    continue
             bb = fitz.Rect(b["bbox"])
             reg = fitz.Rect(bb.x0 - 2, bb.y0 - 2, bb.x1 + 2, bb.y1 + 2)
             for bx in boxes:
@@ -14101,7 +14217,8 @@ def _dnh_page_gate(doc, out, pno, report, links_ok, snap, retry=None, retry_snap
             bad.append(e)
         # FIXS-6: so theo khoi (trang co lop chu) - mat so -> giu goc dung khoi do
         bad.extend(_dnh_number_errors(doc[pno], out[pno], pno, (report.get("_dnh_plan") or {}).get(pno),
-                                      nc_text=report.get("_nc_text")))
+                                      nc_text=report.get("_nc_text"),
+                                      user_edit_texts=report.get("_user_edit_texts")))
         # S4c/F3: tich luy vung loi cua MOI vong. Khi chia doi bo giu-goc
         # khoi gay loi, thiet hai o khoi khac xuat hien lai ngoai khung
         # khoi vua doi; vung loi da thay truoc do phai nam trong
@@ -14590,6 +14707,13 @@ def translate_pdf_layout(src_path, dst_path, translator, opts, tesseract_cmd=Non
     if _img_pdf.is_image(src_path):
         return _img_pdf.translate_image_layout(src_path, dst_path, translator, opts, tesseract_cmd, progress)
     _C2_SRC_HINT[0] = None  # FIX-PC1: goi y ngon ngu goc chi trong CUNG tai lieu
+    try:  # lop sua tay: tra ban sua dung cuon nay o moi duong dich/xuat
+        translator.set_book_context(
+            (opts or {}).get("_edit_book_id") or src_path)
+        translator._edit_page_offset = int(
+            (opts or {}).get("_page_offset") or 0)
+    except Exception:
+        pass
     explicit_dst = dst_path is not None
     try:  # PREP-6b: ngon ngu ghi chu vang trong file = ngon ngu giao dien
         _FLAG_LANG[0] = str((opts or {}).get("ui_lang") or "vi") if str((opts or {}).get("ui_lang") or "vi") in ("vi", "en", "fr") else "vi"
@@ -14783,6 +14907,28 @@ def translate_pdf_layout(src_path, dst_path, translator, opts, tesseract_cmd=Non
                     PendingUpgrades().record(src_path, dst_path, opts, report, mode=_mode)
                 except Exception as _e_sil:
                     _silent(None, "translate_pdf_layout", _e_sil, quiet=False)  # G2/N15 (1.6.8): khong im lang
+        # 1.6.8.6 tich hop lane A: so doan pha ghi -> danh muc trinh sua
+        # (du lop vang khong-vua/lone/term/review/chu hinh). Duong Word
+        # dung cung report nay nen xuat Word cung co so. Xuat tung phan
+        # (khoang trang / trang dung lai cache / trang scan chua co
+        # para_record) thi gop theo trang, khong xoa danh muc phan con
+        # lai. Loi ghi so khong bao gio lam hong file da giao.
+        try:
+            _book_id = getattr(translator, "book_id", None)
+            _store_fn = getattr(translator, "edit_store", None)
+            if _book_id and callable(_store_fn) and (
+                    report.get("para_records") or report.get("pic_lines")):
+                from . import user_edits as _UE
+
+                _total = int(report.get("pages") or 0)
+                _covered = len(report.get("para_records") or {})
+                _merge = bool(report.get("pages_out_of_range")) or (
+                    _total > 0 and _covered < _total)
+                report["write_ledger_segments"] = _UE.persist_write_ledger(
+                    _store_fn(), _book_id, report, src_path, opts,
+                    prev_out=dst_path, merge=_merge)
+        except Exception as _e_ledger:  # noqa: BLE001
+            _silent(report, "write_ledger", _e_ledger)
         return report
     finally:
         # Loi giua chung cung phai dong file (khong ro handle, khong
@@ -14900,6 +15046,21 @@ def _translate_pdf_layout_inner(
     except Exception as _e_tocq:  # noqa: BLE001 - chi la toi uu
         _silent(report, "toc_window", _e_tocq)
     _bulk_done = set()  # A2: trang ngoai khoang da chep ca cum
+    # 1.6.8.6 B: xuat cache-only (xuat phan da dich / ghi tiep / doi dinh
+    # dang) tai dung trang da dung + da qua cong kiem neu van tay trang
+    # goc + opts + trang thai ban dich da luu khong doi (page_build_cache).
+    # Word struct dang bat thi khong dung (Word can ban ghi cau truc tung
+    # trang, khong chi trang PDF da dung).
+    _pbc_on = bool(opts.get("_cache_only")) and not report.get("_ws_on") \
+        and os.environ.get("SACHDICH_NO_PAGE_CACHE") != "1"
+    _pbc_state = None
+    if _pbc_on:
+        try:
+            from . import page_build_cache as _pbc_mod
+
+            _pbc_state = _pbc_mod.translation_state_sig()
+        except Exception:  # noqa: BLE001
+            _pbc_on = False
     for pno in range(len(doc)):
         if _range_sel is not None and pno not in _range_sel:
             if pno not in _bulk_done:
@@ -14916,6 +15077,52 @@ def _translate_pdf_layout_inner(
                 if progress:
                     progress(_run_end, len(doc))
             continue
+        _pbc_key = None
+        _pbc_before = None
+        if _pbc_on and pno not in _m3_pages:
+            try:
+                from . import page_build_cache as _pbc
+
+                if not list(doc[pno].widgets() or []):
+                    _pbc_key = _pbc.make_key(doc[pno], pno, opts, translator,
+                                             _pbc_state)
+                _got = _pbc.get(_pbc_key) if _pbc_key else None
+                if _got is not None:
+                    _data, _delta, _fp = _got
+                    _cached_doc = fitz.open(stream=_data, filetype="pdf")
+                    try:
+                        out.insert_pdf(_cached_doc, from_page=0, to_page=0,
+                                       links=0)
+                    finally:
+                        _cached_doc.close()
+                    from .output_audit import _page_fingerprint as _fp_fn
+
+                    if _fp and _fp_fn(out[pno]) == _fp:
+                        # Van tay S6 khop trang da qua cong -> khong dung
+                        # lai, khong kiem lai; bao cao cong dung delta trang.
+                        _pbc.apply_delta(report, _delta)
+                        report["pages_reused"] = int(
+                            report.get("pages_reused") or 0) + 1
+                        if (pno + 1) % SPILL_EVERY == 0 \
+                                and pno + 1 < len(doc) \
+                                and isinstance(out, _SpillDoc):
+                            out.spill(dst_path, report)
+                        if progress:
+                            progress(pno + 1, len(doc))
+                        continue
+                    out.delete_page(pno)  # lech van tay -> dung lai that
+                    _pbc_key = None
+                if _pbc_key:
+                    _pbc_before = _pbc.snapshot(report)
+            except Exception as _e_pbc:  # noqa: BLE001 - nho hong thi dung lai
+                _silent(report, "page_build_cache_get", _e_pbc, pno)
+                _pbc_key = None
+                _pbc_before = None
+                if len(out) > pno:
+                    try:
+                        out.delete_page(pno)
+                    except Exception:  # noqa: BLE001
+                        pass
         if _m3_scope is not None and _m3_pages:
             _m3.close()
             if pno in _m3_pages:
@@ -15193,6 +15400,27 @@ def _translate_pdf_layout_inner(
         (report.get("_flag_marks") or {}).pop(pno, None)
         (report.get("_flag_detail") or {}).pop(pno, None)  # C4
         (report.get("_flag_bb") or {}).pop(pno, None)
+        if _pbc_key and _pbc_before is not None:
+            # 1.6.8.6 B: trang vua dung + qua cong -> nho de xuat lai sau
+            # khong dung/kiem lai. Delta khong chac -> make_delta None ->
+            # khong nho (dung lai nhu cu).
+            try:
+                from . import page_build_cache as _pbc2
+                from .output_audit import _page_fingerprint as _fp2
+
+                _delta2 = _pbc2.make_delta(_pbc_before, report, pno)
+                if _delta2 is not None:
+                    _one = fitz.open()
+                    try:
+                        _one.insert_pdf(
+                            out._d if isinstance(out, _SpillDoc) else out,
+                            from_page=pno, to_page=pno, links=0)
+                        _bytes = _one.tobytes(garbage=3, deflate=True)
+                    finally:
+                        _one.close()
+                    _pbc2.put(_pbc_key, _bytes, _delta2, _fp2(out[pno]))
+            except Exception as _e_pbc2:  # noqa: BLE001
+                _silent(report, "page_build_cache_put", _e_pbc2, pno)
         # MEM (G11): moi SPILL_EVERY trang ghi tam file dich ra dia + mo lai (RAM phang).
         if (pno + 1) % SPILL_EVERY == 0 and pno + 1 < len(doc) and isinstance(out, _SpillDoc):
             out.spill(dst_path, report)

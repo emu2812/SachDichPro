@@ -55,6 +55,12 @@ MAX_PROBE_GAP = 7200.0
 # viet chan het han sau khi cac request DUNG LAI. Moc do dau tien 10 phut
 # cua A1 co the van som -> doi lich thanh 30 -> 60 -> 120 -> 120 phut.
 BLOCKED_BACKOFF_S = (1800.0, 3600.0, 7200.0, 7200.0)
+# 1.6.8.6 B: o xac minh hien ma khong ai tich (het gio cho tick, vd qua
+# dem) KHONG phai chan khoi luong moi: khong tang _blocked_streak, khong
+# leo lich 30->60->120 phut. Chi cho het khoa cua so xac minh (600 s)
+# roi thu lai 1 doan de o hien lai; user tich trong luc cho thi
+# _window_verified van nhan ra va dich tiep ngay.
+VERIFY_TIMEOUT_GAP_S = 600.0
 TICK = 1.0
 # 1.6.8 muc 0: trong luc cho vi cua so Google het gio xac minh (chan 600 s), cu
 # WINDOW_CHECK_EVERY giay hoi cua so (chi doc trang thai). User da tich -> trang
@@ -425,6 +431,22 @@ class OnlinePolicy:
           (loi 13/12: thong bao ghi "(verification)" + thu lai moi 60 s).
         - "network": con lai (mat mang that xu ly o _net_step)."""
         joined = " | ".join(str(e) for e in (errors or ())).lower()
+        # 1.6.8.6 B: het gio cho tick (co bao cua translator, hoac cau loi
+        # noi dung do) va KHONG co chan that qua duong requests (cooldown
+        # dia) -> "verification_timeout", khong phai "blocked". Co 429/
+        # cooldown that kem theo thi van la blocked (lich gian dan nhu cu).
+        _timed_out = bool(getattr(self.tr, "verification_timed_out", False)) or (
+            "hết thời gian chờ xác minh" in joined
+            or "chờ xác minh đã hết giờ" in joined
+            or "verification wait timed out" in joined)
+        if _timed_out and "429" not in joined:
+            try:
+                _cd = self.tr.cooldown
+                _real_block = bool(_cd.is_blocked("google"))
+            except Exception:  # noqa: BLE001
+                _real_block = False
+            if not _real_block:
+                return "verification_timeout"
         if self._blocked_online() or "429" in joined or "bị chặn" in joined or "giới hạn" in joined:
             return "blocked"
         if getattr(self.tr, "verification_deferred", False) or "đã để xác minh sau" in joined:
@@ -505,6 +527,15 @@ class OnlinePolicy:
         return max(MIN_PROBE_GAP, min(MAX_PROBE_GAP, gap))
 
     def next_probe_gap(self, reason=None):
+        if reason == "verification_timeout":
+            # Chi cho het khoa cua so (<=600 s), khong leo lich chan.
+            try:
+                rem = float(self.tr.browser_block.remaining("google")) \
+                    if self.tr.browser_block.is_blocked("google") else 0.0
+            except Exception:  # noqa: BLE001
+                rem = 0.0
+            return max(MIN_PROBE_GAP, min(VERIFY_TIMEOUT_GAP_S + 1.0, rem + 1.0)) \
+                if rem > 0 else VERIFY_TIMEOUT_GAP_S
         if reason == "blocked" or (reason is None and self._blocked_streak > 0):
             return self._blocked_gap()
         blocked = self._blocked_online()
@@ -517,7 +548,8 @@ class OnlinePolicy:
     def notice(self, reason, retry_at):
         from .warn_i18n import wmsg
 
-        key = {"blocked": "online_wait_blocked", "verification": "online_wait_verify"}.get(
+        key = {"blocked": "online_wait_blocked", "verification": "online_wait_verify",
+               "verification_timeout": "online_wait_verify_timeout"}.get(
             reason, "online_wait_network"
         )
         return wmsg(key, t=_fmt_clock(retry_at))
@@ -667,6 +699,8 @@ class OnlinePolicy:
                     if reason == "blocked":
                         self._blocked_streak += 1
                         self.blocked_waits += 1
+                    elif reason == "verification_timeout":
+                        pass  # o chua tich: giu nguyen chuoi chan that (neu co)
                     else:
                         self._blocked_streak = 0
                     blocked_at_start = set(self._blocked_online())

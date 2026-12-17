@@ -16,7 +16,7 @@ import re
 import sys
 
 APP_NAME = "SachDich Pro"
-VERSION = "1.6.8.5"
+VERSION = "1.6.8.6"
 
 
 # ---------------------------------------------------------------- duong dan
@@ -333,6 +333,9 @@ DEFAULT_SETTINGS = {
     # 1.6.8.4 (user duyet 14/12): nhip cham cho sach dai - mac dinh TAT;
     # BAT: Google 12 s/luot, Lens 10 s/luot, nghi 4 phut moi 20 trang.
     "slow_pace_long_book": False,
+    # S11 (1.6.8.6): muc nhip cham - "careful" (mac dinh, 12/10 giay nhu cu)
+    # hoac "faster" (8/7 giay, user tu chon, nguy co bi chan cao hon).
+    "slow_pace_level": "careful",
     # 1.6.8.4 (user duyet 14/12, nghien cuu GOOGLE_BLOCK_RESEARCH): ngan sach
     # khoi luong dich - cham ngan sach o ranh gioi trang thi dung em (tam
     # dung, tien do da luu), bam Tiep tuc la di tiep ngay. So mac dinh la

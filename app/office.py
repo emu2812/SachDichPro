@@ -2476,8 +2476,17 @@ def _redraw_office_pictures(path, ext, translator, opts, report):
     src, dst = opts.get("src_lang", "auto"), opts.get("dst_lang", "vi")
     gl, sp = opts.get("glossary"), opts.get("specialty", "general")
 
-    def _tl(t):
-        return translator.translate_paragraph(t, src, dst, gl, sp)
+    def _tl(t, _idx=None, _line=None):
+        # Trinh sua: sua mot cho chu trong hinh Office + sua tay xoa
+        # vang nghi OCR cua dung dong do (picture_text.redraw).
+        out = translator.translate_paragraph(t, src, dst, gl, sp)
+        if getattr(translator, "last_user_edit", False):
+            return out, {"user_edit": True}
+        return out
+
+    def _line_ctx(idx, _line):
+        fn = getattr(translator, "segment_context", None)
+        return fn(1, f"office-pic-line{idx}") if fn else None
 
     def _nr(_s, _t):
         return bool(getattr(translator, "last_needs_review", False) or getattr(translator, "last_was_offline", False))
@@ -2521,7 +2530,7 @@ def _redraw_office_pictures(path, ext, translator, opts, report):
                 raise
             _sd_note("office.pic_window", _e_win)
     for name in [i.filename for i in infos if _MEDIA_RX.match(i.filename)]:
-        new, info = PX.redraw(data[name], _tl, _nr, dst=dst, src=src, settings=opts, prefetch_lines=_pf_lines)
+        new, info = PX.redraw(data[name], _tl, _nr, dst=dst, src=src, settings=opts, prefetch_lines=_pf_lines, line_context=_line_ctx)
         if new is not None:
             changed[name] = new
             report["pictures_redrawn"] = int(report.get("pictures_redrawn", 0) or 0) + 1
@@ -3938,6 +3947,10 @@ def translate_office(src_path, dst_path, translator, opts, progress=None):
     fn = _TRANSLATORS.get(ext)
     if fn is None:
         raise ValueError(f"Không hỗ trợ định dạng Office: {ext} (chỉ .docx/.xlsx/.pptx)")
+    try:  # lop sua tay: tra ban sua dung cuon/file nay
+        translator.set_book_context(src_path)
+    except Exception:
+        pass
     off0 = _offline_count(translator)
     # FIXE/FIXM: so doan dich OFFLINE o che do (3) truoc file nay (user doi che do
     # GIUA file -> doan dich o (3) van duoc nhan ra: khong tu nang cap N3).

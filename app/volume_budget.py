@@ -184,9 +184,60 @@ class BudgetGate:
         self.settings = settings or {}
         self._clock = clock
         self._grants = 0  # số lần user đã bấm Tiếp tục qua ngân sách
+        self._allowance_until = None  # moc ky tu phien duoc di toi
+        # 1.6.8.6 B: vuot tran ngay bang tay chi duoc MOT phien moi lan bam
+        # (day_chars toi _day_override_until), khong bo qua tran ca ngay nhu
+        # truoc (5 lan Tiep tuc phien cong don vuot 250k ma khong bao ro).
         self._day_override_date = None
+        self._day_override_until = 0
+        self.last_override = None  # thong tin vuot tran gan nhat de bao user
         self.waiting = False
         self.last_decision = None
+
+    def snapshot(self):
+        """Trang thai cong de luu cung dot dang do (mo lai app tinh dung)."""
+        return {
+            "grants": int(self._grants),
+            "allowance_until": self._allowance_until,
+            "day_override_date": (self._day_override_date.isoformat()
+                                  if self._day_override_date else None),
+            "day_override_until": int(self._day_override_until or 0),
+            "session": session_totals(),
+            "date": datetime.datetime.fromtimestamp(self._clock()).date().isoformat(),
+        }
+
+    def restore(self, snap):
+        """Khoi phuc tu snapshot cung ngay; khac ngay -> phien moi, tran ngay
+        tinh tu so ledger hom nay (khong mang quyen vuot cua ngay cu sang)."""
+        if not isinstance(snap, dict):
+            return False
+        today = datetime.datetime.fromtimestamp(self._clock()).date()
+        if str(snap.get("date") or "") != today.isoformat():
+            return False
+        try:
+            self._grants = max(0, int(snap.get("grants") or 0))
+            _au = snap.get("allowance_until")
+            self._allowance_until = int(_au) if _au else None
+            self._day_override_until = max(0, int(snap.get("day_override_until") or 0))
+            _d = snap.get("day_override_date")
+            self._day_override_date = (datetime.date.fromisoformat(_d)
+                                       if _d else None)
+            if self._day_override_date != today:
+                self._day_override_date = None
+                self._day_override_until = 0
+            sess = snap.get("session") or {}
+            with _LOCK:
+                # Chi nang so phien len muc da luu (ledger ngay van la su that
+                # cho tran ngay); khong ha xuong duoi so da ghi trong phien nay.
+                _session["chars"] = max(int(_session.get("chars") or 0),
+                                        int(sess.get("chars") or 0))
+                _session["requests"] = max(int(_session.get("requests") or 0),
+                                           int(sess.get("requests") or 0))
+                _session["lens"] = max(int(_session.get("lens") or 0),
+                                       int(sess.get("lens") or 0))
+            return True
+        except Exception:  # noqa: BLE001
+            return False
 
     def check_volume(self, done=0, total=0, session_chars=None, day_chars=None):
         """NB-4 (dem 14/12): kiem ngan sach GIUA file (Office lon khong co
@@ -221,12 +272,14 @@ class BudgetGate:
             session_chars = session_totals()["chars"]
         if day_chars is None:
             day_chars = today_totals(self._clock())["chars"]
-        allowance = sess_budget * (1 + self._grants)
+        allowance = self._allowance_until or sess_budget * (1 + self._grants)
         today = datetime.datetime.fromtimestamp(self._clock()).date()
         kind = None
         # Ngay truoc phien: ca hai cung vuot ma xet phien truoc thi cap
         # phien se bo qua tran ngay ca ngay (kiem toan dem 16/12).
-        if day_chars >= day_budget and self._day_override_date != today:
+        if day_chars >= day_budget and not (
+                self._day_override_date == today
+                and day_chars < int(self._day_override_until or 0)):
             kind = "day"
         elif session_chars >= allowance:
             kind = "session"
@@ -255,26 +308,61 @@ class BudgetGate:
     def user_continue(self):
         """User bấm Tiếp tục qua điểm dừng ngân sách: cấp thêm một phiên.
 
-        Chi quyet dinh NGAY moi bo qua tran ngay toi het ngay; cap phien
-        khong duoc dat day-override (kiem toan dem 16/12: phien cham
-        truoc lam tran ngay bi bo qua ca ngay)."""
+        1.6.8.6 B: neu da cham/vuot tran NGAY (quyet dinh ngay, hoac phien
+        cham nhung so ngay thuc te luc bam da vuot tran) thi lan bam nay la
+        vuot tran RO RANG va CO GIOI HAN: chi them dung mot ngan sach phien
+        ke tu so ngay hien tai, het muc do cong dung lai o tran ngay va bao
+        lai. Truoc day mot lan bam bo qua tran toi het ngay -> cac lan
+        Tiep tuc sau cong don vuot tran am tham. last_override ghi so ngay
+        da dung/tran/muc vuot de GUI bao dung su that."""
         if not self.waiting:
             return False
+        dec = self.last_decision or {}
+        _enabled, sess_budget, day_budget, _rest = settings_of(self.settings)
+        try:
+            day_now = today_totals(self._clock())["chars"]
+        except Exception:  # noqa: BLE001
+            day_now = int(dec.get("day_chars") or 0)
+        # So trong quyet dinh la moc luc dung; ledger co the da tang them
+        # (doan cuoi trang) -> lay so lon hon de muc vuot khong bi an mat.
+        day_now = max(day_now, int(dec.get("day_chars") or 0))
         self.waiting = False
         self._grants += 1
-        if (self.last_decision or {}).get("kind") == "day":
-            self._day_override_date = datetime.datetime.fromtimestamp(
-                self._clock()).date()
+        # Mot phien ke tu moc luc dung (phien cong don cua ca dot co the
+        # da 260k khi cham tran ngay - cap theo grants cu se dung lai ngay).
+        self._allowance_until = int(dec.get("session_chars") or 0) + sess_budget
+        self.last_override = None
+        if dec.get("kind") == "day" or day_now >= day_budget:
+            today = datetime.datetime.fromtimestamp(self._clock()).date()
+            self._day_override_date = today
+            self._day_override_until = day_now + sess_budget
+            self.last_override = {
+                "day_chars": int(day_now), "day_budget": int(day_budget),
+                "until_chars": int(self._day_override_until),
+                "session_budget": int(sess_budget),
+            }
         return True
 
     def auto_continue(self):
-        """Hết giờ nghỉ ngân sách: TỰ cấp thêm một phiên như bấm Tiếp tục.
+        """Hết giờ nghỉ ngân sách: TỰ cấp thêm một phiên.
 
         Sửa 16/12/2026: trước đây resume_at chỉ để hiển thị, không có hẹn
         giờ nào dậy nên app đứng chờ bấm tay qua cả giờ đã báo. Chỉ cấp
         khi cổng còn đang chờ (waiting) nên hẹn cũ không cấp phiên hai lần.
+        1.6.8.6 B: tu day KHONG phai vuot tran bang tay -> khong dat
+        day-override (truoc day hen ngay tu day sang hom sau dat override
+        cho ca ngay moi). Neu luc tu day van con vuot tran ngay thi lan
+        kiem ke tiep dung lai dung tran ngay.
         """
-        return self.user_continue()
+        if not self.waiting:
+            return False
+        _enabled, sess_budget, _day_budget, _rest = settings_of(self.settings)
+        self._allowance_until = int(
+            (self.last_decision or {}).get("session_chars") or 0) + sess_budget
+        self.waiting = False
+        self._grants += 1
+        self.last_override = None
+        return True
 
 
 class BudgetResumeScheduler:

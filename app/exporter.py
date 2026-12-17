@@ -408,17 +408,26 @@ def subset_fonts_file(path, report=None, save_opts=None, verify_dpi=SUBSET_VERIF
             # A2 (1.6.8.4): verify_pages = chi kiem cac trang nay (dich theo
             # khoang: trang da dich + vai trang mau ngoai khoang) thay vi
             # render ca cuon 2 lan. None = kiem moi trang nhu cu.
-            _vp = range(len(a)) if verify_pages is None else [i for i in verify_pages if 0 <= i < len(a)]
+            _vp = list(range(len(a))) if verify_pages is None else [i for i in verify_pages if 0 <= i < len(a)]
+            # S7 (1.6.8.6): kiem chu MOI trang can kiem (re, bat mat chu);
+            # kiem pixel chi mau toi da 16 trang rai deu (render 2 lan ca
+            # cuon 578 trang la phan dat nhat ma subset loi glyph thi loi
+            # o moi trang dung font do, mau rai deu bat duoc). Gioi han
+            # noi ro: trang ngoai mau chi duoc kiem chu, khong kiem pixel.
+            _pix = _vp if len(_vp) <= 16 else [
+                _vp[round(i * (len(_vp) - 1) / 15)] for i in range(16)]
+            _pix_set = set(_pix)
             for i in _vp:
                 if a[i].get_text("text") != b[i].get_text("text"):
                     raise ValueError(f"trang {i + 1}: chu trich xuat khac")
-                if (
+                if i in _pix_set and (
                     a[i].get_pixmap(dpi=verify_dpi).samples
                     != b[i].get_pixmap(dpi=verify_dpi).samples
                 ):
                     raise ValueError(f"trang {i + 1}: hinh hien thi khac")
             res["font_after"] = _pdf_font_bytes(b)[0]
-            res["verified_pages"] = len(list(_vp)) if verify_pages is not None else len(a)
+            res["verified_pages"] = len(_vp)
+            res["pixel_verified_pages"] = len(_pix_set)
         finally:
             a.close()
             b.close()

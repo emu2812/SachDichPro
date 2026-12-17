@@ -225,6 +225,10 @@ def build_page(report, pno, src_page=None, helpers=None, out_page=None):
         for i, b in enumerate(ctx.get("blocks") or []):
             recs.append({"id": ref(pno, i), "key": _key(b["bbox"]), "role": "body", "bbox": list(b["bbox"]),
                          "style": _style(b, dom), "src_chars": len(re.sub(r"\s", "", str(b.get("text", "")))),
+                         # 1.6.8.6: chu goc/dich luon co cho so pha ghi
+                         # (persist_write_ledger), ke ca khi khong xuat Word.
+                         "src_text": str(b.get("text", "")),
+                         "trans_text": str(b.get("text", "")),
                          "status": "preserved_page", "reason": ctx["preserved"], "flags": [], "symbols": {}})
     else:
         blocks = ctx.get("blocks") or []
@@ -308,6 +312,17 @@ def build_page(report, pno, src_page=None, helpers=None, out_page=None):
                 sym, lost = ledger(text, text)
             rec["symbols"] = sym
             rec["symbols_lost"] = lost
+            # 1.6.8.6 tich hop lane A: chu goc/dich cho so pha ghi danh
+            # muc trinh sua ke ca khi khong bat ban ghi Word (_ws_on).
+            # Doan da dich lay chu da ve that neu doc duoc, khong thi ban
+            # dich ke hoach; doan giu goc/so/cong thuc lay chu goc.
+            rec["src_text"] = text
+            if rec["status"] == "translated":
+                _drawn = locals().get("drawn")
+                rec["trans_text"] = _drawn if _drawn is not None else str(
+                    (e or {}).get("trans", ""))
+            else:
+                rec["trans_text"] = text
             if kind == "cell":
                 rec["grid_rect"] = True  # FIX-PC2: bbox o bang la khung luoi that (rect da snap)
             if ws_on:  # 0b (PREP-7): ban ghi cau truc Word - chu goc + DUNG chu da ve (khong dich lai khi xuat Word)

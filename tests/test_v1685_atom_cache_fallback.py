@@ -84,5 +84,22 @@ out4 = _plain_cache_fallback_ph(tr4, FPLAIN, [["mg/m2"]],
 check("cong thuc gan placeholder",
       out4 == "Liều là 500 __SDF0__ mỗi ngày cho người lớn.", repr(out4))
 
+# 1.6.8.6 C (Roitt trang 46): cong thuc Hy Lap trong ban dich da luu
+# lech khoang trang/gach ("IL-1 β" thay "IL-1β") -> van gan placeholder,
+# khong giu nguyen ca doan tieng Anh.
+GPLAIN = "Activation leads to processing of the IL-1β precursor into the mature cytokine."
+GTRANS = "Hoạt hóa dẫn tới xử lý tiền chất IL-1 β thành cytokine trưởng thành."
+tr5 = FakeTr({GPLAIN: GTRANS})
+out5 = _plain_cache_fallback_ph(tr5, GPLAIN, [["IL-1β"]],
+                                "auto", "vi", {}, "medical", {}, "Trang 46")
+check("cong thuc Hy Lap lech khoang trang gan placeholder",
+      out5 is not None and "__SDF0__" in out5 and "IL-1" not in out5,
+      repr(out5))
+# Bien the khac so thi khong gan bua
+tr6 = FakeTr({GPLAIN: "Hoạt hóa dẫn tới xử lý tiền chất IL-2 β thành cytokine."})
+out6 = _plain_cache_fallback_ph(tr6, GPLAIN, [["IL-1β"]],
+                                "auto", "vi", {}, "medical", {}, "Trang 46")
+check("cong thuc khac so -> None", out6 is None)
+
 print(f"\n{len(passed)}/{len(passed) + len(failed)} PASS")
 sys.exit(1 if failed else 0)

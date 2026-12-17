@@ -2,7 +2,7 @@
 
 User 2026-11-24 23:10 (vinh vien, ap dung ca ban sau): dung luong / RAM / toc
 do KHONG duoc la ly do chon ban mo hinh/du lieu kem hon. Mo hinh lon dat o kho
-cong khai emu2812/SachDichPro, Release models-v1 (tai khi can); asset > 2 GB chia phan
+cong khai nhl00000000/SachDichPro, Release models-v1 (tai khi can); asset > 2 GB chia phan
 (app/asset_parts.py). Moi lua chon truoc day vi dung luong phai do lai voi ban
 lon hon va dung ban lon hon NEU tot hon (so do that, log tho giu lai).
 

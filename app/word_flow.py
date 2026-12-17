@@ -919,8 +919,38 @@ def plan(struct, lang="vi"):
                     add_spot({"page": n, "why": fr[4], "text": rr.get("trans_text") or "", "where": "text",
                               "rect": fr[:4], "rec": rr["id"]})
                 stats["paragraph_records"] += 1
+    _caption_adjacency(items, stats)
     _set_crops(items, stats, {int(k): list(v.get("graphics") or []) for k, v in pages.items()})
     return {"items": items, "spots": spots, "stats": dict(stats)}
+
+
+def _caption_adjacency(items, stats):
+    """1.6.8.6: hinh -> nhan ngan -> chu thich (Hình/Fig./Bảng/Table) thi
+    dua chu thich len ngay sau hinh, nhan ngan xuong sau chu thich. Truoc
+    day 6 chu thich bi nhan chen giua, doc Word lech thu tu. Chi doi khi
+    nhan that ngan (<=40 ky tu, khong ket cau) va doan ke la chu thich ro."""
+    import re as _re
+
+    def _text(it):
+        if it.get("kind") != "para":
+            return ""
+        return " ".join((r.get("trans_text") or r.get("src_text") or "")
+                        for r in it.get("recs") or []).strip()
+
+    i = 0
+    while i + 2 < len(items):
+        a, b, c = items[i], items[i + 1], items[i + 2]
+        tb, tc = _text(b), _text(c)
+        if (a.get("kind") in ("image", "table_image")
+                and a.get("page") == b.get("page") == c.get("page")
+                and 0 < len(tb) <= 40 and not _re.search(r"[.!?]\s*$", tb)
+                and _re.match(r"(?i)(hình|fig\.?|figure|bảng|table)\s*[\dIVX]", tc)):
+            items[i + 1], items[i + 2] = c, b
+            stats["caption_adjacency"] += 1
+            i += 3
+        else:
+            i += 1
+    return items
 
 
 CROP_PAD = 2.0
@@ -1021,7 +1051,73 @@ def _set_font(run, name=FONT):
         rf.set(qn(a), name)
 
 
-def _crop_png(pdf, page_no, bbox, dpi=DPI, pad=2.0, crop=None, strip_text=False, keep=None):
+# S5 (1.6.8.6): nho dem anh cat Word theo (file, co, gio sua, trang, khung,
+# dpi, strip, keep) - xuat lai Word khong render lai tung hinh; chuan bi
+# song song bang worker mo PDF rieng (fitz khong dung chung doc giua luong).
+import threading as _wf_threading
+
+_CROP_CACHE = {}
+_CROP_LOCK = _wf_threading.Lock()
+_CROP_BYTES = [0]
+_CROP_CAP = 64 * 1024 * 1024
+crop_cache_stats = {"hit": 0, "miss": 0}
+
+
+def _crop_key(pdf, page_no, bbox, dpi, pad, crop, strip_text, keep):
+    try:
+        name = getattr(pdf, "name", "") or ""
+        st = os.stat(name) if name and os.path.exists(name) else None
+        sig = (os.path.abspath(name), st.st_size, st.st_mtime_ns) if st else (name,)
+        return (sig, int(page_no),
+                tuple(round(float(v), 1) for v in (crop or bbox)[:4]),
+                int(dpi), float(pad), bool(strip_text),
+                tuple(tuple(round(float(v), 1) for v in k[:4]) for k in (keep or ())))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def prefetch_crops(pdf_path, src_pdf_path, items, dpi=DPI, workers=2):
+    """Chuan bi song song cac anh cat cua ke hoach Word vao nho dem.
+    Tra so anh da chuan bi; loi tung anh bi bo qua (build cat lai nhu cu)."""
+    jobs = []
+
+    def _collect(its):
+        for it in its or []:
+            if it.get("kind") in ("image", "formula", "table_image"):
+                jobs.append(it)
+            if it.get("kind") == "box":
+                _collect(it.get("paras"))
+
+    _collect(items)
+    if len(jobs) < 2:
+        return 0
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _one(it):
+        import fitz  # noqa: PLC0415
+
+        _from_src = bool(it.get("src_crop")) and src_pdf_path
+        path = src_pdf_path if _from_src else pdf_path
+        doc = fitz.open(path)
+        try:
+            _keep = it.get("keep_rects") if it.get("src_crop") else None
+            if _keep:
+                _crop_png(doc, it["page"], it["bbox"], dpi, crop=it.get("crop"),
+                          strip_text=True, keep=_keep)
+            else:
+                _crop_png(doc, it["page"], it["bbox"], dpi, crop=it.get("crop"),
+                          strip_text=_from_src)
+            return 1
+        except Exception:  # noqa: BLE001
+            return 0
+        finally:
+            doc.close()
+
+    with ThreadPoolExecutor(max_workers=max(1, int(workers))) as ex:
+        return sum(ex.map(_one, jobs))
+
+
+def _crop_png_uncached(pdf, page_no, bbox, dpi=DPI, pad=2.0, crop=None, strip_text=False, keep=None):
     """strip_text (FIX-GREAL A): anh nen nhieu chu cat tu trang GOC -> bo LOP CHU (giu anh, net ve, shading) truoc khi
     cat - chu da la doan Word da dich ben duoi (truoc: anh mang ca ~3.800 ky tu tieng Anh, Roitt tr.88 G-REAL). Cung
     cach go chu da dung o _redact_backgrounds (pdf_translate, FIXEYE-1). Loi -> cat nhu cu."""
@@ -1060,6 +1156,28 @@ def _crop_png(pdf, page_no, bbox, dpi=DPI, pad=2.0, crop=None, strip_text=False,
                 tmp.close()
     pix = pg.get_pixmap(clip=r, dpi=dpi, alpha=False)
     return pix.tobytes("png"), r.width
+
+
+def _crop_png(pdf, page_no, bbox, dpi=DPI, pad=2.0, crop=None, strip_text=False, keep=None):
+    """S5: ban co nho dem cua _crop_png_uncached (ket qua y het)."""
+    key = _crop_key(pdf, page_no, bbox, dpi, pad, crop, strip_text, keep)
+    if key is not None:
+        with _CROP_LOCK:
+            hit = _CROP_CACHE.get(key)
+        if hit is not None:
+            crop_cache_stats["hit"] += 1
+            return hit
+    crop_cache_stats["miss"] += 1
+    out = _crop_png_uncached(pdf, page_no, bbox, dpi=dpi, pad=pad, crop=crop,
+                             strip_text=strip_text, keep=keep)
+    if key is not None and out and out[0]:
+        with _CROP_LOCK:
+            if _CROP_BYTES[0] + len(out[0]) > _CROP_CAP:
+                _CROP_CACHE.clear()
+                _CROP_BYTES[0] = 0
+            _CROP_CACHE[key] = out
+            _CROP_BYTES[0] += len(out[0])
+    return out
 
 
 def _shade(cell, fill):
@@ -1144,6 +1262,12 @@ def _build_docx_impl(struct_path, pdf_path, out_path, opts=None):
     pl = plan(struct, lang)
     report["stats"] = pl["stats"]
     report["spots"] = pl["spots"]
+    # S5 (1.6.8.6): chuan bi song song anh cat vao nho dem truoc vong dung.
+    try:
+        report["stats"]["crops_prefetched"] = prefetch_crops(
+            pdf_path, struct.get("src_pdf"), pl["items"], dpi=dpi)
+    except Exception:  # noqa: BLE001 - chuan bi loi thi cat tuan tu nhu cu
+        report["stats"]["crops_prefetched"] = 0
     pdf = fitz.open(pdf_path)
     srcpdf = None  # 1.6.8.3 M1: trang GOC (anh nen nhieu chu cat tu ban goc)
     try:

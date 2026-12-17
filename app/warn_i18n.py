@@ -552,6 +552,11 @@ TEMPLATES = {
         "en": "Google Translate needs verification - paused at a passage boundary, translated passages are kept; waiting for Google (best quality), retrying automatically at {t}",
         "fr": "Google Traduction demande une vérification - pause à la limite d'un passage, les passages traduits sont conservés ; attente de Google (meilleure qualité), nouvel essai automatique à {t}",
     },
+    "online_wait_verify_timeout": {
+        "vi": "Ô xác minh của Google đã hết thời gian chờ mà chưa được tích — đây không phải Google chặn thêm vì khối lượng. Đã tạm dừng, phần đã dịch được giữ nguyên. App sẽ tự thử lại lúc {t} để ô hiện lại; khi quay lại máy bạn tích vào ô trong cửa sổ Google Dịch là dịch tiếp ngay",
+        "en": "Google's verification box timed out before anyone ticked it — this is not an added volume block. Paused, translated passages are kept. The app will retry at {t} so the box appears again; tick it in the Google Translate window to continue at once",
+        "fr": "La case de vérification Google a expiré sans être cochée — ce n'est pas un blocage de volume supplémentaire. Pause, les passages traduits sont conservés. Nouvel essai à {t} pour réafficher la case ; cochez-la pour reprendre aussitôt",
+    },
     "online_wait_network": {
         "vi": "Không kết nối được Google Dịch - đã tạm dừng ở ranh giới đoạn, các đoạn đã dịch được giữ nguyên; đang chờ Google (chất lượng tốt nhất), tự thử lại lúc {t}",
         "en": "Cannot reach Google Translate - paused at a passage boundary, translated passages are kept; waiting for Google (best quality), retrying automatically at {t}",

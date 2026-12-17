@@ -42,7 +42,7 @@ from pathlib import Path
 
 from app.config import VERSION as APP_VERSION
 
-REPOSITORY = "emu2812/SachDichPro"
+REPOSITORY = "nhl00000000/SachDichPro"
 RELEASES_API = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{REPOSITORY}/releases/latest"
 # Bien moi truong de QA tro API ve may chu local, luyen tai/swap that

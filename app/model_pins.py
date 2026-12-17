@@ -1,5 +1,5 @@
 """Ghim SHA-256 cho mo hinh dich offline tai tu kho CONG KHAI
-emu2812/SachDichPro (Release RIENG tag models-v1, prerelease, khong "latest";
+nhl00000000/SachDichPro (Release RIENG tag models-v1, prerelease, khong "latest";
 quyet dinh 2026-11-25: kho chinh da PUBLIC -> khong can kho mo hinh rieng).
 
 FILE NAY DUOC SINH bang:  python scripts/pin_models.py <models-manifest.json>
@@ -12,12 +12,12 @@ cong khai da ghim khac (Hugging Face / Helsinki-NLP / chi muc Argos).
 """
 
 # NOI DUY NHAT dat nguon tai (doi 1 dong nay neu quyet dinh khac):
-#   DANG DUNG: kho chinh PUBLIC https://github.com/emu2812/SachDichPro/releases/download/models-v1/
-#   (du phong neu sau nay can: kho rieng https://github.com/emu2812/SachDichPro-models/...)
+#   DANG DUNG: kho chinh PUBLIC https://github.com/nhl00000000/SachDichPro/releases/download/models-v1/
+#   (du phong neu sau nay can: kho rieng https://github.com/nhl00000000/SachDichPro-models/...)
 # Tag "models-v1" KHONG BAO GIO trung tag ban app (vX.Y.Z); release mo hinh
 # danh dau prerelease + make_latest=false de /releases/latest (updater) khong
 # bao gio tra ve no. scripts/pin_models.py --base <url> ghi lai dong nay.
-MODELS_RELEASE_BASE = "https://github.com/emu2812/SachDichPro/releases/download/models-v1/"
+MODELS_RELEASE_BASE = "https://github.com/nhl00000000/SachDichPro/releases/download/models-v1/"
 MODELS_TAG = "models-v1"
 MANIFEST_NAME = "models-manifest.json"
 

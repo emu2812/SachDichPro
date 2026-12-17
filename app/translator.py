@@ -2303,6 +2303,12 @@ class Translator:
 
         self.online_policy = OnlinePolicy(self)
         self.should_stop = None  # GUI gan: lambda -> True khi user bam Dung
+        # 1.6.8.6: nghi nhip cham TRONG 1 file Office dai (GUI bat co nay
+        # quanh translate_office; PDF da nghi theo trang o GUI, khong nghi
+        # kep). Dem ky tu gui dich, du ~20 trang tuong duong thi nghi.
+        self.office_slow_rest = False
+        self._office_rest_chars = 0
+        self.slow_rest_notify = None
         self._upgrade_thread = None
         self.stats = {"cache_hit": 0, "translated": 0, "fallback": 0, "offline": 0, "offline_engines": {}, "errors": []}
         self.review_count = 0
@@ -2322,6 +2328,9 @@ class Translator:
         # de lan dich sau bo qua Google (thu provider khac); user xac
         # minh xong thi mark_google_verified() xoa co + cooldown.
         self.verification_deferred = False
+        # 1.6.8.6 B: o xac minh het gio ma chua ai tich (khac chan khoi
+        # luong/429 that) - online_policy.classify doc co nay.
+        self.verification_timed_out = False
         self.last_verification_url = None
         # Backend trinh duyet Google (R5, v1.6.6): dich QUA phien
         # webview that nen cookie xac minh o lai dung session (het loi
@@ -2394,6 +2403,92 @@ class Translator:
         self._reopen_guard = _threading.Lock()
         self._reopen_thread = None
         self.last_reopen_result = None
+        # Sua ban dich trong app: lop sua cua user (user_edits.db) thang
+        # TM/gan khop/Google. book_id dat theo file dang dich/xuat;
+        # segment context (trang/ma doan) cho sua mot cho (occurrence).
+        self._edit_store = None
+        self._book_id = None
+        self._seg_tls = _threading_mod.local()
+        self.last_user_edit = False
+        self.user_edit_count = 0
+
+    # -- lop sua cua nguoi dung -------------------------------------------
+    def edit_store(self):
+        if self._edit_store is None:
+            from .user_edits import EditStore
+            self._edit_store = EditStore()
+        return self._edit_store
+
+    def set_book_context(self, path_or_id, store=None):
+        """Dat cuon dang dich/xuat de tra ban sua dung cuon. Nhan duong dan
+        file goc hoac book_id co san (bk...). Tra book_id."""
+        if store is not None:
+            self._edit_store = store
+        if not path_or_id:
+            self._book_id = None
+            return None
+        if str(path_or_id).startswith("bk") and len(str(path_or_id)) == 26 \
+                and not os.path.exists(str(path_or_id)):
+            self._book_id = str(path_or_id)
+        else:
+            from .user_edits import book_id_for_file
+            self._book_id = book_id_for_file(str(path_or_id))
+            try:
+                self.edit_store().register_book(self._book_id, str(path_or_id))
+            except Exception as _sd_e:
+                _sd_note("translator.set_book_context", _sd_e)
+        return self._book_id
+
+    @property
+    def book_id(self):
+        return self._book_id
+
+    @contextlib.contextmanager
+    def segment_context(self, page=None, seg_id=None):
+        old = (getattr(self._seg_tls, "page", None),
+               getattr(self._seg_tls, "seg_id", None))
+        if page is not None:
+            page = int(page) + int(getattr(self, "_edit_page_offset", 0) or 0)
+        self._seg_tls.page, self._seg_tls.seg_id = page, seg_id
+        try:
+            yield
+        finally:
+            self._seg_tls.page, self._seg_tls.seg_id = old
+
+    def user_edit_lookup(self, para, dst):
+        """Ban sua cua user cho doan nay (dict) hoac None. Khong danh dau
+        vang: luu sua = het vang ngay."""
+        if not self._book_id or not str(para or "").strip():
+            return None
+        try:
+            page = getattr(self._seg_tls, "page", None)
+            hit = self.edit_store().lookup(
+                self._book_id, para, dst,
+                page=page,
+                seg_id=getattr(self._seg_tls, "seg_id", None))
+        except Exception as _sd_e:
+            _sd_note("translator.user_edit_lookup", _sd_e)
+            return None
+        if hit is not None and hit.get("containment"):
+            # Ban sua ca khoi, pha ghi hoi don vi con (tieu de/than tach
+            # rieng): ban sua dat vao don vi chinh dau tien (>=40% khoi)
+            # tren trang do, don vi phu de trong de khong lap ban sua.
+            # Ghi nho don vi da nhan theo edit_id+trang: xuat lai cung don
+            # vi van nhan lai, don vi khac khong nhan trung.
+            hit = dict(hit)
+            if float(hit.get("containment_fraction") or 0) < 0.4:
+                hit["edited_trans"] = ""
+                return hit
+            claims = self.__dict__.setdefault("_edit_containment_claims", {})
+            key = (hit.get("edit_id"), page)
+            para_key = " ".join(str(para).split())
+            claimed = claims.get(key)
+            if claimed is None:
+                claims[key] = para_key
+            elif claimed != para_key:
+                hit["edited_trans"] = ""
+            return hit
+        return hit
 
     def _on_google_outage(self, event, info):
         """fix45: su kien tu OutageBackoff: 'wait' / 'exhausted' / 'recovered'."""
@@ -2466,6 +2561,7 @@ class Translator:
         self.cooldown.clear("google")
         self.browser_block.clear("google")
         self.verification_deferred = False
+        self.verification_timed_out = False
         self.last_verification_url = None
         log_event(
             "INFO", "E-VERIFY-02", "Google da duoc xac minh, dich tiep", {"provider": "google"}
@@ -2904,6 +3000,8 @@ class Translator:
                 # cua so tra loi ngay sau khi user tich -> Google DA dung duoc; chan
                 # trong bo nho cu van giu -> trang dung cho them ~10 phut. Tra loi
                 # that, khong rong = phien da xac minh -> bo chan bo nho.
+                if out and str(out).strip():
+                    self.verification_timed_out = False
                 if out and str(out).strip() and self.browser_block.is_blocked("google"):
                     self.browser_block.clear("google")
                     log_event("INFO", "E-VERIFY-02", "Google trả lời lại trong cửa sổ - bỏ chặn chờ xác minh, dịch tiếp ngay", {})
@@ -2930,8 +3028,10 @@ class Translator:
                 self.browser_block.mark_blocked("google", retry_after=_google_block_seconds(None))
             except Exception as _sd_e:  # noqa: BLE001
                 _sd_note("translator._ask", _sd_e)
+            self.verification_timed_out = True  # 1.6.8.6 B: chua ai tich
             err = RateLimitedError("Google hết thời gian chờ xác minh (600s)")
             err.browser_path = True
+            err.verification_timeout = True
             raise err
         except VerificationDeferredError:
             # Chi la lenh cua USER khi CHINH app gui cancel vi ly do do (khong
@@ -4312,6 +4412,8 @@ class Translator:
             para = normalise_number_abbreviation(para)
             _psrc = self._resolve_src(para, src, dst)
             try:
+                if self.user_edit_lookup(para, dst) is not None:
+                    continue  # doan da sua tay: khong bao gio gui Google
                 if self._tm_lookup_any(para, _psrc, dst, specialty, glossary, _mg, _provider):
                     continue
                 if self._flag_memo_has(para, _psrc, dst, specialty, glossary, _mg, _provider):
@@ -4769,6 +4871,8 @@ class Translator:
 
     def _translate_paragraph_out(self, para, src, dst, glossary=None, specialty="general"):
         out = self._translate_paragraph_core(para, src, dst, glossary, specialty)
+        if getattr(self, "last_user_edit", False):
+            return out  # ban sua tay: nguyen van, hau xu ly khong doi chu
         _src = _effective_src(para, src, dst)  # FIX-GREAL C2
         if _src == "auto" and isinstance(out, str):
             # cung cach translate_raw doan (doan / goi y ngon ngu cua trang)
@@ -4951,6 +5055,17 @@ class Translator:
         # cuoi am tham.
         self.last_was_offline = False
         self.last_needs_review = False
+        self.last_user_edit = False
+        # Ban sua tay cua user thang tat ca (tu dien tieu de, TM, gan khop,
+        # Google) va khong vang: luu sua = het vang ngay. Tra tren van ban
+        # goc that, truoc bao ve placeholder; ban sua tra nguyen van.
+        _ue = self.user_edit_lookup(para, dst)
+        if _ue is not None:
+            self.last_user_edit = True
+            self.user_edit_count = getattr(self, "user_edit_count", 0) + 1
+            self.stats["user_edit_hit"] = self.stats.get("user_edit_hit", 0) + 1
+            self.stats["cache_hit"] += 1
+            return _ue.get("edited_trans") or ""
         # realfix G (P-F3): check_numbers so so theo quy uoc dau thap phan cua
         # dung cap ngon ngu nay (7.0 -> 7,0 tieng Viet la DUNG).
         self._num_langs = (src, dst)
@@ -5877,8 +5992,32 @@ class Translator:
         )
         return _joined, kept
 
+    def _office_slow_rest_check(self, chars):
+        """Nghi nhip cham trong file Office: du 70.000 ky tu (~20 trang)
+        ke tu lan nghi truoc thi nghi 4 phut, Dung/Tam dung cat nghi.
+        Chi khi GUI bat office_slow_rest va nhip cham dang bat."""
+        if not getattr(self, "office_slow_rest", False):
+            return False
+        try:
+            from . import slow_pace as _sp
+
+            if not _sp.enabled(self.settings):
+                return False
+            self._office_rest_chars += int(chars or 0)
+            if self._office_rest_chars < 70000:
+                return False
+            self._office_rest_chars = 0
+            ctl = getattr(self, "_office_rest_ctl", None) or _sp.RestController()
+            self._office_rest_ctl = ctl
+            return ctl.rest_now(
+                should_stop=self.should_stop,
+                notify=getattr(self, "slow_rest_notify", None))
+        except Exception:  # noqa: BLE001 - nghi loi khong hong dot
+            return False
+
     def translate_text(self, text, src, dst, glossary=None, specialty="general", progress=None):
         """Dich toan bo van ban: tach doan -> dich tung doan (giu ngu canh)."""
+        self._office_slow_rest_check(len(text or ""))
         if src == "auto":
             # Doan ngon ngu 1 lan tu doan dai nhat, dung cho ca sach:
             # tranh tinh trang
@@ -5924,6 +6063,15 @@ class Translator:
             except Exception as _e:  # noqa: BLE001 - chi la toi uu
                 log_event("INFO", "E-TR-01", f"Lay truoc ca trang loi - dich tung doan: {type(_e).__name__}")
         for i, para in enumerate(paragraphs):
+            _ue = self.user_edit_lookup(para, dst)
+            if _ue is not None:
+                # Ban sua tay nguyen van; khong qua mo rong viet tat/hau xu ly.
+                self.last_user_edit = True
+                self.user_edit_count = getattr(self, "user_edit_count", 0) + 1
+                results.append(_ue.get("edited_trans") or "")
+                if progress:
+                    progress(i + 1, len(paragraphs))
+                continue
             # Doan chi co so / ky hieu: khong gui dich (tranh 0.62 -> 0,62)
             if not re.search(r"[A-Za-zÀ-ỹ\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", para):
                 results.append(para)

@@ -1,4 +1,4 @@
-# 📖 Sách Dịch Pro v1.6.8.5 — Dịch sách mọi ngôn ngữ, OCR cực chuẩn, miễn phí 100%
+# 📖 Sách Dịch Pro v1.6.8.6 — Dịch sách mọi ngôn ngữ, OCR cực chuẩn, miễn phí 100%
 
 Phần mềm Windows dịch sách (PDF, ảnh scan) và tài liệu Office (Word, Excel,
 PowerPoint) sang tiếng Việt và 90+ ngôn ngữ khác, đọc kỹ từng chữ, từng chi
@@ -8,6 +8,7 @@ trí cũ, bảng/công thức/hình ảnh ở nguyên chỗ.
 
 ## Lịch sử phiên bản
 
+- **v1.6.8.6** — Sửa bản dịch ngay trong app: mở trình sửa từ nút "Chỗ vàng", hộp hoàn thành hoặc chuột phải file; xem trang PDF ngay cạnh danh sách, bấm thẳng vào đoạn trên trang để sửa (chỗ vàng/giữ gốc/bản gần khớp/đoạn đã dịch), lưu là hết vàng, áp cho mọi chỗ giống hệt hoặc chỉ chỗ này, thêm thuật ngữ vào từ điển riêng từng cuốn, hoàn tác/khôi phục lịch sử sửa. Xuất lại file `-da-sua` (không ghi đè bản đã giao) từ bản dịch đã lưu + chỗ đã sửa, không gọi thêm Google/Lens.
 - **v1.6.8.5** — Xuất file đã dịch dùng đủ bản dịch đã lưu: đoạn có chỉ số trên/dưới/công thức và đoạn lệch phân đoạn 1–2 ký tự không còn bị giữ nguyên cả đoạn tiếng Anh khi xuất từ bộ nhớ dịch; bản gần khớp được dùng và tô vàng để soát, không gọi thêm Google/Lens. Chạm ngân sách phiên/ngày thì app tự dịch tiếp đúng giờ đã báo, không chờ bấm. Nhanh hơn ở pha ghi file: gom lô xuyên trang/hình, dịch chữ hình và mục lục ngay trong pha dịch, nhớ ảnh đã vẽ lại, kiểm tra lại chỉ khối thay đổi và tái dùng kiểm từng trang cho kiểm cuối; cuối đợt có dòng thời gian từng giai đoạn.
 - **v1.6.8.4** — Sách dài không bị Google chặn oan: ngân sách phiên/ngày + ước lượng trước đợt, đóng lô đầy hơn, nhịp chậm cho sách dài (tuỳ chọn), chờ giãn dần khi bị chặn và báo đúng sự thật (không mở cửa sổ thừa). Nút **"Xuất file đã dịch"** bấm được bất cứ lúc nào (đang dịch/tạm dừng/bị chặn/đang ghi/đã xong) — xuất ngay phần đã dịch, không gọi thêm Google/Lens, trang chưa dịch giữ gốc + tô vàng. Đóng app giữa lúc ghi file mở lại ghi tiếp không dịch lại. Danh sách chương, từ điển riêng từng cuốn, danh sách chỗ vàng theo chương, thông báo Windows khi xong/bị chặn, đếm lượng dịch trong ngày.
 - **v1.6.8.3** — Gọn và nhanh hơn: chỉ Google Lens đọc chữ, chỉ Google dịch (bộ đọc máy / dịch offline không còn chen vào); xuất file bỏ các lượt đọc lại thừa. Thông báo cụ thể ở từng bước, chỉ báo **"Đã lưu"** khi file đã có trên ổ (kèm tên, dạng, thư mục, nút Mở file / Mở thư mục); dòng **"Sẽ ra:"** trước khi dịch. **Tạm dừng** dừng thật (cả lúc ghi file), **Dừng hẳn** lưu file đã xong và huỷ mọi việc hẹn, **✕** gỡ file sạch (không bao giờ xoá file gốc / bản dịch). Mất mạng: tạm dừng và tự dịch tiếp khi có mạng; tuỳ chọn "Dịch tạm offline khi mất mạng" trong Nâng cao (mặc định tắt). Word giữ ảnh bìa, bìa được dịch; chữ giữ nguyên gốc luôn tô vàng. Menu / Cài đặt gọn lại.
@@ -576,7 +577,7 @@ python scripts/fetch_models.py --list
 
 ### Cài bằng file Setup (khuyên dùng, từ v1.6.7)
 
-Tại mục Releases (https://github.com/emu2812/SachDichPro/releases) tải
+Tại mục Releases (https://github.com/nhl00000000/SachDichPro/releases) tải
 `SachDichPro-Setup.exe`, bấm đúp rồi làm theo trình cài đặt:
 
 1. Chọn ngôn ngữ trình cài đặt: Tiếng Việt / English / Français.
@@ -650,7 +651,7 @@ memecoder trong kho `jrsoftware/issrc`, giữ nguyên không sửa.
 ### Bản di động: tải ZIP đóng gói sẵn từ GitHub Releases
 
 Không muốn tự đóng gói thì tải bản làm sẵn tại mục Releases của repo
-(https://github.com/emu2812/SachDichPro/releases, tệp
+(https://github.com/nhl00000000/SachDichPro/releases, tệp
 `SachDichPro-Windows-portable.zip`): giải nén ra là thấy ngay file
 `SachDichPro.exe` ở top-level, chạy luôn, không cần cài Python hay
 Tesseract.

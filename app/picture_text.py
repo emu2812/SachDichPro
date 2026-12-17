@@ -930,10 +930,75 @@ def enumerate_lines(img_bytes, keep_line=None, dst=None, src="auto", settings=No
         return []
 
 
-def redraw(img_bytes, translate_line, needs_review=None, keep_line=None, dst=None, src="auto", settings=None, prefetch_lines=None):
+def cached_picture_lines(img_bytes, dst=None, src="auto", settings=None):
+    """Dong chu trong hinh tu ban doc Lens DA LUU (cache-only).
+
+    Tra (lines, trang_thai): lines = [{'text','bbox'(px),'doubt',
+    'keep_orig'}] nhu redraw se dich; trang_thai 'ok' / 'no_cache'
+    (chua co ban doc da luu - lop tren giu goc + vang, KHONG bia chu) /
+    'no_text' / 'dst_lang'. TUYET DOI khong gui Lens, khong Tesseract:
+    chi doc nho Lens tren o qua _lens_only_lines voi _cache_only."""
+    import hashlib
+
+    from . import imageprep, ocr_lens
+
+    try:
+        rgb = imageprep.load_image(io.BytesIO(img_bytes))
+    except Exception:
+        return [], "no_text"
+    if min(rgb.size) < PIC_MIN_LENS_PX:
+        return [], "no_text"
+    st = dict(settings or {})
+    st["_cache_only"] = True
+    st["ocr_lens"] = True
+    st["ocr_reader"] = "lens_only"
+    dig = hashlib.sha1(rgb.tobytes() + repr(rgb.size).encode()).hexdigest()
+    try:
+        lines = _lens_only_lines(rgb, src, st, dig)
+    except ocr_lens.LensPictureFailed:
+        return [], "no_cache"
+    except Exception:
+        return [], "no_cache"
+    if lines is None:
+        return [], "no_cache"
+    lines = [L for L in lines if is_text_like(L, rgb)]
+    if not lines:
+        return [], "no_text"
+    if dst:
+        kept = [L for L in lines if not is_dst_lang(L["text"], dst)]
+        if not kept:
+            return [], "dst_lang"
+        lines = kept
+    out = []
+    for L in lines:
+        out.append({"text": L["text"],
+                    "bbox": [float(v) for v in L["bbox"]],
+                    "doubt": bool(L.get("doubt")),
+                    "keep_orig": bool(L.get("keep_orig")),
+                    "img_size": list(rgb.size)})
+    return out, "ok"
+
+
+def cached_lines(path, dst=None, src="auto", settings=None):
+    """Chu trong file anh tu ban doc da luu (0 Lens/Google/Tesseract).
+    Tra danh sach chu tung dong; chua co ban doc -> []."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except Exception:
+        return []
+    lines, _state = cached_picture_lines(raw, dst=dst, src=src,
+                                         settings=settings)
+    return [L["text"] for L in lines]
+
+
+def redraw(img_bytes, translate_line, needs_review=None, keep_line=None, dst=None, src="auto", settings=None, prefetch_lines=None, line_context=None):
     """Ve ban dich len anh. translate_line(text)->ban dich; needs_review(src, tr)->bool (tuy chon).
     Tra (png_bytes_moi, info) hoac (None, ly_do). info: {'lines','yellow','rule_touch','yellow_boxes'}.
     keep_line(L)->bool (tuy chon, N-B PDF PREP-7): dong tra False -> de NGUYEN (khong xoa, khong ve).
+    line_context(idx, L)->context manager (tuy chon, trinh sua 1.6.8.6): mo quanh dich TUNG DONG de
+    sua mot cho (occurrence) dung trang/ma doan ap dung duoc cho chu trong hinh; translate_line co the
+    nhan (text, idx, L) va tra chuoi hoac (chuoi, {"user_edit": True}) - sua tay xoa vang nghi OCR dong do.
     dst (PICON): ca anh DA LA ngon ngu dich -> (None, "da_la_ngon_ngu_dich"); tung dong da la ngon ngu dich hoac ban
     dich == goc (khong nghi ngo) -> de NGUYEN dong do; moi dong deu nguyen -> (None, "khong_doi").
     Loi bo dich (Google chan / mat mang ...) -> (None, "loi_dich:<Ten>") de lop tren GIU anh + bao + to vang.
@@ -962,13 +1027,34 @@ def redraw(img_bytes, translate_line, needs_review=None, keep_line=None, dst=Non
         # Dich truoc (hit TM sau prefetch = 0 luot Google) de khoa nho anh
         # gom ban dich thuc te; anh da ve voi CUNG ban dich -> lap lai.
         _trs = {}
-        for L in lines:
+        _user_edited = set()
+        import inspect as _inspect
+        try:
+            _tl_arity = len(_inspect.signature(translate_line).parameters)
+        except (TypeError, ValueError):
+            _tl_arity = 1
+        for _idx, L in enumerate(lines):
             if L.get("keep_orig"):
                 continue
+            _ctx = None
             try:
-                _tr = translate_line(L["text"])
+                if line_context is not None:
+                    _ctx = line_context(_idx, L)
+                    if _ctx is not None:
+                        _ctx.__enter__()
+                try:
+                    _tr = (translate_line(L["text"], _idx, L)
+                           if _tl_arity >= 3 else translate_line(L["text"]))
+                finally:
+                    if _ctx is not None:
+                        _ctx.__exit__(None, None, None)
             except Exception as e:  # noqa: BLE001
                 return None, f"loi_dich:{type(e).__name__}"
+            if isinstance(_tr, tuple) and len(_tr) == 2 \
+                    and isinstance(_tr[1], dict):
+                if _tr[1].get("user_edit"):
+                    _user_edited.add(id(L))
+                _tr = _tr[0]
             if not _tr or not str(_tr).strip():
                 return None, "ban_dich_rong"
             _trs[id(L)] = str(_tr)
@@ -1017,8 +1103,11 @@ def redraw(img_bytes, translate_line, needs_review=None, keep_line=None, dst=Non
             tr = _trs.get(id(L))
             if not tr or not str(tr).strip():
                 return None, "ban_dich_rong"
-            _doubt0 = bool(L.get("doubt")) or any(c < DOUBT_CONF for _, c in L["words"]) or bool(
-                needs_review and needs_review(L["text"], tr))
+            # Sua tay dong nay = user da doi chieu goc -> het vang nghi OCR
+            # (vang cham net ke van giu o duoi qua touch).
+            _doubt0 = id(L) not in _user_edited and (
+                bool(L.get("doubt")) or any(c < DOUBT_CONF for _, c in L["words"]) or bool(
+                    needs_review and needs_review(L["text"], tr)))
             if _norm(tr) == _norm(L["text"]):
                 # ban dich trung goc -> GIU net chu goc (khong xoa/ve lai). Co tu that (khong phai so/viet tat in hoa)
                 # = cho GIU GOC -> to VANG DAC kieu but da quang (nhan mau: nen thanh vang, net chu goc giu nguyen).

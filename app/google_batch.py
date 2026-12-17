@@ -67,6 +67,11 @@ class RequestPace:
         self._lock = threading.Lock()
         self._ready_at = float("-inf")
         self.gap = self.GAP  # nhip cham sach dai (1.6.8.4): doi qua set_gap
+        # S3 (1.6.8.6): viec CPU chuan bi trang ke chay TRONG luc cho nhip.
+        # Hop dong: prepare() KHONG goi Google/Lens, khong doi thu tu gui;
+        # loi bi nuot; chay luong rieng nen khong keo dai khoang cho.
+        self.prepare = None
+        self.prepared_count = 0
 
     def set_gap(self, seconds):
         self.gap = max(0.0, float(seconds))
@@ -78,6 +83,16 @@ class RequestPace:
         with self._lock:
             delay = self._ready_at - self._clock()
             if delay > 0:
+                _prep = self.prepare
+                if _prep is not None:
+                    def _run_prep(_f=_prep):
+                        try:
+                            _f()
+                            self.prepared_count += 1
+                        except Exception:  # noqa: BLE001 - chuan bi loi khong hong dot
+                            pass
+
+                    threading.Thread(target=_run_prep, daemon=True).start()
                 self._sleep(delay)
                 try:  # S10: chi do, khong doi hanh vi
                     from . import stage_timing as _st

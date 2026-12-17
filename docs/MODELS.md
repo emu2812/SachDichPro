@@ -7,7 +7,7 @@ hình (hàng trăm MB) **không nằm trong git**: chúng là tài sản (asset)
 Release `models-v1`, do workflow `publish-models.yml` tạo trên máy chủ GitHub
 từ nguồn gốc công khai, ghim theo commit + SHA-256.
 
-Ứng dụng [SachDich Pro](https://github.com/emu2812/SachDichPro) (AGPL-3.0, miễn
+Ứng dụng [SachDich Pro](https://github.com/nhl00000000/SachDichPro) (AGPL-3.0, miễn
 phí) tải các gói này **khi người dùng bấm tải** trong app (Cài đặt → Dịch
 offline): tải tiếp được khi đứt mạng, đối chiếu SHA-256 đã biên dịch sẵn trong
 app (`app/model_pins.py`) — file sai 1 byte bị từ chối. Release `models-v1` là
@@ -46,7 +46,7 @@ files are **not in git**: they are assets of the `models-v1` Release, built on a
 GitHub runner by `publish-models.yml` from public upstream sources pinned by
 commit and SHA-256.
 
-The free [SachDich Pro](https://github.com/emu2812/SachDichPro) app (AGPL-3.0)
+The free [SachDich Pro](https://github.com/nhl00000000/SachDichPro) app (AGPL-3.0)
 downloads a package only when the user asks for it (Settings → offline
 translation), resumes interrupted downloads and checks every file against the
 SHA-256 values compiled into the app (`app/model_pins.py`). The `models-v1`

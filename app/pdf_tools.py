@@ -38,6 +38,60 @@ class PDFError(Exception):
     pass
 
 
+# S3 (1.6.8.6): nho dem doc trang theo (file, co, gio sua, trang, ham) de
+# viec chuan bi trang ke trong luc cho nhip Google (RequestPace.prepare)
+# co tac dung that: trang ke vao xu ly lay tu nho dem, khong mo/quet lai.
+# File doi (co/gio sua doi) -> khoa doi, khong bao gio phuc vu ban cu.
+import threading as _threading
+
+_PAGE_MEMO = {}
+_PAGE_MEMO_LOCK = _threading.Lock()
+_PAGE_MEMO_MAX = 64
+
+
+def _memo_key(path, page_no, fn):
+    try:
+        st = os.stat(path)
+        return (os.path.abspath(str(path)), st.st_size, st.st_mtime_ns,
+                int(page_no), fn)
+    except OSError:
+        return None
+
+
+def _memo_get(path, page_no, fn):
+    key = _memo_key(path, page_no, fn)
+    if key is None:
+        return None, False
+    with _PAGE_MEMO_LOCK:
+        if key in _PAGE_MEMO:
+            return _PAGE_MEMO[key], True
+    return None, False
+
+
+def _memo_put(path, page_no, fn, value):
+    key = _memo_key(path, page_no, fn)
+    if key is None:
+        return value
+    with _PAGE_MEMO_LOCK:
+        if len(_PAGE_MEMO) >= _PAGE_MEMO_MAX:
+            _PAGE_MEMO.clear()
+        _PAGE_MEMO[key] = value
+    return value
+
+
+def prepare_page(path, page_no):
+    """Chuan bi trang ke (CPU thuan, khong mang): trich text + do scan +
+    chu an + trang trang vao nho dem. Goi trong luc cho nhip Google."""
+    try:
+        pdf_page_text(path, page_no)
+        pdf_page_has_scan_image(path, page_no)
+        pdf_page_visible_chars(path, page_no)
+        pdf_page_is_blank(path, page_no)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def pdf_info(path):
     if not _missing(fitz):
         doc = fitz.open(path)
@@ -232,3 +286,22 @@ def pdf_render_page(path, page_no, dpi=300):
         doc.close()
 
 
+
+
+# S3: boc nho dem quanh 4 ham doc trang (giu nguyen chu ky/ket qua).
+def _memoized(_fn, _name):
+    def _wrap(path, page_no, *a, **kw):
+        if a or kw:
+            return _fn(path, page_no, *a, **kw)
+        _v, _hit = _memo_get(path, page_no, _name)
+        if _hit:
+            return _v
+        return _memo_put(path, page_no, _name, _fn(path, page_no))
+    _wrap.__name__ = _name
+    return _wrap
+
+
+pdf_page_text = _memoized(pdf_page_text, "text")
+pdf_page_visible_chars = _memoized(pdf_page_visible_chars, "visible")
+pdf_page_has_scan_image = _memoized(pdf_page_has_scan_image, "scan")
+pdf_page_is_blank = _memoized(pdf_page_is_blank, "blank")

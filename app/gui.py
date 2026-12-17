@@ -1458,6 +1458,72 @@ def _guard_combobox_wheel(root):
     for _seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
         root.bind_class("TCombobox", _seq, _on_combobox_wheel)
 
+    def _on_combobox_alt_down(event):
+        # 1.6.8.6 kiem lai Alt+mũi tên: mo danh sach ro rang ke ca khi o
+        # chua co tieu diem hoan toan (su kien tong hop tren PC 6/7).
+        widget = getattr(event, "widget", None)
+        try:
+            # Cuon khung chua de o hien ra truoc khi mo danh sach (o nam
+            # duoi mep cuon thi popdown mo ngoai man hinh, phim khong an).
+            node = widget
+            while node is not None:
+                if isinstance(node, tk.Canvas):
+                    try:
+                        _y = widget.winfo_rooty() - node.winfo_rooty()
+                        if _y < 0 or _y > node.winfo_height():
+                            _bbox = node.bbox("all")
+                            if _bbox and _bbox[3] > 0:
+                                _top = node.canvasy(0)
+                                _frac = max(0.0, min(1.0,
+                                    (_top + _y - 40) / _bbox[3]))
+                                node.yview_moveto(_frac)
+                    except tk.TclError:
+                        pass
+                    break
+                node = node.master
+            widget.focus_force()
+            widget.update_idletasks()
+            widget.tk.call("ttk::combobox::Post", widget)
+            # Dong bo lua chon trong danh sach voi gia tri hien tai de
+            # mui ten xuong di tu dung cho (khong quay ve muc dau).
+            _pop = str(widget.tk.call("ttk::combobox::PopdownWindow", widget))
+            _lb = _pop + ".f.l"
+            if widget.tk.call("winfo", "exists", _lb):
+                _cur = widget.current()
+                if _cur >= 0:
+                    widget.tk.call(_lb, "selection", "clear", "0", "end")
+                    widget.tk.call(_lb, "selection", "set", _cur)
+                    widget.tk.call(_lb, "activate", _cur)
+                    widget.tk.call(_lb, "see", _cur)
+        except Exception:  # noqa: BLE001
+            return None
+        return "break"
+
+    root.bind_class("TCombobox", "<Alt-Down>", _on_combobox_alt_down)
+    root.bind_class("TCombobox", "<Alt-KeyPress-Down>", _on_combobox_alt_down)
+
+    def _on_combobox_focus(event):
+        # O tha xuong nhan tieu diem (Tab/phim) thi cuon khung chua de o
+        # hien ra - o duoi mep cuon khong nhan phim Alt+mũi tên duoc.
+        widget = getattr(event, "widget", None)
+        node = widget
+        while node is not None:
+            if isinstance(node, tk.Canvas):
+                try:
+                    _y = widget.winfo_rooty() - node.winfo_rooty()
+                    if _y < 0 or _y > node.winfo_height():
+                        _bbox = node.bbox("all")
+                        if _bbox and _bbox[3] > 0:
+                            _frac = max(0.0, min(1.0,
+                                (node.canvasy(0) + _y - 40) / _bbox[3]))
+                            node.yview_moveto(_frac)
+                except tk.TclError:
+                    pass
+                break
+            node = node.master
+
+    root.bind_class("TCombobox", "<FocusIn>", _on_combobox_focus, add="+")
+
 
 class App(_BASE_TK):
     def __init__(self):
@@ -1503,6 +1569,12 @@ class App(_BASE_TK):
         # A-14: cooldown ghi dia - provider bi chan 429 thi nho qua lan
         # chay sau, khong phai cho lai tu dau moi lan mo app.
         self.translator = Translator(self.settings, cooldown=ProviderCooldown())
+        # 1.6.8.6: sao luu xoay vong hang ngay TM + ban sua; changelog khi
+        # mo ban moi. Chay sau khi giao dien dung xong, loi khong chan app.
+        try:
+            self.after(1500, self._lane_b_startup)
+        except Exception:  # noqa: BLE001
+            pass
         # HARDEN G3: PDF co mat khau mo -> hoi trong hop thoai (che ky tu).
         try:
             from . import pdf_password
@@ -2774,7 +2846,7 @@ class App(_BASE_TK):
         """Nhom ly do cho nguoi dung cuoi (khong ma ky thuat): chan tam thoi /
         mat mang / khac. Ma that (HTTP 429...) chi vao nhat ky."""
         r = str(reason or "").lower()
-        if r in ("blocked", "network", "verification"):  # nhom do backend phan loai
+        if r in ("blocked", "network", "verification", "verification_timeout"):
             return {"blocked": "n3_what_blocked", "network": "n3_what_net"}.get(r, "n3_what_verify")
         if re.search(r"xác minh|xac minh|verif", r):
             return "n3_what_verify"
@@ -2789,7 +2861,8 @@ class App(_BASE_TK):
             return self.t("n3_reason_unknown")
         # 1.6.8.4 A1: ma phan loai noi bo ("blocked"/"verification"/"network")
         # KHONG bao gio hien thang cho user (loi 13/12: "(verification)").
-        if str(reason).strip().lower() in ("blocked", "network", "verification"):
+        if str(reason).strip().lower() in ("blocked", "network", "verification",
+                                           "verification_timeout"):
             return self.t(self._reason_kind(reason))
         try:
             from .warn_i18n import render as _wrender
@@ -2807,6 +2880,8 @@ class App(_BASE_TK):
             msg = self.t("status_wait_blocked", when=when)
         elif r == "verification":
             msg = self.t("status_wait_verify", when=when)
+        elif r == "verification_timeout":
+            msg = self.t("status_wait_verify_timeout", when=when)
         else:
             msg = self.t("status_wait_online", what=self.t(self._reason_kind(reason)), when=when)
         try:
@@ -8821,6 +8896,8 @@ class App(_BASE_TK):
         for w in (row, badge, mid_f, name, detail, counter, status):
             w.bind("<Button-1>", lambda _e, p=path: self._select_queue_row(p))
         row.bind("<Double-Button-1>", lambda _e, p=path: self._open_file_output(p))
+        for w in (row, badge, mid_f, name, detail, counter, status):
+            w.bind("<Button-3>", lambda e, pth=path: self._queue_context_menu(e, pth))
         return {
             "frame": row,
             "mid": mid_f,
@@ -9068,8 +9145,12 @@ class App(_BASE_TK):
         chung tu dien rieng; cuon khac ten khac khoa."""
         stem = os.path.splitext(os.path.basename(str(path or "")))[0]
         key = " ".join(stem.lower().split())
+        # 1.6.8.6: chi bo so cuoi khi co tu chuong/phan/tap di kem. Truoc
+        # day "Sach 1" va "Sach 2" cung thanh khoa "sach" -> tu dien rieng
+        # hai cuon tron nhau (gioi han Sách1/Sách2). "Roitt chuong 1" va
+        # "Roitt - Chapter 2" van chung khoa nhu cu.
         key = re.sub(
-            r"[\s\-_–—]*(chuong|chương|chapter|phan|phần|part|tap|tập|vol|volume)?"
+            r"[\s\-_–—]*(chuong|chương|chapter|phan|phần|part|tap|tập|vol|volume)"
             r"[\s\-_–—]*\d{1,3}$", "", key).strip(" -_–—")
         return key or " ".join(stem.lower().split())
 
@@ -9113,6 +9194,31 @@ class App(_BASE_TK):
             except Exception:  # noqa: BLE001
                 pass
         return s
+
+    def _opts_for_file(self, opts, path):
+        """1.6.8.6: opts rieng cho 1 file - tu dien = chung + rieng DUNG
+        cuon nay (truoc day _current_options gop tu dien moi cuon trong
+        danh sach -> thuat ngu Sach 1 ro sang Sach 2). Cung ap cai dat
+        nho theo file (hang doi nhieu sach) neu co."""
+        try:
+            out = dict(opts or {})
+            _g = dict(self.settings.get("glossary") or {})
+            _books = self.settings.get("book_glossaries") or {}
+            _g.update(_books.get(self._book_key(path)) or {})
+            if out.get("never_translate"):
+                from .glossary_xlsx import merged_glossary
+
+                _g = merged_glossary(_g, out.get("never_translate"))
+            out["glossary"] = _g
+            from . import lane_b_extras as _lx
+
+            for _k, _v in _lx.recall_file_settings(
+                    self.settings.get("file_settings"), path).items():
+                if _k in ("src_lang", "dst_lang", "specialty"):
+                    out[_k] = _v
+            return out
+        except Exception:  # noqa: BLE001
+            return opts
 
     def _persist_choices(self):
         """Luu lua chon tab 1 xuong settings.json de mo lai app van giu
@@ -9203,8 +9309,132 @@ class App(_BASE_TK):
         lb.bind("<Double-Button-1>", _pick)
         ttk.Button(win, text=self.t("btn_chapters_pick"), command=_pick).pack(pady=(0, 8))
 
+
+    # -- sua ban dich trong app (EDIT_TRANSLATION_DESIGN.md) -------------
+    def _queue_context_menu(self, event, path):
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label="Sửa bản dịch…",
+                         command=lambda: self.open_edit_window(path))
+        menu.add_command(label="Mở bản dịch",
+                         command=lambda: self._open_file_output(path))
+        menu.add_command(label="Mở thư mục",
+                         command=lambda: self._open_dir_for(path))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def open_edit_window(self, src_path=None, initial_filter="yellow"):
+        src = src_path
+        if not src:
+            for p in (getattr(self, "pages", None) or []):
+                if p.get("source"):
+                    src = p["source"]
+                    break
+        if not src and getattr(self, "files", None):
+            src = self.files[0]
+        if not src or not os.path.exists(src):
+            self.set_status("Chưa có file nào để sửa bản dịch — chọn file "
+                            "đã dịch trước.")
+            return None
+        from .edit_window import EditWindow
+        prev = self._delivered_file_for(src) or self._output_path_for(src)
+        win = EditWindow(self, src, prev_out=prev,
+                         initial_filter=initial_filter)
+        self._edit_window = win
+        return win
+
+    def add_book_glossary_term(self, src_path, term, trans):
+        books = self.settings.setdefault("book_glossaries", {})
+        books.setdefault(self._book_key(src_path), {})[term] = trans
+        config.save_settings(self.settings)
+
+    def set_book_glossary(self, src_path, glossary):
+        """1.6.8.6: dat toan bo tu dien rieng cua cuon trong 1 lan luu
+        (hop thoai tu dien chung nap kho chung vao cuon). Tu dien cuon
+        thang khi trung khoa vi ben goi da gop san theo thu tu do."""
+        books = self.settings.setdefault("book_glossaries", {})
+        books[self._book_key(src_path)] = {
+            str(k): str(v) for k, v in dict(glossary or {}).items()
+            if str(k).strip()}
+        config.save_settings(self.settings)
+        return len(books[self._book_key(src_path)])
+
+    def reexport_edited(self, src_path, prev_out, book_id):
+        """Xuat lai ban da sua: file moi -da-sua, khong ghi de, cache-only
+        0 luot Google/Lens. PDF chi dung lai trang co sua; Office/anh chay
+        lai cache-only (ban sua thang trong Translator)."""
+        from . import user_edits as UE
+        opts = self._current_options()
+        self.translator.set_book_context(src_path)
+        store = self.translator.edit_store()
+        kind = file_kind(src_path)
+        base = prev_out if prev_out and os.path.exists(prev_out) else None
+        if base:
+            dst = UE.unique_da_sua_path(base)
+        else:
+            planned, _n = self._plan_output(src_path)
+            dst = UE.unique_da_sua_path(planned) if planned else None
+        if not dst:
+            raise ValueError("Không xác định được nơi lưu bản đã sửa")
+        if kind == "pdf" and base and base.lower().endswith(".docx"):
+            # Word giu bo cuc: dung lai cau truc cache-only (ban sua thang)
+            # roi build_docx; PDF trung gian o thu muc tam canh file dich.
+            from .pdf_translate import translate_pdf_layout
+            tmp_pdf = dst + ".tmp.pdf"
+            wopts = dict(opts, overwrite=True,
+                         word_struct_dir=os.path.join(
+                             config.BASE_DIR, "cache", "word_struct"))
+            try:
+                with self.translator.cache_only(), \
+                        self.translator.reuse_flagged():
+                    rep = translate_pdf_layout(
+                        src_path, tmp_pdf, self.translator, wopts,
+                        self._tesseract_cmd())
+                out, note, wr = build_word_flow(
+                    rep, "translation", lang=opts.get("dst_lang", "vi"),
+                    out_path=dst)
+                if not out:
+                    raise ValueError(f"Dựng Word đã sửa chưa được ({note})")
+                return out, dict(rep or {},
+                                 edited_pages=store.edited_pages(book_id),
+                                 rebuild_mode="word_from_structure")
+            finally:
+                try:
+                    os.remove(tmp_pdf)
+                except OSError:
+                    pass
+        if kind == "pdf":
+            rep = UE.rebuild_pdf_edited(
+                src_path, base, dst, self.translator, opts,
+                store.edited_pages(book_id),
+                tesseract_cmd=self._tesseract_cmd())
+            return dst, rep
+        if kind == "office":
+            from .office import translate_office
+            with self.translator.cache_only(), self.translator.reuse_flagged():
+                rep = translate_office(src_path, dst, self.translator, opts)
+            return dst, dict(rep or {}, edited_pages=store.edited_pages(book_id))
+        # anh: dung lai qua duong PDF bo cuc roi tra anh/PDF theo duoi dich
+        rep = UE.rebuild_pdf_edited(
+            src_path, base if str(base or "").lower().endswith(".pdf") else None,
+            dst if dst.lower().endswith(".pdf") else dst + ".pdf",
+            self.translator, opts, store.edited_pages(book_id),
+            tesseract_cmd=self._tesseract_cmd())
+        return rep.get("output_path") or dst, rep
+
+    def _tesseract_cmd(self):
+        try:
+            return self.settings.get("tesseract_path") or None
+        except Exception:
+            return None
+
     def _show_yellow_list(self):
-        """E5: cho vang gom theo trang; bam -> nhay toi trang trong bang."""
+        """Nut Cho vang mo trinh sua ban dich loc san cho vang; chua co
+        file thi bao ro (danh sach trang cu duoi day la du phong)."""
+        if getattr(self, "files", None) or getattr(self, "pages", None):
+            self.open_edit_window(initial_filter="yellow")
+            return
         rows = []
         for i, p in enumerate(getattr(self, "pages", None) or []):
             n = int(p.get("needs_review") or 0)
@@ -9320,7 +9550,14 @@ class App(_BASE_TK):
         files = list(self.files)
         if getattr(self, "_trial", None):
             return [f for f in files if str(f).lower().endswith(".pdf")]
-        return files
+        # 1.6.8.6: hang doi nhieu sach co uu tien (settings file_priorities
+        # {duong dan: so, cao truoc}); khong dat uu tien -> thu tu cu.
+        try:
+            from .lane_b_extras import order_queue
+
+            return order_queue(files, self.settings.get("file_priorities"))
+        except Exception:  # noqa: BLE001
+            return files
 
     def _trial_start(self):
         """Dat khoang "1-3" (tinh nang Trang: co san) roi bam Dich nhu thuong; xong -> uoc tinh ca sach."""
@@ -10236,6 +10473,18 @@ class App(_BASE_TK):
         self._job_opts = opts
         self._daily_done_seen = 0
         self._job_files = self._run_files_now()
+        # 1.6.8.6: nho cai dat theo tung file (ngon ngu/chuyen nganh/khoang
+        # trang) de lan sau mo lai dung lai; chi ghi settings, khong chan dot.
+        try:
+            from . import lane_b_extras as _lx_r
+
+            _store = self.settings.get("file_settings")
+            for _f in self._job_files:
+                _store = _lx_r.remember_file_settings(_store, _f, opts)
+            self.settings["file_settings"] = _store
+            config.save_settings(self.settings)
+        except Exception:  # noqa: BLE001
+            pass
         if not resume and not from_state:
             # D2 (1.6.8.4): chon >~50 trang mot luot -> nhac nhe dich tung
             # chuong 15-20 trang (Google de chan khi dich dai); chi nhac,
@@ -10264,6 +10513,33 @@ class App(_BASE_TK):
                             sess=_vb_e.fmt_chars(_sess_b),
                             day=_vb_e.fmt_chars(_day_b),
                             used=_vb_e.fmt_chars(_vb_e.today_totals()["chars"])))
+                        # 1.6.8.6: uoc luong thoi gian theo nhip + ngan sach
+                        # ngay con lai + lich nhieu ngay + kiem tra truoc.
+                        from . import lane_b_extras as _lx_e
+                        from . import slow_pace as _sp_e
+
+                        _est = _lx_e.estimate_job(
+                            pages=_sel_n, chars=_chars,
+                            slow_pace=_sp_e.enabled(self.settings),
+                            pace_level=_sp_e.level_of(self.settings),
+                            session_budget=_sess_b, day_budget=_day_b,
+                            day_used=_vb_e.today_totals()["chars"],
+                            rest_min=_rest_m)
+                        self._job_estimate = _est
+                        self.log("ⓘ " + self.t(
+                            "log_estimate_extra",
+                            mins=max(1, round(_est["translate_s"] / 60)),
+                            remain=_vb_e.fmt_chars(_est["day_remaining"] or 0),
+                            days=max(1, _est["days"])))
+                        if _est["exceeds_day_remaining"]:
+                            self.log(self.t("log_estimate_day_warn"))
+                        for _f in self._job_files:
+                            _pf = _lx_e.preflight(_f)
+                            if _pf["warnings"]:
+                                self.log("ⓘ " + self.t(
+                                    "log_preflight", f=os.path.basename(_f),
+                                    warn="; ".join(self.t("preflight_" + _w)
+                                                   for _w in _pf["warnings"])))
                 except Exception:  # noqa: BLE001
                     pass
                 if _sel_n > 50:
@@ -10291,7 +10567,8 @@ class App(_BASE_TK):
             from . import daily_stats as _ds_sp
             from . import slow_pace as _sp
 
-            _g, _l = _sp.apply(_sp.enabled(self.settings))
+            _g, _l = _sp.apply(_sp.enabled(self.settings),
+                               _sp.level_of(self.settings))
             self._slow_rest = _sp.RestController()
             if _sp.enabled(self.settings):
                 _d = _ds_sp.load()
@@ -10314,6 +10591,12 @@ class App(_BASE_TK):
                 self._budget_cancel_auto_resume()
             elif getattr(self, "_budget_gate", None) is None:
                 self._budget_gate = _vb_g.BudgetGate(self.settings)
+                # Mo lai app roi dich tiep: khoi phuc so phien/quyen vuot
+                # tran cua dung ngay do (khac ngay thi tran ngay tu ledger).
+                _snap = (from_state or {}).get("budget") if isinstance(
+                    from_state, dict) else None
+                if _snap:
+                    self._budget_gate.restore(_snap)
         except Exception:  # noqa: BLE001 - ngan sach khong bao gio chan dot
             self._budget_gate = None
         self._attn_done_sent = False  # T5: moi dot (ke ca dich tiep) bao xong 1 lan o cuoi
@@ -11092,9 +11375,16 @@ class App(_BASE_TK):
             if _kind == "image":
                 _deliv = self._delivered_file_for(src)
                 if not _deliv:
-                    # Anh chua ghi xong: noi that, khong im lang bo qua.
+                    # Anh chua ghi xong: noi that + nho de TU xuat khi anh
+                    # ghi xong (1.6.8.6, truoc day user phai tu bam lai).
                     self.log("ⓘ " + self.t("log_export_now_image_wait",
                                             f=os.path.basename(src)))
+                    self.set_status(self.t("log_export_now_image_wait",
+                                           f=os.path.basename(src)))
+                    _pend = getattr(self, "_export_now_pending_images", None)
+                    if _pend is None:
+                        _pend = self._export_now_pending_images = set()
+                    _pend.add(src)
                     continue
                 dst, _n = self._plan_output(src, ext=os.path.splitext(_deliv)[1])
                 if dst is None:
@@ -11277,8 +11567,16 @@ class App(_BASE_TK):
             self._budget_cancel_auto_resume()
             try:
                 _gate = getattr(self, "_budget_gate", None)
-                if _gate is not None:
-                    _gate.user_continue()
+                if _gate is not None and _gate.user_continue():
+                    _ov = getattr(_gate, "last_override", None)
+                    if _ov:  # 1.6.8.6 B: vuot tran ngay phai noi ro so lieu
+                        from . import volume_budget as _vb_ov
+
+                        self.log("⚠ " + self.t(
+                            "log_budget_day_override",
+                            chars=_vb_ov.fmt_chars(_ov["day_chars"]),
+                            budget=_vb_ov.fmt_chars(_ov["day_budget"]),
+                            until=_vb_ov.fmt_chars(_ov["until_chars"])))
             except Exception:  # noqa: BLE001
                 pass
             self._budget_notice = None
@@ -11793,6 +12091,11 @@ class App(_BASE_TK):
             # (D) tu dich tiep: True = dot bi NGAT khi dang chay (khong phai user
             # Tam dung/Dung) -> lan dang nhap sau duoc tu dich tiep.
             "auto_resume": self._ar_flag(),
+            # 1.6.8.6: ngan sach phien/ngay + quyen vuot tran co gioi han di
+            # cung dot dang do -> mo lai app khong cap phien moi am tham.
+            "budget": (self._budget_gate.snapshot()
+                       if getattr(self, "_budget_gate", None) is not None
+                       and hasattr(self._budget_gate, "snapshot") else None),
             **self._ar_boot_fields(),
         }
 
@@ -12919,6 +13222,33 @@ class App(_BASE_TK):
                         self._schedule_pending_upgrade(1.0)
                     if not _upgrading:
                         self.after(200, self._reconcile_outputs)  # 1.6.8.2: lua chon doi trong luc xuat
+                    # 1.6.8.6: anh cho xuat-anytime da ghi xong -> tu xuat
+                    # ban -da-dich ngay, user khong phai bam lai.
+                    # 1.6.8.6: bao cao chat luong 1 trang + bao cao phien
+                    # (file JSON trong thu muc app, khong chua noi dung sach).
+                    try:
+                        from . import lane_b_extras as _lx_q
+                        from . import stage_timing as _st_q
+
+                        _qr = _lx_q.quality_report(
+                            pages=getattr(self, "pages", None),
+                            calls={"google": getattr(self.translator, "google_calls", None),
+                                   "lens": getattr(self.translator, "lens_calls", None)},
+                            phase_times=(_st_q.snapshot().get("secs") or {})
+                            if hasattr(_st_q, "snapshot") else {})
+                        _lx_q.write_quality_report(
+                            os.path.join(config.BASE_DIR, "quality_report.json"), _qr)
+                        _sr = _lx_q.session_report(
+                            getattr(self, "_job_estimate", None),
+                            done_pages=len(getattr(self, "pages", None) or []))
+                        _lx_q.write_quality_report(
+                            os.path.join(config.BASE_DIR, "session_report.json"), _sr)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    _pend_img = getattr(self, "_export_now_pending_images", None) or set()
+                    if _pend_img and any(self._delivered_file_for(_s) for _s in list(_pend_img)):
+                        self._export_now_pending_images = set()
+                        self.after(400, self._export_partial)
                 elif kind == "export_now_resume":
                     self.log("ⓘ " + self.t("log_export_now_resumed"))
                     self._resume_job()
@@ -13299,8 +13629,13 @@ class App(_BASE_TK):
                         total_pages += n if _sel is None else len(_sel)
                         plan.append(("pdf", f, n))
                     elif f.lower().endswith(OFFICE_FILE_EXTS):
-                        total_pages += 1
-                        plan.append(("office", f, 1))
+                        # 1.6.8.6: uoc luong trang Office (truoc tinh 1 trang
+                        # cho ca file -> ngan sach/nhip/ETA sai voi file dai).
+                        from .lane_b_extras import estimate_office_pages
+
+                        _est = estimate_office_pages(f)
+                        total_pages += _est
+                        plan.append(("office", f, _est))
                     else:
                         total_pages += 1
                         plan.append(("img", f, 1))
@@ -13466,7 +13801,20 @@ class App(_BASE_TK):
                         # voi trang nay; chi trang co lop chu, khong OCR truoc).
                         self._lookahead_next_pg = next(
                             (p for p in _order if p not in _processed and p not in _saved_by), None)
-                        self._process_pdf_page(f, pg, opts, n)
+                        # S3 (1.6.8.6): trong luc cho nhip Google cua trang
+                        # nay, chuan bi CPU trang ke (trich text/do scan vao
+                        # nho dem) - khong goi Google/Lens, khong doi thu tu.
+                        try:
+                            from .google_batch import GOOGLE_PACE as _gp_s3
+                            from .pdf_tools import prepare_page as _prep_s3
+
+                            _nx = self._lookahead_next_pg
+                            _gp_s3.prepare = (
+                                (lambda _f=f, _p=_nx: _prep_s3(_f, _p))
+                                if _nx is not None else None)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        self._process_pdf_page(f, pg, self._opts_for_file(opts, f), n)
                         done += 1
                         self.job_queue.put(
                             (
@@ -13501,9 +13849,9 @@ class App(_BASE_TK):
                     self._pause_point()
                     if self.job_stop.is_set():
                         break
-                    self._process_office_file(f, opts)
-                    self._slow_pace_after_page(done + 1, total_pages)
-                    done += 1
+                    self._process_office_file(f, self._opts_for_file(opts, f))
+                    self._slow_pace_after_page(done + max(1, n), total_pages)
+                    done += max(1, n)
                     self.job_queue.put(
                         (
                             "progress",
@@ -13519,7 +13867,7 @@ class App(_BASE_TK):
                     self._pause_point()
                     if self.job_stop.is_set():
                         break
-                    self._process_image_file(f, opts)
+                    self._process_image_file(f, self._opts_for_file(opts, f))
                     self._slow_pace_after_page(done + 1, total_pages)
                     done += 1
                     self.job_queue.put(
@@ -13778,7 +14126,12 @@ class App(_BASE_TK):
         try:
             if raise_nowhere:
                 raise OSError(self.t("save_nowhere_short"))
-            rep = translate_office(path, dst, self.translator, opts)
+            # 1.6.8.6: nghi nhip cham ngay trong 1 file Office dai.
+            self.translator.office_slow_rest = True
+            try:
+                rep = translate_office(path, dst, self.translator, opts)
+            finally:
+                self.translator.office_slow_rest = False
             self._output_paths[path] = dst  # SAVE: nut Mo file / Mo thu muc
             self._job_outputs.append(dst)
             if getattr(self, "_auto_exported", None) is None:
@@ -14535,14 +14888,26 @@ class App(_BASE_TK):
         except Exception:  # noqa: BLE001
             return "ocr"
 
-    def _layout_progress_cb(self, src, cancel, dst=None):
+    def _layout_progress_cb(self, src, cancel, dst=None, page_range=None):
         """G-24 + 1.6.8.3 N3/N4/K1: tien do xuat theo VIEC THAT. cb(done, total, detail=None); detail =
         {"step": "pic"|"ocr"|"page"|"save", "i": i, "n": n} (LANE A pdf_translate._progress_detail).
         Dong buoc: "Đang ghi 2pdf-vi.pdf: trang 1/1 · chữ trong hình 3/12". Tam dung -> CHAN o day (ranh gioi hinh/trang)
         toi khi Tiep tuc; Dung -> raise LayoutExportCancelled (ca khi dang chan)."""
         base = os.path.basename(src)
         shown = os.path.basename(dst) if dst else base
-        st = {"page": (0, 0)}
+        # 1.6.8.6 B: xuat theo khoang (vd 144/578 trang da dich) thi mau so
+        # tien do la so trang TRONG KHOANG XUAT, khong phai ca cuon.
+        _sel = None
+        try:
+            if page_range:
+                from . import page_range as _PR_cb
+
+                _s = _PR_cb.from_spec(page_range)
+                if _s:
+                    _sel = sorted(_s)
+        except Exception:  # noqa: BLE001
+            _sel = None
+        st = {"page": (0, 0), "sel": _sel}
 
         def _check():
             if cancel is not None and cancel.is_set():
@@ -14555,7 +14920,11 @@ class App(_BASE_TK):
                 # NB-7: _export_now_info (khong trung ten ham _export_now H1)
                 self._export_now_info = {"f": shown, "page": tuple(st.get("page") or (0, 0))}
                 self.job_queue.put(("stage", ("saving", txt, None)))
-                self.job_queue.put(("export_progress", (src, done, total)))
+                if _sel:
+                    _md = sum(1 for _p in _sel if _p < int(done))
+                    self.job_queue.put(("export_progress", (src, _md, len(_sel))))
+                else:
+                    self.job_queue.put(("export_progress", (src, done, total)))
             except Exception:  # noqa: BLE001 - tien do khong bao gio lam hong viec xuat
                 pass
             # K1: Tam dung giua luc xuat -> dung o ranh gioi nay (khong ghi do dang), Dung hen = thoat ngay.
@@ -14573,18 +14942,51 @@ class App(_BASE_TK):
             i, n = int(d.get("i") or 0), int(d.get("n") or 0)
         except (TypeError, ValueError):
             i, n = 0, 0
-        if step == "page" and n:
-            st["page"] = (i, n)
-        elif not step and total:
-            st["page"] = (min(int(done) + 1, int(total)) if int(done) < int(total) else int(total), int(total))
+        _sel = st.get("sel")
+        if _sel:
+            # Mau so = trang trong khoang xuat (144 chu khong phai 578).
+            pn = len(_sel)
+            if step in ("ocr", "page") and i:
+                p = sum(1 for _q in _sel if _q < i - 1) + 1
+            else:
+                _completed = sum(1 for _q in _sel if _q < int(done or 0))
+                p = min(_completed + 1, pn)
+            st["page"] = (max(1, min(p, pn)), pn)
+            _mdone, _mtotal = sum(1 for _q in _sel if _q < int(done or 0)), pn
+        else:
+            if step == "page" and n:
+                st["page"] = (i, n)
+            elif not step and total:
+                st["page"] = (min(int(done) + 1, int(total)) if int(done) < int(total) else int(total), int(total))
+            _mdone, _mtotal = int(done or 0), int(total or 0)
         if step == "save":
             return self.t("export_progress_save", f=shown)
         p, pn = st.get("page") or (0, 0)
         if not pn and total:
             p, pn = (min(int(done) + 1, int(total)), int(total))
         txt = self.t("export_progress", f=shown, p=max(p, 1), n=pn) if pn else self.t("export_progress_nopage", f=shown)
-        if step in ("pic", "ocr") and n:
+        if step in ("pic", "ocr") and n and step == "pic":
             txt += self.t("export_progress_pic", i=i, n=n)
+        # ETA that tu toc do ghi trang cua chinh lan xuat nay; chua du
+        # 2 trang / 5 giay thi khong hien so doan.
+        try:
+            _now = time.monotonic()
+            if "eta_t0" not in st:
+                st["eta_t0"], st["eta_d0"] = _now, _mdone
+            _elapsed = _now - st["eta_t0"]
+            _done_n = _mdone - st["eta_d0"]
+            if _done_n >= 2 and _elapsed >= 5 and 0 < _mdone < _mtotal:
+                _left = _elapsed / _done_n * (_mtotal - _mdone)
+                _mins = int(_left // 60)
+                if _mins < 1:
+                    _t = self.t("eta_lt1m")
+                elif _mins < 60:
+                    _t = self.t("eta_min", m=_mins)
+                else:
+                    _t = self.t("eta_hm", h=_mins // 60, m=_mins % 60)
+                txt += " · " + self.t("eta_left", t=_t)
+        except Exception:  # noqa: BLE001
+            pass
         return txt
 
     def _export_pause_wait(self, cancel, shown):
@@ -14735,7 +15137,9 @@ class App(_BASE_TK):
                         if _wmode != "off" and str(src).lower().endswith(".pdf"):
                             _ropts = dict(_ropts, word_struct_dir=os.path.join(config.BASE_DIR, "cache", "word_struct"))
                         _reuse = getattr(self.translator, "reuse_flagged", None)  # lean 1: chi khi xuat file
-                        _prog = self._layout_progress_cb(src, _cancel, dst=_shown_dst)  # G-24 + 1.6.8.3 N4/K1
+                        _prog = self._layout_progress_cb(
+                            src, _cancel, dst=_shown_dst,
+                            page_range=_ropts.get("page_range"))  # G-24 + N4/K1 + mau so khoang xuat
                         _co_srcs = set(cache_only_srcs or ())
                         _is_co = src in (getattr(self, "_partial_export", None) or {}) \
                             or src in _co_srcs
@@ -15454,6 +15858,9 @@ class App(_BASE_TK):
                 pass
 
         ttk.Button(btns, text=self.t("report_copy"), command=_copy).pack(side="right", padx=4)
+        ttk.Button(btns, text="Sửa bản dịch",
+                   command=lambda: (win.destroy(),
+                                    self.open_edit_window(initial_filter="yellow"))).pack(side="left", padx=4)
         ttk.Label(win, text=self.t("info_layout_done_title"), font=_ui_font(13, bold=True)).pack(
             anchor="w", padx=12, pady=(12, 4)
         )
@@ -16023,6 +16430,40 @@ class App(_BASE_TK):
         self.destroy()
 
     # ------------------------------------------------------------------ xac minh Google (Nhom E, V1)
+    def _lane_b_startup(self):
+        """1.6.8.6: sao luu tu dong hang ngay + changelog ban moi (1 lan)."""
+        try:
+            from . import lane_b_extras as _lx
+
+            _bk = _lx.backup_databases(config.BASE_DIR)
+            if _bk.get("created") and _bk.get("files"):
+                self.log("ⓘ Đã sao lưu tự động bộ nhớ dịch và bản sửa "
+                         f"({', '.join(_bk['files'])}) vào {_bk['dir']}.")
+            _lines = _lx.changelog_for(
+                config.VERSION, self.settings.get("last_seen_version"))
+            if _lines:
+                self.log(f"ⓘ Có gì mới trong bản {config.VERSION}:")
+                for _ln in _lines:
+                    self.log("• " + _ln)
+                self._auto_notice(
+                    f"Có gì mới trong bản {config.VERSION}",
+                    " ".join(_lines),
+                    status=f"Bản {config.VERSION}: xem nhật ký để biết có gì mới.")
+            if self.settings.get("last_seen_version") != config.VERSION:
+                self.settings["last_seen_version"] = config.VERSION
+                config.save_settings(self.settings)
+        except Exception:  # noqa: BLE001 - sao luu/changelog khong chan app
+            pass
+
+    def restore_latest_backup(self):
+        """Khoi phuc mot cham ban sao luu moi nhat (TM + ban sua)."""
+        from . import lane_b_extras as _lx
+
+        _list = _lx.list_backups(os.path.join(config.BASE_DIR, "backups"))
+        if not _list:
+            return []
+        return _lx.restore_backup(config.BASE_DIR, _list[0]["dir"])
+
     def _verify_dialog_open(self):
         """Hop xac minh co dang mo khong (de tranh mo trung 2 hop)."""
         win = getattr(self, "_verify_dialog", None)
@@ -16334,6 +16775,36 @@ class App(_BASE_TK):
             pass
         # Mo trinh duyet ngay khi hop hien (VI: cua so Google tu mo).
         open_verification_in_browser(url)
+        # S9 (1.6.8.6): hop tu dong khi cua so Google xac nhan da qua tich
+        # (trang ket qua/dang tai) - user khong phai quay lai bam nut.
+        # Chi dong khi co xac nhan ro; khong biet/van CAPTCHA -> giu hop.
+        # KHONG bao gio tu tich thay user.
+        def _poll_verified(_win=win):
+            if getattr(self, "_verify_dialog", None) is not _win:
+                return
+            try:
+                if not _win.winfo_exists():
+                    return
+            except Exception:  # noqa: BLE001
+                return
+            if self._verify_auto_close_ready(
+                    getattr(self.translator, "google_window_state", lambda: None)()):
+                self._verify_confirmed(_win)
+                return
+            try:
+                self.after(2000, _poll_verified)
+            except Exception:  # noqa: BLE001
+                pass
+
+        try:
+            self.after(2000, _poll_verified)
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    def _verify_auto_close_ready(state):
+        """S9: chi trang ket qua/dang tai moi chung minh da qua tich."""
+        return state in ("result", "loading")
 
     def _verify_confirmed(self, win):
         """User bam 'Da xac minh, dich tiep': xoa cooldown Google + co 'de
@@ -17785,6 +18256,34 @@ class App(_BASE_TK):
         row += 1
         _hint(f, row, "hint_slow_pace")
         row += 1
+        # S11 (1.6.8.6): muc nhip cham - mac dinh than trong nhu cu; nhanh
+        # hon la lua chon cua user, nhan ghi ro nguy co bi chan cao hon.
+        ttk.Label(f, text=self.t("lbl_slow_pace_level")).grid(
+            row=row, column=0, sticky="w", padx=6, pady=(2, 6))
+        self.slow_pace_level_combo = ttk.Combobox(
+            f, state="readonly", width=52,
+            values=[self.t("slow_pace_level_careful"),
+                    self.t("slow_pace_level_faster")])
+        self.slow_pace_level_combo.current(
+            1 if _sp_ui.level_of(self.settings) == "faster" else 0)
+        self.slow_pace_level_combo.grid(
+            row=row, column=1, columnspan=3, sticky="we", padx=6, pady=(2, 6))
+        row += 1
+        # 1.6.8.6: preset theo loai sach (chi ap khi user chon + luu).
+        ttk.Label(f, text=self.t("lbl_preset")).grid(
+            row=row, column=0, sticky="w", padx=6, pady=(2, 6))
+        self.preset_combo = ttk.Combobox(
+            f, state="readonly", width=52,
+            values=[self.t("preset_none"), self.t("preset_medical"),
+                    self.t("preset_novel"), self.t("preset_scan"),
+                    self.t("preset_office")])
+        _preset_keys = ("", "medical", "novel", "scan", "office")
+        self.preset_combo.current(
+            _preset_keys.index(self.settings.get("preset"))
+            if self.settings.get("preset") in _preset_keys else 0)
+        self.preset_combo.grid(
+            row=row, column=1, columnspan=3, sticky="we", padx=6, pady=(2, 6))
+        row += 1
         # 1.6.8.4 huong 1: ngan sach khoi luong dich (mac dinh BAT, so la
         # diem khoi dau bao thu - xem hint; bam Tiep tuc la qua duoc ngay)
         from . import volume_budget as _vb_ui
@@ -18050,10 +18549,22 @@ class App(_BASE_TK):
         _spv = getattr(self, "slow_pace_var", None)
         if _spv is not None:
             self.settings["slow_pace_long_book"] = bool(_spv.get())
+            _spl = getattr(self, "slow_pace_level_combo", None)
+            if _spl is not None:
+                self.settings["slow_pace_level"] = (
+                    "faster" if _spl.current() == 1 else "careful")
+            _pre = getattr(self, "preset_combo", None)
+            if _pre is not None and _pre.current() > 0:
+                from . import lane_b_extras as _lx_pre
+
+                _name = ("", "medical", "novel", "scan", "office")[_pre.current()]
+                self.settings = _lx_pre.apply_preset(self.settings, _name)
+                self.slow_pace_var.set(bool(self.settings.get("slow_pace_long_book")))
             try:
                 from . import slow_pace as _sp_save
 
-                _sp_save.apply(bool(_spv.get()))
+                _sp_save.apply(bool(_spv.get()),
+                               _sp_save.level_of(self.settings))
             except Exception:  # noqa: BLE001
                 pass
         _vbv = getattr(self, "volume_budget_var", None)
