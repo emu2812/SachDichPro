@@ -131,10 +131,24 @@ class EditWindow(tk.Toplevel):
         self._crop_img = None
         self._last_bulk_edit_ids = []
         self.title(f"Sửa bản dịch — {os.path.basename(src_path)}")
-        self.geometry("1520x760" if self._preview_pdf else "1180x720")
-        self.minsize(900, 560)
         self.transient(app)
         self._build(initial_filter)
+        # 1.6.8.7 (MAJOR 1): kich thuoc mac dinh theo noi dung that nhung
+        # khong vuot man hinh - ban cu co dinh 1520x760 trong khi noi dung
+        # can ~1656 o 125% -> radio "Dau trang..." + nut cuoi hang bi cut
+        # ngay o cua so mac dinh/1536. Cua so hep hon thi cac hang tu
+        # xuong dong (scope/tools/thanh xem truoc) de nut van bam duoc.
+        try:
+            _sw, _sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        except tk.TclError:
+            _sw, _sh = 1920, 1080
+        _want_w = 1520 if self._preview_pdf else 1180
+        _want_h = 760 if self._preview_pdf else 720
+        self.update_idletasks()
+        _w = min(max(_want_w, self.winfo_reqwidth() + 8), max(640, _sw - 32))
+        _h = min(max(_want_h, self.winfo_reqheight() + 44), max(480, _sh - 90))
+        self.geometry(f"{_w}x{_h}")
+        self.minsize(min(900, _w), min(560, _h))
         self.bind("<Control-s>", lambda _e: self.save_current())
         self.bind("<F3>", lambda _e: self.next_yellow())
         self.bind("<Shift-F3>", lambda _e: self.prev_yellow())
@@ -200,7 +214,7 @@ class EditWindow(tk.Toplevel):
         self.tree.heading("text", text="Đoạn")
         self.tree.column("page", width=52, stretch=False)
         self.tree.column("status", width=110, stretch=False)
-        self.tree.column("text", width=340)
+        self.tree.column("text", width=260)
         sb = ttk.Scrollbar(left, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side="left", fill="both", expand=True)
@@ -212,30 +226,42 @@ class EditWindow(tk.Toplevel):
             mid = ttk.Frame(body)
             bar = ttk.Frame(mid)
             bar.pack(fill="x", pady=(0, 4))
-            ttk.Button(bar, text="◀ Trang trước", width=12,
+            self._preview_bar = bar
+            _bar_l = ttk.Frame(bar)
+            _bar_l.pack(side="left")
+            self._preview_bar_l = _bar_l
+            ttk.Button(_bar_l, text="◀ Trang trước", width=12,
                        command=lambda: self.preview_goto(
                            self._preview_page - 1)).pack(side="left")
             self.preview_page_var = tk.StringVar(value="1")
-            ent = ttk.Entry(bar, textvariable=self.preview_page_var, width=6)
+            ent = ttk.Entry(_bar_l, textvariable=self.preview_page_var,
+                            width=6)
             ent.pack(side="left", padx=(4, 2))
             ent.bind("<Return>", lambda _e: self._preview_page_entry())
-            self.preview_total_lbl = ttk.Label(bar, text="/ ?")
+            self.preview_total_lbl = ttk.Label(_bar_l, text="/ ?")
             self.preview_total_lbl.pack(side="left")
-            ttk.Button(bar, text="Trang sau ▶", width=12,
+            ttk.Button(_bar_l, text="Trang sau ▶", width=12,
                        command=lambda: self.preview_goto(
-                           self._preview_page + 1)).pack(side="left", padx=(4, 0))
-            ttk.Button(bar, text="−", width=3,
-                       command=lambda: self.preview_zoom(0.8)).pack(
-                           side="right")
-            ttk.Button(bar, text="+", width=3,
-                       command=lambda: self.preview_zoom(1.25)).pack(
-                           side="right", padx=(0, 4))
-            ttk.Button(bar, text="Vừa ngang", width=10,
+                           self._preview_page + 1)).pack(side="left",
+                                                         padx=(4, 0))
+            _bar_r = ttk.Frame(bar)
+            _bar_r.pack(side="right")
+            self._preview_bar_r = _bar_r
+            self._preview_bar_wrapped = False
+            ttk.Button(_bar_r, text="Vừa ngang", width=10,
                        command=lambda: self.preview_zoom(None)).pack(
-                           side="right", padx=(0, 4))
+                           side="left")
+            ttk.Button(_bar_r, text="+", width=3,
+                       command=lambda: self.preview_zoom(1.25)).pack(
+                           side="left", padx=(4, 0))
+            ttk.Button(_bar_r, text="−", width=3,
+                       command=lambda: self.preview_zoom(0.8)).pack(
+                           side="left", padx=(4, 0))
+            bar.bind("<Configure>",
+                     lambda _e: self._fit_preview_bar(), add="+")
             wrap = ttk.Frame(mid)
             wrap.pack(fill="both", expand=True)
-            self.preview_canvas = tk.Canvas(wrap, bg="#666666", width=540,
+            self.preview_canvas = tk.Canvas(wrap, bg="#666666", width=440,
                                             highlightthickness=0)
             vsb = ttk.Scrollbar(wrap, orient="vertical",
                                 command=self.preview_canvas.yview)
@@ -256,60 +282,80 @@ class EditWindow(tk.Toplevel):
                 "<MouseWheel>",
                 lambda e: self.preview_canvas.yview_scroll(
                     -1 if e.delta > 0 else 1, "units"))
-            self.preview_note = ttk.Label(mid, text="", wraplength=460,
+            self.preview_note = ttk.Label(mid, text="", wraplength=400,
                                           justify="left")
+            mid.bind("<Configure>", lambda _e: mid.winfo_width() > 100
+                     and self.preview_note.configure(
+                         wraplength=max(160, mid.winfo_width() - 4)),
+                     add="+")
             self.preview_note.pack(fill="x", pady=(4, 0))
             body.add(mid, weight=4)
 
         right = ttk.Frame(body)
-        self.meta_lbl = ttk.Label(right, text="", wraplength=520,
+        self._right_pane = right
+        self.meta_lbl = ttk.Label(right, text="", wraplength=440,
                                   justify="left")
         self.meta_lbl.pack(fill="x", pady=(0, 4))
-        self.crop_lbl = ttk.Label(right, text="")
+        self.crop_lbl = ttk.Label(right, text="", wraplength=440,
+                                  justify="left")
         self.crop_lbl.pack(fill="x", pady=(0, 4))
         ttk.Label(right, text="Bản gốc:").pack(anchor="w")
-        self.orig_text = tk.Text(right, height=8, width=54, wrap="word",
+        self.orig_text = tk.Text(right, height=8, width=44, wrap="word",
                                  state="disabled")
         self.orig_text.pack(fill="both", expand=True)
         ttk.Label(right, text="Bản dịch (sửa tại đây):").pack(
             anchor="w", pady=(6, 0))
-        self.trans_text = tk.Text(right, height=9, width=54, wrap="word", undo=True)
+        self.trans_text = tk.Text(right, height=9, width=44, wrap="word", undo=True)
         self.trans_text.pack(fill="both", expand=True)
         self.trans_text.bind("<<Modified>>", self._on_modified)
-        self.note_lbl = ttk.Label(right, text="", wraplength=520,
+        self.note_lbl = ttk.Label(right, text="", wraplength=440,
                                   justify="left", foreground="#8a5a00")
+        right.bind("<Configure>", lambda _e: right.winfo_width() > 100
+                   and [w.configure(
+                       wraplength=max(160, right.winfo_width() - 4))
+                       for w in (self.meta_lbl, self.note_lbl,
+                                 self.crop_lbl)], add="+")
         self.note_lbl.pack(fill="x", pady=(4, 0))
         scope = ttk.Frame(right)
         scope.pack(fill="x", pady=(6, 0))
         self.scope_var = tk.StringVar(value="identical")
         ttk.Radiobutton(scope, text="Mọi chỗ giống hệt",
                         variable=self.scope_var,
-                        value="identical").pack(side="left")
+                        value="identical").grid(row=0, column=0, sticky="w")
         ttk.Radiobutton(scope, text="Chỉ chỗ này",
                         variable=self.scope_var,
-                        value="occurrence").pack(side="left", padx=(8, 0))
-        self.apply_lbl = ttk.Label(scope, text="")
-        self.apply_lbl.pack(side="left", padx=(8, 0))
+                        value="occurrence").grid(row=0, column=1,
+                                                 sticky="w", padx=(8, 0))
+        self.apply_lbl = ttk.Label(scope, text="", wraplength=180,
+                                   justify="left")
+        self.apply_lbl.grid(row=0, column=2, sticky="w", padx=(8, 0))
+        # 1.6.8.7: radio dau trang o HANG RIENG - ban cu cung hang 3 radio
+        # + nhan dem cho -> tran mep phai panel o 1520/1536/1280 (125%).
         self.hf_radio = ttk.Radiobutton(
             scope, text="Đầu trang theo mẫu (mọi số trang)",
             variable=self.scope_var, value="header_pattern")
-        self.hf_radio.pack(side="left", padx=(8, 0))
+        self.hf_radio.grid(row=1, column=0, columnspan=3, sticky="w",
+                           pady=(2, 0))
         note_row = ttk.Frame(right)
         note_row.pack(fill="x", pady=(6, 0))
         ttk.Label(note_row, text="Ghi chú:").pack(side="left")
         self.note_var = tk.StringVar()
-        note_ent = ttk.Entry(note_row, textvariable=self.note_var)
+        note_ent = ttk.Entry(note_row, textvariable=self.note_var, width=10)
         note_ent.pack(side="left", fill="x", expand=True, padx=(4, 4))
         note_ent.bind("<Return>", lambda _e: self.save_note())
-        ttk.Button(note_row, text="Lưu ghi chú", width=11,
+        ttk.Button(note_row, text="Lưu ghi chú", width=12,
                    command=self.save_note).pack(side="left")
-        ttk.Button(note_row, text="🔖 Dấu trang", width=11,
+        ttk.Button(note_row, text="🔖 Dấu trang", width=13,
                    command=self.toggle_bookmark).pack(side="left", padx=(4, 0))
         body.add(right, weight=3)
 
         self.status_lbl = ttk.Label(self, text="", wraplength=1140,
                                     justify="left")
         self.status_lbl.pack(side="bottom", fill="x", padx=8, pady=(0, 8))
+        self.bind("<Configure>", lambda _e: self.winfo_width() > 200
+                  and self.status_lbl.configure(
+                      wraplength=max(200, self.winfo_width() - 20)),
+                  add="+")
         btns = ttk.Frame(self)
         btns.pack(side="bottom", fill="x", padx=8, pady=(4, 4))
         self.btn_save = ttk.Button(btns, text="Lưu sửa (Ctrl+S)",
@@ -332,7 +378,8 @@ class EditWindow(tk.Toplevel):
         self.btn_export.pack(side="right")
         tools = ttk.Frame(self)
         tools.pack(side="bottom", fill="x", padx=8, pady=(0, 2))
-        for label, cmd in (
+        self._tools_frame = tools
+        _tool_defs = (
                 ("Tìm–thay toàn cuốn", self.bulk_replace_dialog),
                 ("Bảng thuật ngữ", self.terminology_dialog),
                 ("Kiểm nhất quán", self.consistency_dialog),
@@ -346,12 +393,47 @@ class EditWindow(tk.Toplevel):
                 ("Chế độ tối", self.toggle_dark),
                 ("A−", lambda: self.font_scale(0.9)),
                 ("A+", lambda: self.font_scale(1.1)),
-                ("Trợ giúp (F1)", self.show_help)):
-            ttk.Button(tools, text=label, command=cmd).pack(
-                side="left", padx=(0, 4))
+                ("Trợ giúp (F1)", self.show_help))
+        # 1.6.8.7: 14 nut cong cu chia 2 hang - ban cu 1 hang tran mep
+        # phai o cua so 1520/1536/1280 (nut Tro giup/A+ bi cut, 125%).
+        _half = (len(_tool_defs) + 1) // 2
+        for _row_defs in (_tool_defs[:_half], _tool_defs[_half:]):
+            _trow = ttk.Frame(tools)
+            _trow.pack(fill="x", pady=(0, 2))
+            for label, cmd in _row_defs:
+                ttk.Button(_trow, text=label, command=cmd).pack(
+                    side="left", padx=(0, 4))
 
     def set_status(self, text):
         self.status_lbl.configure(text=text)
+
+    def _fit_preview_bar(self):
+        """Thanh xem truoc hep (cua so 1280 o 125%): cum nut phong to
+        xuong hang 2 thay vi bi ep/cut o mep phai; du rong ve lai 1 hang."""
+        bar = getattr(self, "_preview_bar", None)
+        if bar is None:
+            return
+        try:
+            w = bar.winfo_width()
+            if w <= 1:
+                return
+            need = (self._preview_bar_l.winfo_reqwidth()
+                    + self._preview_bar_r.winfo_reqwidth() + 8)
+            wrap = need > w
+            if wrap == self._preview_bar_wrapped:
+                return
+            self._preview_bar_wrapped = wrap
+            self._preview_bar_r.pack_forget()
+            self._preview_bar_l.pack_forget()
+            if wrap:
+                self._preview_bar_l.pack(side="top", anchor="w")
+                self._preview_bar_r.pack(side="top", anchor="e",
+                                         pady=(2, 0))
+            else:
+                self._preview_bar_l.pack(side="left")
+                self._preview_bar_r.pack(side="right")
+        except tk.TclError:
+            pass
 
     # -- danh muc ------------------------------------------------------------
     def load_catalog(self):
@@ -437,6 +519,15 @@ class EditWindow(tk.Toplevel):
             page = int(self.current["page"]) if self.current else \
                 int(state.get("page") or 1)
             self.preview_goto(page, seg=self.current)
+
+    def _reload_segments(self):
+        """Nap lai danh muc tu store; khong bao gio nhan danh muc bi rut
+        ngan hon danh muc dang co (luong dung lai trang xem truoc o nen
+        ghi de danh muc 1 trang trong luc chay - 1.6.8.7)."""
+        fresh = self.store.list_segments(self.book_id)
+        if len(fresh) >= len(self.segments):
+            self.segments = fresh
+        return self.segments
 
     def _filter_key(self):
         label = self.filter_var.get()
@@ -651,7 +742,12 @@ class EditWindow(tk.Toplevel):
             if str(self.src_path).lower().endswith(".pdf"):
                 UE.attach_page_geometry(self.store, self.book_id,
                                         self.src_path, page)
-                self.segments = self.store.list_segments(self.book_id)
+                _fresh = self.store.list_segments(self.book_id)
+                # 1.6.8.7: khong nap danh muc bi rut ngan (luong dung lai
+                # trang xem truoc o nen co the ghi de danh muc 1 trang
+                # trong luc dang chay) - giu danh muc day du dang co.
+                if len(_fresh) >= len(self.segments):
+                    self.segments = _fresh
                 if self.current:
                     fresh = next((s for s in self.segments
                                   if s["seg_key"] ==
@@ -790,13 +886,8 @@ class EditWindow(tk.Toplevel):
             self._show_segment(seg)
         finally:
             self._syncing_preview = False
-        self._display_rows = []
-        self._dark = False
-        self._font_scale = 1.0
-        self._bilingual = False
-        self._src_img = None
-        self._crop_img = None
-        self._last_bulk_edit_ids = []
+        # 1.6.8.7: KHONG reset _display_rows/_dark/_font_scale/_bilingual/anh/_last_bulk_edit_ids o day - ban cu xoa
+        # sach sau luu/bam trang lam bam dong + Alt+mui ten chet toi khi loc lai (MAJOR 4 retest 1.6.8.6).
         self._render_preview(scroll_seg=seg)
         self.open_edit_popup(seg, event.x_root, event.y_root)
 
@@ -914,7 +1005,7 @@ class EditWindow(tk.Toplevel):
             self.app.add_book_glossary_term(
                 self.src_path, orig, " ".join(str(edited).split()))
         self._dirty = False
-        self.segments = self.store.list_segments(self.book_id)
+        self._reload_segments()
         note = UE.number_mismatch(seg["orig"], edited)
         self.set_status(
             "Đã lưu sửa — đoạn hết vàng"
@@ -926,13 +1017,8 @@ class EditWindow(tk.Toplevel):
             self.refresh_list(keep_key=seg["seg_key"])
         finally:
             self._syncing_preview = False
-        self._display_rows = []
-        self._dark = False
-        self._font_scale = 1.0
-        self._bilingual = False
-        self._src_img = None
-        self._crop_img = None
-        self._last_bulk_edit_ids = []
+        # 1.6.8.7: KHONG reset _display_rows/_dark/_font_scale/_bilingual/anh/_last_bulk_edit_ids o day - ban cu xoa
+        # sach sau luu/bam trang lam bam dong + Alt+mui ten chet toi khi loc lai (MAJOR 4 retest 1.6.8.6).
         saved = next((s for s in self.segments
                       if s["seg_key"] == seg["seg_key"]), seg)
         if self._preview_pdf:
@@ -950,6 +1036,14 @@ class EditWindow(tk.Toplevel):
         self.set_status(
             f"Đã lưu sửa trang {page} — đang dựng lại trang để xem "
             "trước chính xác (0 lượt Google/Lens)…")
+        # 1.6.8.7: chup danh muc truoc khi dung lai 1 trang - pha ghi
+        # cua trang don co the ghi de danh muc ca cuon thanh 1 trang
+        # (do that: 4 doan -> 1 doan sau 2 lan luu, dieu huong chet).
+        _snap = list(self.segments)
+        try:
+            _meta = self.store.catalog_meta(self.book_id) or {}
+        except Exception:  # noqa: BLE001
+            _meta = {}
 
         def work():
             try:
@@ -968,6 +1062,15 @@ class EditWindow(tk.Toplevel):
                     self.src_path, self._preview_pdf, dst,
                     self.app.translator, opts, page,
                     tesseract_cmd=tesseract)
+                try:
+                    _now = self.store.list_segments(self.book_id)
+                    if _snap and len(_now) < len(_snap):
+                        self.store.replace_segments(
+                            self.book_id, _snap,
+                            fingerprint=_meta.get("fingerprint"),
+                            source=_meta.get("source") or "")
+                except Exception:  # noqa: BLE001
+                    pass
                 self._ui_queue.put(lambda: self._preview_rebuilt(dst, page))
             except Exception as e:  # noqa: BLE001
                 self._ui_queue.put(lambda e=e: self.set_status(
@@ -996,7 +1099,7 @@ class EditWindow(tk.Toplevel):
         if not self.current:
             return
         if self.store.undo_last(self.book_id, self.current["orig"]):
-            self.segments = self.store.list_segments(self.book_id)
+            self._reload_segments()
             self.set_status("Đã hoàn tác lần sửa gần nhất của đoạn này "
                             "(lịch sử vẫn giữ).")
             self.refresh_list(keep_key=self.current["seg_key"])
@@ -1007,7 +1110,7 @@ class EditWindow(tk.Toplevel):
         if not self.current:
             return
         self.store.mark_reviewed(self.book_id, self.current["seg_key"], True)
-        self.segments = self.store.list_segments(self.book_id)
+        self._reload_segments()
         self.set_status("Đã đánh dấu đoạn là đã soát.")
         self.refresh_list(keep_key=self.current["seg_key"])
 
@@ -1064,7 +1167,7 @@ class EditWindow(tk.Toplevel):
                 return
             self.store.backup_rotate()
             self.store.restore_history(hist[sel[0]]["id"])
-            self.segments = self.store.list_segments(self.book_id)
+            self._reload_segments()
             self.set_status("Đã khôi phục bản sửa từ lịch sử.")
             self.refresh_list()
             win.destroy()
@@ -1092,7 +1195,7 @@ class EditWindow(tk.Toplevel):
             parent=self, filetypes=[("JSON", "*.json")])
         if path:
             n = self.store.import_json(path, self.book_id)
-            self.segments = self.store.list_segments(self.book_id)
+            self._reload_segments()
             self.set_status(f"Đã nạp {n} bản sửa từ {path} "
                             "(đã sao lưu xoay vòng trước khi nạp).")
             self.refresh_list()
@@ -1150,7 +1253,7 @@ class EditWindow(tk.Toplevel):
         if self.current:
             self.store.mark_reviewed(self.book_id,
                                      self.current["seg_key"], True)
-            self.segments = self.store.list_segments(self.book_id)
+            self._reload_segments()
         self.next_yellow()
         stats = UE.reviewed_stats(self.segments)
         self.set_status(f"Đã soát {stats['reviewed']}/{stats['total']} "
@@ -1161,7 +1264,7 @@ class EditWindow(tk.Toplevel):
             return
         self.store.set_note(self.book_id, self.current["seg_key"],
                             self.note_var.get().strip())
-        self.segments = self.store.list_segments(self.book_id)
+        self._reload_segments()
         self.set_status("Đã lưu ghi chú cá nhân cho đoạn (xuất riêng, "
                         "không vào file dịch).")
 
@@ -1173,7 +1276,7 @@ class EditWindow(tk.Toplevel):
                          .split())[:90]
         self.store.set_bookmark(self.book_id, seg["seg_key"], seg["page"],
                                 title, on=not seg.get("bookmarked"))
-        self.segments = self.store.list_segments(self.book_id)
+        self._reload_segments()
         self.set_status("Đã bỏ dấu trang." if seg.get("bookmarked")
                         else "Đã đánh dấu trang — xem ở Mục lục cá nhân.")
         self.refresh_list(keep_key=seg["seg_key"])
@@ -1190,8 +1293,9 @@ class EditWindow(tk.Toplevel):
                 self.crop_lbl.configure(image="", text="")
                 return
             img = tk.PhotoImage(data=png)
-            # thu nho neu qua rong cho cot phai
-            while img.width() > 520 and img.width() > 2:
+            # thu nho neu qua rong cho cot phai (1.6.8.7: cot phai o
+            # cua so 1280 chi ~411px, anh 520 bi cut mep phai)
+            while img.width() > 400 and img.width() > 2:
                 img = img.subsample(2, 2)
             self._crop_img = img
             self.crop_lbl.configure(image=img, text="")
@@ -1252,14 +1356,14 @@ class EditWindow(tk.Toplevel):
             src=opts.get("src_lang", "auto"),
             dst=opts.get("dst_lang", "vi"))
         self._last_bulk_edit_ids = ids
-        self.segments = self.store.list_segments(self.book_id)
+        self._reload_segments()
         self.refresh_list()
         if messagebox.askyesno(
                 "Tìm–thay xong",
                 f"Đã thay {n_occ} chỗ trong {n_seg} đoạn. "
                 "Hoàn tác toàn bộ lần thay này?", parent=self):
             undone = UE.bulk_replace_undo(self.store, ids)
-            self.segments = self.store.list_segments(self.book_id)
+            self._reload_segments()
             self.refresh_list()
             self.set_status(f"Đã hoàn tác {undone} đoạn của lần tìm–thay.")
         else:
@@ -1332,7 +1436,7 @@ class EditWindow(tk.Toplevel):
                     self.store, self.book_id, self.segments, orig, chosen,
                     src=opts.get("src_lang", "auto"),
                     dst=opts.get("dst_lang", "vi"))
-                self.segments = self.store.list_segments(self.book_id)
+                self._reload_segments()
                 self.refresh_list()
                 self.set_status("Đã chốt một bản dịch cho mọi chỗ giống hệt.")
         self._list_dialog(
@@ -1687,7 +1791,7 @@ class EditWindow(tk.Toplevel):
             + (f" · dựng lại trang {', '.join(map(str, pages))}, "
                "trang khác chép nguyên" if pages else "")
             + " · 0 lượt Google/Lens.")
-        self.segments = self.store.list_segments(self.book_id)
+        self._reload_segments()
         self.refresh_list()
 
     def _reexport_failed(self, e):

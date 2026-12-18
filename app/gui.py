@@ -1352,12 +1352,20 @@ def _enable_windows_dpi_awareness():
     try:
         import ctypes
 
-        try:
-            ctypes.windll.shcore.SetProcessDpiAwareness(1)
-        except Exception:
+        # 1.6.8.7: SetProcessDpiAwareness tra HRESULT chu khong nem loi -
+        # ban cu khong kiem nen that bai (vd awareness da bi khoa) van
+        # tuong thanh cong, cua so/co chu lech ti le o 125% va nut o mep
+        # phai bi cat. That bai thi thu SetProcessDPIAware.
+        _hr = ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        if _hr != 0:
             ctypes.windll.user32.SetProcessDPIAware()
     except Exception:
-        pass
+        try:
+            import ctypes
+
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
 
 
 _AUDIT_CODE_RE = re.compile(r"\[[EW]-[A-Z]+(?:-[A-Z0-9]+)*\]\s*")  # B5: ma kiem chung trong bao cao
@@ -7723,6 +7731,8 @@ class App(_BASE_TK):
         self._footer = foot
         run = ttk.Frame(foot)
         run.pack(fill="x", padx=4, pady=(4, 2))
+        self._run_frame = run
+        self._progress_wrapped = False
         self._run_row1 = ttk.Frame(run)
         self._run_row1.pack(side="left")
         self.btn_start = ttk.Button(
@@ -7772,6 +7782,7 @@ class App(_BASE_TK):
         self.btn_export_now.pack(side="left", padx=3)
         self.progress = ttk.Progressbar(run, mode="determinate")
         self.progress.pack(side="left", fill="x", expand=True, padx=(10, 3))
+        run.bind("<Configure>", lambda _e: self._fit_run_row(), add="+")
         # Dong duoi: buoc hien tai (% + viec dang lam, chu dam) ben trai,
         # trang X/Y + thoi gian con lai ben phai.
         _st = ttk.Frame(foot)
@@ -7901,14 +7912,14 @@ class App(_BASE_TK):
             anchor="w", pady=(0, 2)
         )
         self.orig_text = ScrolledText(
-            right, height=5, wrap="word", font=_ui_font(11), undo=True, maxundo=-1, autoseparators=True
-        )  # G9: Ctrl+Z / Ctrl+Y
+            right, height=5, width=40, wrap="word", font=_ui_font(11), undo=True, maxundo=-1, autoseparators=True
+        )  # G9: Ctrl+Z / Ctrl+Y; width=40 (1.6.8.7) khong keo reqwidth cua so
         self.orig_text.pack(fill="both", expand=True)
         ttk.Label(right, text=self.t("lbl_trans"), style="Heading.TLabel").pack(
             anchor="w", pady=(4, 2)
         )
         self.trans_text = ScrolledText(
-            right, height=5, wrap="word", font=_ui_font(11), undo=True, maxundo=-1, autoseparators=True
+            right, height=5, width=40, wrap="word", font=_ui_font(11), undo=True, maxundo=-1, autoseparators=True
         )
         self.trans_text.pack(fill="both", expand=True)
         self._bind_undo(self.orig_text)
@@ -7981,7 +7992,7 @@ class App(_BASE_TK):
             anchor="w", pady=(0, 2)
         )
         self.review_text = ScrolledText(
-            rf, wrap="word", font=_mono_font(11), undo=True, maxundo=-1, autoseparators=True
+            rf, width=40, wrap="word", font=_mono_font(11), undo=True, maxundo=-1, autoseparators=True
         )  # G9
         # T5: danh sach "Tu can xem lai" pack o DAY khung TRUOC o chu (o chu gian ra
         # sau) - truoc day o chu chiem het chieu cao, danh sach bi day ra ngoai man
@@ -9473,12 +9484,21 @@ class App(_BASE_TK):
         box = ttk.Frame(parent)
         box.pack(side="right", padx=(6, 3))
         self._range_frame = box
+        # 1.6.8.7 (MAJOR 1): 2 cum con - cum chon (Xuat ra/Trang) va cum
+        # nut (Chuong/Cho vang/Dich thu). Cua so hep thi cum nut xuong
+        # hang rieng thay vi tran mep phai (nut Cho vang khong bam duoc).
+        _top = ttk.Frame(box)
+        _top.pack(side="left")
+        self._range_top = _top
+        _btns = ttk.Frame(box)
+        _btns.pack(side="left")
+        self._range_btns = _btns
         # 1.6.8.2 (user 2026-12-07 20:35 .. 22:13): "Xuất ra:" canh "Trang:" (cung hang). Gia tri THEO LOAI file
         # trong danh sach (sach PDF / anh / Word-Excel-PowerPoint), nho rieng tung loai; doi duoc bat cu luc nao
         # (ca khi dang dich, sau khi xong - file da xong tu lam them dinh dang moi tu ban dich da luu).
-        self._outfmt_lbl = ttk.Label(box, text=self.t("lbl_out_format"))
+        self._outfmt_lbl = ttk.Label(_top, text=self.t("lbl_out_format"))
         self._outfmt_lbl.pack(side="left", padx=(0, 4))
-        self.outfmt_combo = ttk.Combobox(box, values=[], state="readonly", width=19)
+        self.outfmt_combo = ttk.Combobox(_top, values=[], state="readonly", width=19)
         self.outfmt_combo.pack(side="left", padx=(0, 10))
         self.outfmt_combo.bind("<<ComboboxSelected>>", self._on_outfmt_pick, add="+")
         self._outfmt_entries = []  # [(nhan, {loai: gia tri})] dang hien
@@ -9487,9 +9507,17 @@ class App(_BASE_TK):
         # Dong xam duoi hang nut: 1.6.8.3 N6 - LUON hien "Sẽ ra: ten (dang) · thu muc" (tinh bang quy uoc ten pha xuat).
         self.outfmt_line = ttk.Label(parent.master, text="", style="Muted.TLabel", wraplength=760, justify="right")
         self._outfmt_line_parent_bar = parent
-        self._range_lbl = ttk.Label(box, text=self.t("lbl_page_range"))
+        _card, _line = parent.master, self.outfmt_line
+        _card.bind(
+            "<Configure>",
+            lambda _e, c=_card, ln=_line: c.winfo_width() > 100
+            and ln.winfo_exists()
+            and ln.configure(
+                wraplength=min(760, max(200, c.winfo_width() - 24))),
+            add="+")
+        self._range_lbl = ttk.Label(_top, text=self.t("lbl_page_range"))
         self._range_lbl.pack(side="left", padx=(0, 4))
-        self.range_combo = ttk.Combobox(box, values=[self.t("range_all")], width=11)
+        self.range_combo = ttk.Combobox(_top, values=[self.t("range_all")], width=11)
         self.range_combo.set(self.t("range_all"))
         self.range_combo.pack(side="left")
         self._range_from_state = None
@@ -9500,20 +9528,27 @@ class App(_BASE_TK):
         # 1.6.8 lean 5: dich thu 3 trang + uoc tinh thoi gian ca sach
         # E1/E5 (1.6.8.4): danh sach chuong (bam -> chon khoang trang chuong)
         # + danh sach cho vang theo trang (bam -> nhay toi trang).
-        self.btn_chapters = ttk.Button(box, text=self.t("btn_chapters"), command=self._show_chapters)
+        self.btn_chapters = ttk.Button(_btns, text=self.t("btn_chapters"), command=self._show_chapters)
         self.btn_chapters.pack(side="left", padx=(6, 0))
-        self.btn_yellow = ttk.Button(box, text=self.t("btn_yellow_list"), command=self._show_yellow_list)
+        self.btn_yellow = ttk.Button(_btns, text=self.t("btn_yellow_list"), command=self._show_yellow_list)
         self.btn_yellow.pack(side="left", padx=(4, 0))
-        self.btn_trial = ttk.Button(box, text=self.t("btn_trial"), command=self._trial_start)
+        self.btn_trial = ttk.Button(_btns, text=self.t("btn_trial"), command=self._trial_start)
         self.btn_trial.pack(side="left", padx=(6, 0))
         self._trial = None
         # 1.6.8.2: cua so HEP (vd 1000 px o 125%) khong du 1 hang -> khung "Xuất ra / Trang" xuong hang rieng ben
         # phai (khong cat nut "Dịch thử 3 trang"); du rong -> ve lai cung hang. Cua so thuong (>= ~1280 o 125%) 1 hang.
         self._range_wrapped = False
+        self._range_state = 0  # 0=cung hang, 1=hop xuong hang, 2=tach 2 hang
         parent.bind("<Configure>", lambda _e: self._fit_range_row(), add="+")
         return box
 
     def _fit_range_row(self):
+        """1.6.8.7 (MAJOR 1): 3 trang thai theo be ngang that cua hang nut:
+        0 du rong - hop Xuat ra/Trang/Chuong/Cho vang/Dich thu cung hang
+        voi nut Them file; 1 hep - ca hop xuong hang duoi can phai;
+        2 rat hep (hop tu no da rong hon hang) - cum nut Chuong/Cho vang/
+        Dich thu xuong hang rieng. Moi trang thai nut Cho vang deu nam
+        trong cua so, bam chuot duoc (khong phai Tab)."""
         box = getattr(self, "_range_frame", None)
         if box is None:
             return
@@ -9524,22 +9559,64 @@ class App(_BASE_TK):
                 return
             others = [c for c in qbar.pack_slaves() if c is not box]
             left = sum(c.winfo_reqwidth() + 6 for c in others)
-            need = left + box.winfo_reqwidth() + 12
-            wrap = need > w
-            if wrap == self._range_wrapped:
+            top_req = self._range_top.winfo_reqwidth()
+            btns_req = self._range_btns.winfo_reqwidth()
+            box_req = top_req + btns_req
+            if left + box_req + 12 <= w:
+                state = 0
+            elif box_req + 12 <= w:
+                state = 1
+            else:
+                state = 2
+            if state == getattr(self, "_range_state", 0):
                 return
-            self._range_wrapped = wrap
+            self._range_state = state
+            self._range_wrapped = state != 0
             infos = [(c, c.pack_info()) for c in others]
             for c, _i in infos:
                 c.pack_forget()
             box.pack_forget()
-            if wrap:  # goi truoc = hang duoi tron chieu ngang (thu tu pack quyet dinh)
+            self._range_top.pack_forget()
+            self._range_btns.pack_forget()
+            if state == 2:
+                self._range_top.pack(side="top", anchor="e")
+                self._range_btns.pack(side="top", anchor="e", pady=(2, 0))
+            else:
+                self._range_top.pack(side="left")
+                self._range_btns.pack(side="left")
+            if state != 0:  # goi truoc = hang duoi (thu tu pack quyet dinh)
                 box.pack(side="bottom", anchor="e", padx=(6, 3), pady=(2, 0))
             for c, i in infos:
                 i.pop("in", None)
                 c.pack(**i)
-            if not wrap:
+            if state == 0:
                 box.pack(side="right", padx=(6, 3))
+        except tk.TclError:
+            pass
+
+    def _fit_run_row(self):
+        """1.6.8.7: hang nut Dich hep -> thanh tien do xuong hang rieng
+        tron be ngang thay vi bi ep con 0/cut mep phai."""
+        run = getattr(self, "_run_frame", None)
+        if run is None:
+            return
+        try:
+            w = run.winfo_width()
+            if w <= 1:
+                return
+            wrap = w < self._run_row1.winfo_reqwidth() + 170
+            if wrap == self._progress_wrapped:
+                return
+            self._progress_wrapped = wrap
+            self.progress.pack_forget()
+            self._run_row1.pack_forget()
+            if wrap:
+                self._run_row1.pack(side="top", anchor="w")
+                self.progress.pack(side="top", fill="x", padx=3, pady=(4, 0))
+            else:
+                self._run_row1.pack(side="left")
+                self.progress.pack(side="left", fill="x", expand=True,
+                                   padx=(10, 3))
         except tk.TclError:
             pass
 
@@ -17759,7 +17836,7 @@ class App(_BASE_TK):
         # (nut Tra nghia / Luu vao tu vung khong bam duoc). O chu van gian
         # het cho trong nho expand=True.
         self.read_orig = ScrolledText(
-            lf, wrap="word", font=_ui_font(12), state="disabled", height=8
+            lf, wrap="word", font=_ui_font(12), state="disabled", height=8, width=40
         )
         self.read_orig.pack(fill="both", expand=True)
         mid.add(lf, weight=1)
@@ -17768,7 +17845,7 @@ class App(_BASE_TK):
             anchor="w", pady=(0, 2)
         )
         self.read_trans = ScrolledText(
-            rf, wrap="word", font=_ui_font(12), state="disabled", height=8
+            rf, wrap="word", font=_ui_font(12), state="disabled", height=8, width=40
         )
         self.read_trans.pack(fill="both", expand=True)
         mid.add(rf, weight=1)
@@ -17963,10 +18040,10 @@ class App(_BASE_TK):
             bar, text=self.t("btn_translate_pasted"), command=self._quick_translate_text
         ).pack(side="left", padx=3)
         ttk.Label(t, text=self.t("lbl_quick_in"), style="Heading.TLabel").pack(anchor="w", padx=10)
-        self.quick_in = ScrolledText(t, height=8, wrap="word", font=_ui_font(11))
+        self.quick_in = ScrolledText(t, height=8, width=40, wrap="word", font=_ui_font(11))
         self.quick_in.pack(fill="x", padx=10, pady=4)
         ttk.Label(t, text=self.t("lbl_quick_out"), style="Heading.TLabel").pack(anchor="w", padx=10)
-        self.quick_out = ScrolledText(t, height=10, wrap="word", font=_ui_font(11))
+        self.quick_out = ScrolledText(t, height=10, width=40, wrap="word", font=_ui_font(11))
         self.quick_out.pack(fill="both", expand=True, padx=10, pady=4)
 
     def _quick_ocr_image(self, img):

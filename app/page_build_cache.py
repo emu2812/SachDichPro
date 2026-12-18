@@ -1,18 +1,14 @@
-"""1.6.8.6 B: nho trang PDF da dung + da qua cong kiem (export-anytime).
+"""1.6.8.6 B + 1.6.8.7: nho trang PDF da dung + da qua cong kiem.
 
-Xuat lai phan da dich (cache-only) truoc day dung lai + kiem lai tung
-trang (~15 s/trang sach that) du ban dich khong doi. Module nay luu
-trang da dung xong (PDF 1 trang, sau to vang) kem "delta" bao cao cua
-dung trang do, khoa theo:
-- van tay S6 cua trang goc (output_audit._page_fingerprint),
-- toan bo opts anh huong dau ra + cai dat translator + book_id,
-- trang thai file ban dich da luu (translate_cache.db, user_edits.db:
-  kich thuoc + mtime) - ban sua/TM doi thi khoa doi, khong phuc vu trang cu,
-- phien ban app.
-Chi dung cho xuat cache-only (ban dich da co, 0 luot Google/Lens): ban
-dich cua trang xac dinh boi du lieu da luu o tren. Trang nao delta bao
-cao khong mo ta duoc chac chan (kieu la, sua tai cho) thi KHONG nho -
-dung lai nhu cu, khong doan.
+Trang duoc nho NGAY trong dot dich thuong (truoc day chi nho khi xuat
+cache-only nen xuat-ngay lan dau dung lai ca khoang ~800 s du sach
+vua dich xong). Khoa theo van tay trang goc + opts + cai dat +
+book_id + phien ban app. KHONG khoa theo trang thai TM/edits toan
+cuc (mtime doi moi lan luu sua/dich them lam vo nho moi trang):
+thay vao do, khi tai dung o xuat cache-only, delta duoc kiem chung
+tung doan (ban sua tay moi/xoa, doan giu goc nay da co ban dich,
+trang offline tam -> dung lai that, xem pdf_translate._pbc_delta_valid).
+Trang nao delta bao cao khong mo ta duoc chac chan thi KHONG nho.
 Tran 300 MB, don cu nhat nhu nho anh da ve (pic_redraw).
 """
 import copy
@@ -73,18 +69,21 @@ def make_key(src_page, pno, opts, translator, state_sig=None):
         from . import config
         from .output_audit import _page_fingerprint
 
+        # _cache_only chi la che do xuat (dot dich thuong khong co,
+        # xuat-ngay co): de trong khoa thi trang nho luc dich khong
+        # bao gio khop luc xuat (do Roitt 73-88: xuat lan dau dung
+        # lai ca 16 trang du cache day).
         drop = {"page_range", "word_struct_dir", "_word_only", "overwrite",
-                "_dnh_keep"}
+                "_dnh_keep", "_cache_only"}
         clean_opts = {k: v for k, v in (opts or {}).items() if k not in drop}
         payload = {
             "v": config.VERSION,
+            "pbc": 2,  # khoa 1.6.8.7: khong trang thai TM/edits toan cuc
             "pno": int(pno),
             "src_fp": _page_fingerprint(src_page),
             "opts": _jsonable(clean_opts),
             "settings": _jsonable(getattr(translator, "settings", {}) or {}),
             "book_id": getattr(translator, "_book_id", None),
-            "state": state_sig if state_sig is not None
-            else translation_state_sig(),
         }
         raw = json.dumps(payload, ensure_ascii=False, sort_keys=True,
                          default=repr).encode("utf-8", "replace")
@@ -94,9 +93,29 @@ def make_key(src_page, pno, opts, translator, state_sig=None):
 
 
 def snapshot(report):
-    """Chup bao cao truoc trang (bo khoa tam/chua doi tuong song)."""
-    return {k: copy.deepcopy(v) for k, v in (report or {}).items()
-            if k not in _TRANSIENT and not k.startswith("_ws")}
+    """Chup bao cao truoc trang (bo khoa tam). Chi sao nong khung
+    chua (list/dict/set/Counter): deepcopy toan bo bao cao moi trang
+    la O(trang^2) tren sach day (para_records/warnings phinh dan).
+    make_delta so sanh theo danh tinh truoc, chi deepcopy phan doi
+    cua dung trang nay."""
+    out = {}
+    for k, v in (report or {}).items():
+        if k in _TRANSIENT or k.startswith("_ws"):
+            continue
+        if isinstance(v, list):
+            out[k] = list(v)
+        elif isinstance(v, dict) and k in ("_fs_out", "_fs_src"):
+            out[k] = {kk: list(vv) if isinstance(vv, list) else vv
+                      for kk, vv in v.items()}
+        elif isinstance(v, dict):
+            out[k] = dict(v)
+        elif isinstance(v, set):
+            out[k] = set(v)
+        elif isinstance(v, Counter):
+            out[k] = Counter(v)
+        else:
+            out[k] = v
+    return out
 
 
 def _page_keys(pno):
@@ -141,7 +160,9 @@ def make_delta(before, report, pno):
                 delta["counters"][k] = d
         elif isinstance(after, list):
             prev_l = prev if isinstance(prev, list) else []
-            if after[:len(prev_l)] != prev_l:
+            if len(after) < len(prev_l) or any(
+                    a is not b and a != b
+                    for a, b in zip(after, prev_l)):
                 return None
             if len(after) > len(prev_l):
                 delta["lists"][k] = copy.deepcopy(after[len(prev_l):])
@@ -169,7 +190,8 @@ def make_delta(before, report, pno):
                 continue
             changed = {}
             for kk, vv in after.items():
-                if kk not in prev_d or prev_d[kk] != vv:
+                if kk not in prev_d or (prev_d[kk] is not vv
+                                        and prev_d[kk] != vv):
                     if kk not in keys:
                         return None
                     changed[kk] = copy.deepcopy(vv)
@@ -257,8 +279,13 @@ def put(key, pdf_bytes, delta, fingerprint):
                       ensure_ascii=False)
         os.replace(os.path.join(d, key + ".json.tmp"),
                    os.path.join(d, key + ".json"))
+        # Don tran theo dot: quet+stat ca thu muc moi trang la O(n^2)
+        # tren sach day. Chi quet khi du nhieu file de co the vuot tran.
+        names = os.listdir(d)
+        if len(names) < 400:
+            return True
         files = []
-        for f in os.listdir(d):
+        for f in names:
             fp = os.path.join(d, f)
             try:
                 files.append((os.path.getmtime(fp), os.path.getsize(fp), fp))

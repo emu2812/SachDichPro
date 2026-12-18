@@ -395,6 +395,12 @@ def recall_file_settings(store, path):
 
 # ---------------------------------------------------------------- changelog
 CHANGELOG = {
+    "1.6.8.7": [
+        "Sửa tay trong trình sửa không còn bị mất hay thoái lui khi xuất lại; đoạn đã sửa hết vàng thật trong file xuất.",
+        "Lưu hoặc bấm trang trong trình sửa không còn xoá trạng thái tối/phông/song ngữ; điều hướng Alt+mũi tên chạy tiếp bình thường.",
+        "Cửa sổ chính và trình sửa co giãn theo bề ngang màn hình, nút Chỗ vàng và các nút công cụ không còn bị cắt ở 125% hay màn hình hẹp.",
+        "Xuất lại sau khi sửa vài chỗ và Xuất file đã dịch lần đầu nhanh hơn nhiều nhờ tái dùng trang đã kiểm, vẫn không gọi thêm Google/Lens.",
+    ],
     "1.6.8.6": [
         "Xuất file đã dịch nhanh hơn: trang đã kiểm xong được dùng lại, tiến độ và thời gian còn lại đúng theo khoảng trang xuất.",
         "Bấm Tiếp tục khi chạm ngân sách không còn vượt trần ngày âm thầm; vượt trần được báo rõ số đã dùng và giới hạn của phiên đó.",

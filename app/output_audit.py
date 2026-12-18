@@ -1031,50 +1031,40 @@ def _audit_page_impl(sp, dp, pno, patches_by_page=None, stats=None, prot_rects=N
     return errors, warnings
 
 def _page_fingerprint(page):
-    """S6: van tay re cua trang chep nguyen (ngoai khoang dich): khung,
-    xoay, toan van chu, so anh hieu dung + khung anh, so net ve.
-    Khong render pixel, khong O(n^2) chong lan. Lech van tay -> trang
-    bi audit day du nhu cu (bat ban hong sua len sau lap)."""
+    """Van tay trang chep nguyen/tai dung (S6 + 1.6.8.7 MAJOR-5).
+
+    Ban cu trich span + net ve + GIAI MA PIXEL tung anh: do Roitt
+    578 trang, audit trang ngoai khoang ton ~100 s chi de bam van
+    tay 1152 trang. Ban nay bam luong noi dung trang (toan tu chu/
+    net ve/mau/vi tri - MuPDF giu nguyen byte khi chep trang/trich
+    trang nho, da do tren Roitt p1/2/36/72/73/80/88/89/200), font
+    (loai/ten/ma hoa), anh (khung + byte luong tho, khong giai ma),
+    chu thich va link. Lech van tay -> audit day du nhu cu."""
     import hashlib
     h = hashlib.sha256()
     h.update(("%.2f,%.2f,%d|" % (page.rect.width, page.rect.height,
                                   page.rotation)).encode())
-    h.update((page.get_text("text") or "").encode("utf-8", "replace"))
-    # Kiem toan dem 16/12: van tay cu mu voi khung che chu / trang-tren-
-    # trang / doi co chu. Them span (font/co/mau/khung), net ve (khung/
-    # mau/fill/do day), noi dung anh, chu thich va link.
     try:
-        for _b in (page.get_text("dict") or {}).get("blocks", []):
-            for _l in _b.get("lines", []) or []:
-                for _s in _l.get("spans", []) or []:
-                    _bb = _s.get("bbox") or (0, 0, 0, 0)
-                    h.update(("S%s|%.2f|%s|%.1f,%.1f,%.1f,%.1f|%s|" % (
-                        _s.get("font"), float(_s.get("size") or 0),
-                        _s.get("color"), _bb[0], _bb[1], _bb[2], _bb[3],
-                        _s.get("text") or "")).encode("utf-8", "replace"))
+        h.update(page.read_contents() or b"")
     except Exception:  # noqa: BLE001
-        h.update(b"S?")
+        h.update(b"C?")
+    try:
+        for _f in page.get_fonts(full=True):
+            h.update(("F%s|" % "|".join(str(x) for x in _f[1:6])
+                      ).encode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001
+        h.update(b"F?")
     try:
         for img in _effective_images(page):
             for r in page.get_image_rects(img[0]):
                 h.update(("I%.1f,%.1f,%.1f,%.1f|" % (r.x0, r.y0, r.x1, r.y1)).encode())
             try:
-                _pix = fitz.Pixmap(page.parent, img[0])
-                h.update(hashlib.sha256(_pix.samples or b"").digest())
-                h.update(("P%d,%d,%d|" % (_pix.width, _pix.height, _pix.n)).encode())
+                h.update(hashlib.sha256(
+                    page.parent.xref_stream_raw(img[0]) or b"").digest())
             except Exception:  # noqa: BLE001
                 h.update(b"P?")
     except Exception:  # noqa: BLE001
         h.update(b"I?")
-    try:
-        for _d in page.get_drawings():
-            _r = _d.get("rect")
-            h.update(("D%.1f,%.1f,%.1f,%.1f|%s|%s|%.2f|%s|" % (
-                _r.x0, _r.y0, _r.x1, _r.y1, _d.get("color"),
-                _d.get("fill"), float(_d.get("width") or 0),
-                _d.get("type"))).encode())
-    except Exception:  # noqa: BLE001
-        h.update(b"D?")
     try:
         for _a in (page.annots() or []):
             _r = _a.rect

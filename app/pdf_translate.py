@@ -3279,11 +3279,17 @@ def _translate_one(translator, text, src, dst, glossary, specialty, report=None,
     _key = (text, src, dst, specialty, str(where or ""))
     _hit = _rt["memo"].get(_key) if _rt is not None else None
     _flags = None
+    _ue = False
     try:
         if _hit is not None:
             if _hit[0] == "exc":
                 raise _hit[1]
             out, _flags = _hit[1], _hit[2]
+            # 1.6.8.7 MAJOR-3: memo phai nho ca co sua tay; truoc day
+            # doc last_user_edit cua doan khac sau memo hit nen doan
+            # da sua van vang (Roitt p36 review) hoac doan chua sua
+            # mat vang.
+            _ue = bool(_hit[3]) if len(_hit) > 3 else False
         else:
             if _rt is not None and _rt.get("retry"):
                 _rt["miss"] = _rt.get("miss", 0) + 1
@@ -3296,10 +3302,12 @@ def _translate_one(translator, text, src, dst, glossary, specialty, report=None,
                 if _seg_ctx is not None:
                     _seg_ctx.__enter__()
                 try:
+                    translator.last_user_edit = False
                     if hasattr(translator, "translate_paragraph"):
                         out = translator.translate_paragraph(text, src, dst, glossary, specialty)
                     else:
                         out = translator.translate_text(text, src, dst, glossary, specialty)
+                    _ue = bool(getattr(translator, "last_user_edit", False))
                 finally:
                     if _seg_ctx is not None:
                         _seg_ctx.__exit__(None, None, None)
@@ -3316,13 +3324,13 @@ def _translate_one(translator, text, src, dst, glossary, specialty, report=None,
                 _tr_counter(translator, "near_cache_count") - nc0,
             )
             if _rt is not None:
-                _rt["memo"][_key] = ("ok", out, _flags)
+                _rt["memo"][_key] = ("ok", out, _flags, _ue)
     except RuntimeError as e:
         _sp = _split_reject(translator, text, src, dst, glossary, specialty, e, report, where)
         if _sp is None:
             _raise_kept(e, report, where)
         out, _flags = _sp, (False, 0, False, None, False, 0)
-    _ue = bool(getattr(translator, "last_user_edit", False))
+        _ue = False
     if _ue:
         _flags = (False, 0, False, None, False, 0)  # sua tay = het vang, khong co phu
         if report is not None:
@@ -15046,21 +15054,104 @@ def _translate_pdf_layout_inner(
     except Exception as _e_tocq:  # noqa: BLE001 - chi la toi uu
         _silent(report, "toc_window", _e_tocq)
     _bulk_done = set()  # A2: trang ngoai khoang da chep ca cum
-    # 1.6.8.6 B: xuat cache-only (xuat phan da dich / ghi tiep / doi dinh
-    # dang) tai dung trang da dung + da qua cong kiem neu van tay trang
-    # goc + opts + trang thai ban dich da luu khong doi (page_build_cache).
-    # Word struct dang bat thi khong dung (Word can ban ghi cau truc tung
-    # trang, khong chi trang PDF da dung).
-    _pbc_on = bool(opts.get("_cache_only")) and not report.get("_ws_on") \
+    _built_since_spill = 0  # 1.6.8.7: spill theo trang DUNG THAT
+    # 1.6.8.6 B + 1.6.8.7 MAJOR-5: trang da dung + qua cong kiem duoc
+    # nho NGAY trong dot dich thuong (truoc day chi nho khi xuat
+    # cache-only, nen xuat-ngay lan dau dung lai 16 trang ~800 s du
+    # sach vua dich xong). Tai dung chi o xuat cache-only va phai qua
+    # kiem chung delta: ban sua tay moi/xoa, doan giu goc nay da co
+    # ban dich, trang offline/Lens cho -> dung lai that. Word struct
+    # dang bat thi khong dung (Word can ban ghi cau truc tung trang).
+    _pbc_put_on = not report.get("_ws_on") \
         and os.environ.get("SACHDICH_NO_PAGE_CACHE") != "1"
-    _pbc_state = None
-    if _pbc_on:
-        try:
-            from . import page_build_cache as _pbc_mod
+    _pbc_get_on = _pbc_put_on and bool(opts.get("_cache_only"))
 
-            _pbc_state = _pbc_mod.translation_state_sig()
-        except Exception:  # noqa: BLE001
-            _pbc_on = False
+    def _pbc_delta_valid(_delta, _pno):
+        try:
+            _ints = _delta.get("ints") or {}
+            if int(_ints.get("offline_blocks") or 0) or \
+                    int(_ints.get("mode3_offline_blocks") or 0):
+                return False  # ban offline tam, phai nang cap online
+            _lists = _delta.get("lists") or {}
+            if _lists.get("offline_block_list") or \
+                    _lists.get("ocr_lens_pending_pages") or \
+                    _lists.get("ocr_budget_pages"):
+                return False
+            _recs = []
+            for _kt, _kk, _vv in (_delta.get("dicts") or {}).get(
+                    "para_records") or []:
+                if int(_kk) == _pno + 1:
+                    _recs = _vv or []
+            _fold = lambda t: " ".join(str(t or "").split()).casefold()
+            # Trang nho da dung bang ban sua tay: para_records khong
+            # ghi co 'edited' cho than bai, delta chi co tap
+            # _user_edit_texts. Ban sua da xoa/hoan tac ma van tai
+            # dung thi ban sua cu song lai trong file xuat (do Roitt
+            # p80) -> kiem tap nay truoc.
+            for _src_e in (_delta.get("sets") or {}).get(
+                    "_user_edit_texts") or []:
+                if not hasattr(translator, "user_edit_lookup"):
+                    return False
+                with translator.segment_context(_pno + 1, None):
+                    if translator.user_edit_lookup(
+                            _src_e, opts.get("dst_lang", "vi")) is None:
+                        return False
+            for _rec in _recs:
+                _src_t = str(_rec.get("src_text") or "")
+                if not _src_t.strip():
+                    continue
+                _hit = None
+                if hasattr(translator, "user_edit_lookup"):
+                    with translator.segment_context(
+                            _pno + 1, _rec.get("id")):
+                        _hit = translator.user_edit_lookup(
+                            _src_t, opts.get("dst_lang", "vi"))
+                _trans_t = str(_rec.get("trans_text") or "")
+                if _hit is not None:
+                    _edited_t = str(_hit.get("edited_trans") or "")
+                    if not _edited_t or _fold(_edited_t) not in \
+                            _fold(_trans_t):
+                        return False  # sua tay moi chua vao trang nho
+                elif "edited" in (_rec.get("flags") or []):
+                    return False  # ban sua da xoa/hoan tac
+                elif str(_rec.get("status") or "") in (
+                        "kept", "kept_not_fit", "restored_original",
+                        "preserved_page"):
+                    # Doan giu goc luc dung trang: nay da co ban dich
+                    # luu thi dung lai de khong giu tieng Anh mai.
+                    _co = getattr(translator, "cache_only", None)
+                    _ru = getattr(translator, "reuse_flagged", None)
+                    if _co is not None and _ru is not None:
+                        with _co(), _ru(), translator.segment_context(
+                                _pno + 1, _rec.get("id")):
+                            _now = translator.translate_paragraph(
+                                _src_t, opts.get("src_lang", "auto"),
+                                opts.get("dst_lang", "vi"),
+                                dict(opts.get("glossary") or {}),
+                                opts.get("specialty", "general"))
+                        if _now and _fold(_now) != _fold(_src_t) and \
+                                _fold(_now) not in _fold(_trans_t):
+                            return False
+            for _item in _lists.get("pic_lines") or []:
+                if int(_item.get("page") or 0) != _pno + 1:
+                    continue
+                _hit = None
+                if hasattr(translator, "user_edit_lookup"):
+                    with translator.segment_context(
+                            _pno + 1, _item.get("seg_id")):
+                        _hit = translator.user_edit_lookup(
+                            str(_item.get("orig") or ""),
+                            opts.get("dst_lang", "vi"))
+                if _hit is not None and _fold(
+                        _hit.get("edited_trans")) not in _fold(
+                        _item.get("trans")):
+                    return False
+                if _hit is None and "edited" in (_item.get("flags")
+                                                 or []):
+                    return False
+            return True
+        except Exception:  # noqa: BLE001 - khong chac thi dung lai
+            return False
     for pno in range(len(doc)):
         if _range_sel is not None and pno not in _range_sel:
             if pno not in _bulk_done:
@@ -15072,21 +15163,27 @@ def _translate_pdf_layout_inner(
                 # den dung trang trong file ket qua vi so trang khong doi).
                 out.insert_pdf(doc, from_page=pno, to_page=_run_end - 1, links=1)
                 _bulk_done.update(range(pno, _run_end))
-                if isinstance(out, _SpillDoc) and _run_end < len(doc):
+                # 1.6.8.7 MAJOR-5: trang chep nguyen ca cum khong lam
+                # phinh RAM nhu trang dung that; spill o day ghi lai ca
+                # cuon (do Roitt: save la phan lon 556 s/2 trang sua).
+                # Chi spill khi da dung >=SPILL_EVERY trang that.
+                if _built_since_spill >= SPILL_EVERY and \
+                        isinstance(out, _SpillDoc) and _run_end < len(doc):
                     out.spill(dst_path, report)
+                    _built_since_spill = 0
                 if progress:
                     progress(_run_end, len(doc))
             continue
         _pbc_key = None
         _pbc_before = None
-        if _pbc_on and pno not in _m3_pages:
+        if _pbc_put_on and pno not in _m3_pages:
             try:
                 from . import page_build_cache as _pbc
 
                 if not list(doc[pno].widgets() or []):
-                    _pbc_key = _pbc.make_key(doc[pno], pno, opts, translator,
-                                             _pbc_state)
-                _got = _pbc.get(_pbc_key) if _pbc_key else None
+                    _pbc_key = _pbc.make_key(doc[pno], pno, opts, translator)
+                _got = _pbc.get(_pbc_key) \
+                    if _pbc_key and _pbc_get_on else None
                 if _got is not None:
                     _data, _delta, _fp = _got
                     _cached_doc = fitz.open(stream=_data, filetype="pdf")
@@ -15097,21 +15194,18 @@ def _translate_pdf_layout_inner(
                         _cached_doc.close()
                     from .output_audit import _page_fingerprint as _fp_fn
 
-                    if _fp and _fp_fn(out[pno]) == _fp:
-                        # Van tay S6 khop trang da qua cong -> khong dung
-                        # lai, khong kiem lai; bao cao cong dung delta trang.
+                    if _fp and _fp_fn(out[pno]) == _fp and \
+                            _pbc_delta_valid(_delta, pno):
+                        # Van tay khop + delta con dung (sua tay/ban
+                        # dich moi cho doan giu goc) -> khong dung lai,
+                        # khong kiem lai; bao cao cong dung delta trang.
                         _pbc.apply_delta(report, _delta)
                         report["pages_reused"] = int(
                             report.get("pages_reused") or 0) + 1
-                        if (pno + 1) % SPILL_EVERY == 0 \
-                                and pno + 1 < len(doc) \
-                                and isinstance(out, _SpillDoc):
-                            out.spill(dst_path, report)
                         if progress:
                             progress(pno + 1, len(doc))
                         continue
-                    out.delete_page(pno)  # lech van tay -> dung lai that
-                    _pbc_key = None
+                    out.delete_page(pno)  # lech van tay/delta -> dung lai
                 if _pbc_key:
                     _pbc_before = _pbc.snapshot(report)
             except Exception as _e_pbc:  # noqa: BLE001 - nho hong thi dung lai
@@ -15409,21 +15503,39 @@ def _translate_pdf_layout_inner(
                 from .output_audit import _page_fingerprint as _fp2
 
                 _delta2 = _pbc2.make_delta(_pbc_before, report, pno)
-                if _delta2 is not None:
+                # Trang tam (offline/Lens cho/het gio OCR) khong nho:
+                # lan xuat sau phai dung lai de nang cap, khong phuc
+                # vu ban tam mai.
+                if _delta2 is not None and not (
+                        int((_delta2.get("ints") or {}).get(
+                            "offline_blocks") or 0)
+                        or int((_delta2.get("ints") or {}).get(
+                            "mode3_offline_blocks") or 0)
+                        or (_delta2.get("lists") or {}).get(
+                            "offline_block_list")
+                        or (_delta2.get("lists") or {}).get(
+                            "ocr_lens_pending_pages")
+                        or (_delta2.get("lists") or {}).get(
+                            "ocr_budget_pages")):
                     _one = fitz.open()
                     try:
                         _one.insert_pdf(
                             out._d if isinstance(out, _SpillDoc) else out,
                             from_page=pno, to_page=pno, links=0)
-                        _bytes = _one.tobytes(garbage=3, deflate=True)
+                        _bytes = _one.tobytes(garbage=1, deflate=False)
                     finally:
                         _one.close()
                     _pbc2.put(_pbc_key, _bytes, _delta2, _fp2(out[pno]))
             except Exception as _e_pbc2:  # noqa: BLE001
                 _silent(report, "page_build_cache_put", _e_pbc2, pno)
-        # MEM (G11): moi SPILL_EVERY trang ghi tam file dich ra dia + mo lai (RAM phang).
-        if (pno + 1) % SPILL_EVERY == 0 and pno + 1 < len(doc) and isinstance(out, _SpillDoc):
+        # MEM (G11) + 1.6.8.7: spill sau SPILL_EVERY trang DUNG THAT
+        # (trang chep nguyen/tai dung khong tinh) - sach dich lien tuc
+        # van spill nhu cu, xuat khoang nho khong ghi lai ca cuon.
+        _built_since_spill += 1
+        if _built_since_spill >= SPILL_EVERY and pno + 1 < len(doc) \
+                and isinstance(out, _SpillDoc):
             out.spill(dst_path, report)
+            _built_since_spill = 0
         if _needs_ocr:  # MEM2 (G11): trang scan -> nha anh da giai ma trong store MuPDF
             _release_native_caches()
         if progress:

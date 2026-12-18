@@ -397,6 +397,31 @@ class EditStore:
                 r["containment_fraction"] = (
                     len(norm) / max(1, len(r["orig_norm"] or "")))
                 return r
+            # Chieu nguoc (1.6.8.7 MAJOR-2): don vi pha ghi GOP ca doan
+            # da sua + phan ke (tieu de/than) -> ban sua nam trong don
+            # vi. Ti le >=40% thi Translator dung ban sua cho ca don vi,
+            # nho hon thi dich thuong (khong nuot phan ke, khong mat
+            # ban dich da co).
+            reverse = []
+            for r in cand:
+                enorm = r["orig_norm"] or ""
+                if enorm not in norm:
+                    continue
+                if r["scope"] == "occurrence" and not (
+                        (seg_id and r["seg_id"] == seg_id)
+                        or (page is not None and r["page"] == page)):
+                    continue
+                reverse.append(r)
+            if reverse:
+                reverse.sort(key=lambda r: (-len(r["orig_norm"] or ""),
+                                            -float(r["ts"] or 0)))
+                r = dict(reverse[0])
+                r["norm_match"] = True
+                r["containment"] = True
+                r["reverse_containment"] = True
+                r["containment_fraction"] = (
+                    len(r["orig_norm"] or "") / max(1, len(norm)))
+                return r
             rows = []  # roi xuong mau dau trang o duoi
         if not rows:
             rows = []
@@ -793,6 +818,7 @@ class EditStore:
         notes = self.notes(book_id)
         marks = {b["seg_key"] for b in self.bookmarks(book_id)}
         edits = self.list_edits(book_id)
+        attached = set()
         by_exact, by_norm, by_hf = {}, {}, {}
         for e in edits:
             if e["scope"] == "occurrence":
@@ -835,6 +861,7 @@ class EditStore:
                 d["status"] = "edited"
                 d["reason_code"] = ""
                 d["flags"] = []
+                attached.add(hit["edit_id"])
             elif d.get("role") == "header_footer" and \
                     hf_pattern_key(d["orig"]) in by_hf:
                 e = by_hf[hf_pattern_key(d["orig"])]
@@ -843,16 +870,69 @@ class EditStore:
                 d["status"] = "edited"
                 d["reason_code"] = ""
                 d["flags"] = []
+                attached.add(e["edit_id"])
             out.append(d)
+        # 1.6.8.7 MAJOR-2: so pha ghi phan doan khac danh muc (khoi gop
+        # nhieu gach dau dong -> tung gach rieng) lam ban sua mo coi:
+        # edited 6->3 du ban sua con active. Ban sua chua gan duoc vao
+        # doan nao thi gan vao doan chong van ban nhat (chua nhau theo
+        # dang chuan hoa, occurrence dung trang) - chi 1 doan, khong
+        # nhan edited ra moi don vi con.
+        for e in edits:
+            if e["edit_id"] in attached or e["scope"] == "header_pattern":
+                continue
+            enorm = e["orig_norm"] or ""
+            if len(enorm) < 20:
+                continue
+            best, best_score = None, 0.0
+            for d in out:
+                if e["scope"] == "occurrence" and e["page"] is not None \
+                        and int(e["page"]) != int(d["page"]):
+                    continue
+                dnorm = norm_text(d["orig"])
+                if len(dnorm) < 20:
+                    continue
+                if dnorm in enorm or enorm in dnorm:
+                    score = min(len(dnorm), len(enorm)) / \
+                        max(len(dnorm), len(enorm))
+                    if score > best_score:
+                        best, best_score = d, score
+            if best is not None and not best.get("edited"):
+                best["edited"] = True
+                best["trans"] = e["edited_trans"]
+                best["status"] = "edited"
+                best["reason_code"] = ""
+                best["flags"] = []
+                attached.add(e["edit_id"])
         return out
 
     def unattached_edits(self, book_id):
-        """Ban sua khong con khop doan nao trong danh muc (phan doan doi)."""
+        """Ban sua khong con khop doan nao trong danh muc (phan doan doi).
+        Khop chua nhau (khoi gop <-> don vi con, dung trang voi
+        occurrence) cung tinh la da gan - cung luat list_segments."""
         segs = self.list_segments(book_id)
         norms = {norm_text(s["orig"]) for s in segs}
         exact = {s["orig"] for s in segs}
-        return [e for e in self.list_edits(book_id)
-                if e["orig_text"] not in exact and e["orig_norm"] not in norms]
+        out = []
+        for e in self.list_edits(book_id):
+            if e["orig_text"] in exact or e["orig_norm"] in norms:
+                continue
+            if e["scope"] == "header_pattern" and any(
+                    s.get("role") == "header_footer" and
+                    hf_pattern_key(s["orig"]) ==
+                    hf_pattern_key(e["orig_text"]) for s in segs):
+                continue
+            enorm = e["orig_norm"] or ""
+            if len(enorm) >= 20 and any(
+                    (e["scope"] != "occurrence" or e["page"] is None
+                     or int(e["page"]) == int(s["page"]))
+                    and len(norm_text(s["orig"])) >= 20
+                    and (norm_text(s["orig"]) in enorm
+                         or enorm in norm_text(s["orig"]))
+                    for s in segs):
+                continue
+            out.append(e)
+        return out
 
 
 def classify_segment(orig, trans, reason_code="", needs_review=False):
@@ -1464,9 +1544,41 @@ def persist_write_ledger(store, book_id, report, src_path="", opts=None,
             "reason_code": flags[0] if flags else "", "flags": flags,
             "meta": {"write_ledger": True, "label": True}})
     if rows:
+        _ledger_pages = sorted({int(r["page"]) for r in rows})
+        # 1.6.8.7 MAJOR-2: so pha ghi KHONG duoc lam mo coi ban sua tay.
+        # Don vi pha ghi phan doan khac danh muc (khoi gop -> tung gach)
+        # nen doan da sua cu khong con dong nao trung van ban: giu lai
+        # dung dong doan da sua do (trang/ma/khung/van goc) ben canh so
+        # moi, de edited/het vang va khung sua tren trang con nguyen.
+        try:
+            _represented = {norm_text(r["orig"]) for r in rows}
+            _keys = {(int(r["page"]), str(r["seg_id"])) for r in rows}
+            for _old in store.list_segments(book_id):
+                if not _old.get("edited"):
+                    continue
+                if norm_text(_old["orig"]) in _represented:
+                    continue
+                _seg = str(_old["seg_id"])
+                if (int(_old["page"]), _seg) in _keys:
+                    _seg = _seg + "-edit"
+                    while (int(_old["page"]), _seg) in _keys:
+                        _seg += "x"
+                _keys.add((int(_old["page"]), _seg))
+                _meta = dict(_old.get("meta") or {})
+                _meta["preserved_edit"] = True
+                rows.append({
+                    "page": int(_old["page"]), "seg_id": _seg,
+                    "role": _old.get("role") or "body",
+                    "bbox": _old.get("bbox"), "orig": _old["orig"],
+                    "trans": _old["trans"], "status": "edited",
+                    "reason_code": "", "flags": [], "meta": _meta})
+        except Exception:
+            pass  # bao toan la phu tro, khong lam hong ghi so
         fingerprint = catalog_fingerprint(book_id, src_path, opts, prev_out)
         if merge:
-            _pages = sorted({int(r["page"]) for r in rows})
+            # Chi thay trang co trong SO; dong bao toan ban sua o trang
+            # ngoai so chi upsert lai dung dong cu, khong xoa ca trang.
+            _pages = _ledger_pages
             store.delete_segment_pages(book_id, _pages)
             store.upsert_segments(book_id, rows)
             meta = store.catalog_meta(book_id) or {}
@@ -1715,15 +1827,321 @@ def unique_da_sua_path(dst):
     return cand
 
 
+def _patch_font_file(serif, bold, italic):
+    """File font viet ban sua va tai cho (khong nap pdf_translate nang).
+    Tra (fontname, fontfile) hoac (None, None)."""
+    names = []
+    if serif:
+        names = ["timesbi.ttf", "timesbd.ttf", "timesi.ttf", "times.ttf"] \
+            if bold and italic else \
+            ["timesbd.ttf", "times.ttf"] if bold else \
+            ["timesi.ttf", "times.ttf"] if italic else ["times.ttf"]
+        names += ["LiberationSerif-Regular.ttf"]
+    else:
+        names = ["arialbi.ttf", "arialbd.ttf", "ariali.ttf", "arial.ttf"] \
+            if bold and italic else \
+            ["arialbd.ttf", "arial.ttf"] if bold else \
+            ["ariali.ttf", "arial.ttf"] if italic else ["arial.ttf"]
+        names += ["DejaVuSans.ttf", "LiberationSans-Regular.ttf"]
+    for base in (r"C:\Windows\Fonts", "/usr/share/fonts/truetype/dejavu",
+                 "/usr/share/fonts/truetype/liberation",
+                 os.path.expanduser("~/.fonts")):
+        for name in names:
+            path = os.path.join(base, name)
+            if os.path.isfile(path):
+                try:
+                    from .fontfix import clean_font_path
+                    path = clean_font_path(path)
+                except Exception:
+                    pass
+                tag = "F-patch-" + ("serif" if serif else "sans") + \
+                    ("b" if bold else "") + ("i" if italic else "")
+                return tag, path
+    return None, None
+
+
+def _patch_wrap_height(font, text, width, size, lineheight=1.1):
+    """Chieu cao uoc tinh khi xuong dong text trong khung rong width."""
+    lines = 0
+    for para in str(text or "").split("\n"):
+        words = para.split()
+        if not words:
+            lines += 1
+            continue
+        cur = ""
+        for word in words:
+            trial = (cur + " " + word).strip()
+            if cur and font.text_length(trial, fontsize=size) > width:
+                lines += 1
+                cur = word
+            else:
+                cur = trial
+            while font.text_length(cur, fontsize=size) > width \
+                    and len(cur) > 1:
+                # Tu dai hon khung: insert_textbox tu ngat ky tu.
+                cut = max(1, int(len(cur) * width /
+                                 max(1.0, font.text_length(
+                                     cur, fontsize=size))))
+                lines += 1
+                cur = cur[cut:]
+        lines += 1
+    return lines * size * lineheight
+
+
+def _patch_edited_pdf(src_path, prev_out, dst_path, translator, opts,
+                      edited):
+    """Va tai cho dung doan da sua tren file DA GIAO (1.6.8.7
+    MAJOR-2/3/5). Goc loi: dung lai ca trang tu file goc phan doan
+    khac danh muc (khoi gop nhieu gach -> tung gach) nen ban sua mat,
+    doan ke thoai lui ve tieng Anh, vang khong het, va ton ~800 s cho
+    ca cuon (chep 576 trang + audit van tay + save garbage=3). Sua
+    tay chi doi dung 1 doan: xoa chu cu trong khung doan do tren ban
+    da giao, bo chu thich vang SachDich chong khung, viet ban sua
+    vao dung khung, luu tang dan. Trang/doan khac nguyen ven theo
+    byte, danh muc khong bi so pha ghi ghi de. Khong chac (chu trong
+    hinh, khong khung, trang xoay, ban sua dai khong vua khung o co
+    >=50% co goc, kiem chu sau va that bai) -> tra None, nguoi goi
+    dung lai trang nhu cu. Tra report dict hoac None."""
+    import fitz
+    try:
+        store = translator.edit_store()
+        book_id = getattr(translator, "book_id", None) or \
+            book_id_for_file(src_path)
+        segs = store.list_segments(book_id)
+    except Exception:
+        return None
+    edited_set = set(edited)
+    targets = [s for s in segs if s.get("edited")
+               and int(s.get("page") or 0) in edited_set]
+    if not targets:
+        return None
+    if {int(s["page"]) for s in targets} != edited_set:
+        return None  # trang co sua nhung khong gan duoc doan -> dung lai
+    if any(s.get("role") == "picture_text" or not s.get("bbox")
+           for s in targets):
+        return None
+    # Gop trung (identical nhieu dong danh muc cung khung/van sua).
+    seen, uniq = set(), []
+    for s in targets:
+        key = (int(s["page"]), tuple(round(float(v), 1)
+                                      for v in s["bbox"]), s["trans"])
+        if key not in seen:
+            seen.add(key)
+            uniq.append(s)
+    targets = uniq
+    tmp_dst = dst_path + ".patch.tmp.pdf"
+    _patch_done = False
+    try:
+        shutil.copyfile(prev_out, tmp_dst)
+        doc = fitz.open(tmp_dst)
+        try:
+            if doc.needs_pass or len(doc) < max(edited):
+                return None
+            dst_lang = str((opts or {}).get("dst_lang") or "vi")
+            patched = 0
+            removed_annots = 0
+            for seg in targets:
+                page = doc[int(seg["page"]) - 1]
+                if page.rotation:
+                    return None
+                rect = fitz.Rect(seg["bbox"])
+                if rect.is_empty or rect.width < 8 or rect.height < 6:
+                    return None
+                # Khung chu DA VE trong file giao co the rong hon khung
+                # goc (xuong dong lai): hop voi khoi chu chong khung
+                # danh muc >=30% dien tich nho hon, nhung khong nuot
+                # tam cua doan danh muc khac tren cung trang.
+                draw_rect = fitz.Rect(rect)
+                spans = []
+                # Hop theo DONG chu, khong theo khoi: get_text("dict")
+                # gop dong hai cot cung cao do thanh mot khoi rong ca
+                # trang (Roitt p88: khoi x=77..560 trong khi doan sua
+                # chi cot phai x=323..559) -> hop khoi nuot cot ke va
+                # va bi huy. Dong co tam trong khung danh muc (noi
+                # 3pt) moi thuoc doan da ve.
+                probe = rect + (-3, -3, 3, 3)
+                for block in page.get_text("dict").get("blocks", []):
+                    if block.get("type") != 0:
+                        continue
+                    for line in block.get("lines", []):
+                        lb = fitz.Rect(line["bbox"])
+                        center = fitz.Point((lb.x0 + lb.x1) / 2,
+                                            (lb.y0 + lb.y1) / 2)
+                        if center not in probe:
+                            continue
+                        draw_rect |= lb
+                        spans.extend(line.get("spans", []))
+                for other in segs:
+                    if other is seg or int(other.get("page") or 0) != \
+                            int(seg["page"]) or not other.get("bbox") \
+                            or other.get("edited"):
+                        continue
+                    ob = fitz.Rect(other["bbox"])
+                    center = fitz.Point((ob.x0 + ob.x1) / 2,
+                                        (ob.y0 + ob.y1) / 2)
+                    if center in draw_rect and center not in rect:
+                        return None  # hop khung nuot doan ke -> dung lai
+                # Co/font/mau chu da ve trong khung (theo so ky tu).
+                size, serif, bold, italic, color = 10.0, True, False, \
+                    False, (0, 0, 0)
+                if spans:
+                    by_size = {}
+                    chars = serif_c = bold_c = italic_c = 0
+                    colors = {}
+                    for sp in spans:
+                        n = len(str(sp.get("text") or "").strip())
+                        if not n:
+                            continue
+                        chars += n
+                        by_size[round(float(sp.get("size") or 10), 1)] = \
+                            by_size.get(round(float(
+                                sp.get("size") or 10), 1), 0) + n
+                        fname = str(sp.get("font") or "").lower()
+                        if any(h in fname for h in (
+                                "times", "serif", "roman", "georgia",
+                                "garamond", "cambria", "palatino")):
+                            serif_c += n
+                        if int(sp.get("flags") or 0) & 16 or \
+                                "bold" in fname:
+                            bold_c += n
+                        if int(sp.get("flags") or 0) & 2 or \
+                                "italic" in fname or "oblique" in fname:
+                            italic_c += n
+                        colors[int(sp.get("color") or 0)] = \
+                            colors.get(int(sp.get("color") or 0), 0) + n
+                    if by_size:
+                        size = max(by_size.items(),
+                                   key=lambda kv: kv[1])[0]
+                    if chars:
+                        serif = serif_c * 2 > chars
+                        bold = bold_c * 2 > chars
+                        italic = italic_c * 2 > chars
+                    if colors:
+                        c = max(colors.items(), key=lambda kv: kv[1])[0]
+                        color = ((c >> 16 & 255) / 255,
+                                 (c >> 8 & 255) / 255, (c & 255) / 255)
+                # Luon nhung font tu file: font con F-times/F-arial da
+                # nhung san tren trang la subset Identity-H, viet chu
+                # moi bang ten resource do cho chu trich xuat thanh
+                # ky tu thay the (do tren PC Roitt p36/p88) - kiem sau
+                # va bat duoc va huy va. Nhung lai font day du chi
+                # ~0,3 s/trang.
+                fontname, fontfile = _patch_font_file(serif, bold, italic)
+                if fontname is None and any(
+                        ord(ch) > 127 for ch in seg["trans"]):
+                    return None
+                if fontname is None:
+                    fontname = "hebo" if bold else "helv"
+                # Co chu vua khung: thu nho toi da 50% co goc, dai hon
+                # thi dung lai trang de pha ghi xep lai ca cot.
+                try:
+                    measure = fitz.Font(fontfile=fontfile) if fontfile \
+                        else fitz.Font(fontname="helv")
+                except Exception:
+                    measure = fitz.Font(fontname="helv")
+                use_size = float(size)
+                while use_size > max(4.0, size * 0.5) and \
+                        _patch_wrap_height(
+                            measure, seg["trans"], draw_rect.width,
+                            use_size) > draw_rect.height:
+                    use_size -= 0.5
+                if _patch_wrap_height(measure, seg["trans"],
+                                      draw_rect.width,
+                                      use_size) > draw_rect.height + 2:
+                    return None
+                # Bo chu thich vang SachDich chong khung doan da sua:
+                # luu sua = het vang trong FILE, khong chi danh muc.
+                for annot in list(page.annots() or []):
+                    info = annot.info or {}
+                    if "SachDich" not in str(info.get("title") or "") + \
+                            str(info.get("content") or ""):
+                        continue
+                    ar = annot.rect
+                    inter = ar & draw_rect
+                    center = fitz.Point((ar.x0 + ar.x1) / 2,
+                                        (ar.y0 + ar.y1) / 2)
+                    if center in draw_rect or (
+                            not inter.is_empty and inter.get_area() >=
+                            0.5 * max(1.0, ar.get_area())):
+                        page.delete_annot(annot)
+                        removed_annots += 1
+                page.add_redact_annot(draw_rect, fill=False)
+                try:
+                    page.apply_redactions(
+                        images=fitz.PDF_REDACT_IMAGE_NONE,
+                        graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+                        text=fitz.PDF_REDACT_TEXT_REMOVE)
+                except Exception:
+                    page.apply_redactions()
+                rc = page.insert_textbox(
+                    draw_rect, seg["trans"], fontsize=use_size,
+                    fontname=fontname, fontfile=fontfile, color=color,
+                    align=0,
+                    lineheight=1.1 if dst_lang.startswith("vi") else None)
+                if rc < 0:
+                    return None
+                # Kiem chu sau va: ban sua phai trich xuat duoc trong
+                # dung khung (bo dau cach/xuong dong khi so).
+                got = page.get_textbox(
+                    draw_rect + (-2, -2, 2, 2))
+                fold = lambda t: re.sub(r"[^\w]", "", str(t or ""),
+                                        flags=re.UNICODE).casefold()
+                if fold(seg["trans"]) not in fold(got):
+                    return None
+                patched += 1
+            try:
+                doc.saveIncr()
+            except Exception:
+                tmp2 = dst_path + ".patch2.tmp.pdf"
+                doc.save(tmp2, garbage=1, deflate=False)
+                doc.close()
+                os.replace(tmp2, tmp_dst)
+                doc = fitz.open(tmp_dst)
+            npages = len(doc)
+        finally:
+            try:
+                doc.close()
+            except Exception:
+                pass
+        os.replace(tmp_dst, dst_path)
+        _patch_done = True
+    except Exception:
+        return None
+    finally:
+        if not _patch_done:
+            try:
+                os.remove(tmp_dst)
+            except OSError:
+                pass
+    return {"pages": npages, "edited_pages": edited,
+            "rebuild_mode": "edited_pages_only",
+            "patch_mode": "in_place", "patched_segments": patched,
+            "removed_yellow_annots": removed_annots,
+            "translated_blocks": patched, "skipped_blocks": 0,
+            "flag_marks": 0, "warnings": [], "status": "ok",
+            "output_path": dst_path}
+
+
 def rebuild_pdf_edited(src_path, prev_out, dst_path, translator, opts,
                        edited_pages, tesseract_cmd=None, progress=None):
     """PDF: chi trang co sua dung lai (cache-only, ban sua thang), trang
     khac chep nguyen tu file da giao truoc. Khong co file truoc -> xuat
     cache-only ca file. Tra report dict."""
-    from .pdf_translate import translate_pdf_layout
-    from . import page_range as PR
     opts = dict(opts or {})
     edited = sorted({int(p) for p in (edited_pages or []) if int(p) >= 1})
+    # Va tai cho truoc (1.6.8.7): chi dung doan da sua tren file da
+    # giao, 0 luot goi, khong dung lai trang/ca cuon. Khong chac thi
+    # _patch_edited_pdf tra None va dung lai trang nhu cu o duoi.
+    if prev_out and os.path.exists(prev_out) and edited and \
+            not opts.get("_no_patch_edited"):
+        rep = _patch_edited_pdf(src_path, prev_out, dst_path, translator,
+                                opts, edited)
+        if rep is not None:
+            if progress:
+                progress(len(edited), len(edited))
+            return rep
+    from .pdf_translate import translate_pdf_layout
+    from . import page_range as PR
     if not prev_out or not os.path.exists(prev_out) or not edited:
         with translator.cache_only():
             rep = translate_pdf_layout(src_path, dst_path, translator,
@@ -1754,7 +2172,11 @@ def rebuild_pdf_edited(src_path, prev_out, dst_path, translator, opts,
                 except Exception:
                     pass
             tmp_out = dst_path + ".tmp.pdf"
-            base.save(tmp_out, garbage=3, deflate=True)
+            # Sach day: garbage=3+deflate ca cuon ton phut (do Roitt
+            # 578 trang: save la phan lon 556 s). Luu nhe nhu pha ghi.
+            from .error_codes import light_save_options
+            base.save(tmp_out, **light_save_options(
+                len(base), os.path.getsize(prev_out)))
         os.replace(tmp_out, dst_path)
     finally:
         try:

@@ -2477,6 +2477,52 @@ class Translator:
             # vi van nhan lai, don vi khac khong nhan trung.
             hit = dict(hit)
             if float(hit.get("containment_fraction") or 0) < 0.4:
+                # 1.6.8.7 MAJOR-2 (Roitt p88): khoi danh muc gop nhieu
+                # gach dau dong, moi gach la don vi con dai (>=120 ky
+                # tu, <40% khoi). De trong don vi con -> pha ghi giu
+                # nguyen tieng Anh + vang, mat ban dich tieng Viet da
+                # co (thoai lui); dich thuong het thi ban sua bien
+                # mat khoi file. Ban sua NGAN vua khung don vi con
+                # dau tien thi dat ca ban sua vao do, cac don vi con
+                # dai con lai dich thuong tu ban dich da luu. Ban sua
+                # DAI (sua ca khoi thanh ban dich day du) khong vua
+                # mot khung gach: chia theo ti le do dai tung don vi
+                # con, moi khung nhan mot lat lien tuc cua ban sua
+                # (do Roitt p80: ban sua ~1.400 ky tu dat vao 1 gach
+                # bi giu-goc + vang, ban sua mat). Chi don vi phu
+                # NGAN (tieu de/nhan) moi de trong chong lap. Chieu
+                # nguoc (don vi gop ca doan sua + phan ke lon) dich
+                # thuong, khong nuot phan ke.
+                if hit.get("reverse_containment"):
+                    return None
+                if len(" ".join(str(para).split())) >= 120:
+                    para_key = " ".join(str(para).split())
+                    edited = str(hit.get("edited_trans") or "")
+                    slices = self.__dict__.setdefault(
+                        "_edit_containment_slices", {})
+                    key = (hit.get("edit_id"), page)
+                    state = slices.get(key)
+                    if state is None:
+                        whole = len(edited) <= 1.6 * len(para_key)
+                        state = {"whole": whole, "next": 0, "by_para": {}}
+                        slices[key] = state
+                    if para_key in state["by_para"]:
+                        hit["edited_trans"] = state["by_para"][para_key]
+                        return hit
+                    if state["whole"]:
+                        if state["by_para"]:
+                            return None  # dich thuong, khong lap ban sua
+                        state["by_para"][para_key] = edited
+                        return hit
+                    words = edited.split()
+                    frac = float(hit.get("containment_fraction") or 0)
+                    n = max(1, round(frac * len(words)))
+                    start = state["next"]
+                    chunk = " ".join(words[start:start + n])
+                    state["next"] = start + n
+                    state["by_para"][para_key] = chunk
+                    hit["edited_trans"] = chunk
+                    return hit
                 hit["edited_trans"] = ""
                 return hit
             claims = self.__dict__.setdefault("_edit_containment_claims", {})
@@ -4851,6 +4897,11 @@ class Translator:
         (3) giu nguyen, KHONG tu nang cap N3 (chi offline du phong cua (2) moi
         duoc nang cap)."""
         _mode0 = config.translate_mode_of(self.settings)
+        # 1.6.8.7 MAJOR-3: co sua tay cua doan TRUOC khong duoc ro sang
+        # doan nay (lop tren doc last_user_edit sau moi lan goi de xoa
+        # vang; co cu lam doan chua sua mat vang hoac doan da sua van
+        # vang theo duong memo).
+        self.last_user_edit = False
         # 1.6.8.2 §10b: ghi GOC cua doan cho bo nho tu choi offline (bien the cong thuc
         # noi dong cua cung khoi khong gui bo offline lan nua).
         if offline_disabled(self.settings):

@@ -286,14 +286,20 @@ check("B1 chu thich vang giu nguyen khi tai dung", ann1 == ann2,
 d1.close()
 d2.close()
 check("B1 xuat lai nhanh hon dung lai", t2 < t1, f"{t1:.2f} -> {t2:.2f}")
-# Doi trang thai ban dich da luu -> khoa doi, khong tai dung trang cu.
+# 1.6.8.7: khoa tai dung KHONG con theo trang thai TM/edits toan cuc
+# (mtime/size doi moi lan luu lam vo nho moi trang -> xuat-ngay lan dau
+# dung lai ca khoang ~800 s). Ghi rac vao file DB khong doi ban dich
+# nao thi trang nho van dung: tai dung du 12, 0 lan goi. Ban sua tay
+# moi/xoa va doan giu goc nay co ban dich duoc kiem tung doan khi tai
+# dung (_pbc_delta_valid, hoi quy test_fix1687_lane_a + cong Roitt
+# p36/p88), khong phuc vu trang cu o cac truong hop do.
 with open(config.CACHE_DB, "ab") as fh:
     fh.write(b"x")
 tr3 = FakeTr()
 rep3 = translate_pdf_layout(src, os.path.join(tmp, "out3.pdf"), tr3,
                             dict(opts), os.environ.get("SD_TESS"))
-check("B1 ban dich da luu doi -> dung lai, khong phuc vu trang cu",
-      not rep3.get("pages_reused") and tr3.calls > 0,
+check("B1 trang thai DB toan cuc doi khong vo nho trang (1.6.8.7)",
+      rep3.get("pages_reused") == 12 and tr3.calls == 0,
       f"reused={rep3.get('pages_reused')} calls={tr3.calls}")
 
 # ---- Mo rong 1.6.8.6: S3/S5/S7/S8/S9/S11 + gioi han + de xuat + dong bang
