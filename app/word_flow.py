@@ -1283,6 +1283,12 @@ def _build_docx_impl(struct_path, pdf_path, out_path, opts=None):
 
         _pw, _ph = WX.PAPER_MM[opts["paper"]]
         sec.page_width, sec.page_height = Mm(_pw), Mm(_ph)
+    if opts.get("margin_mm"):  # 1.6.8.9 mau xuat: le trang (section sau sao chep section dau)
+        from docx.shared import Mm as _Mm
+
+        _m = _Mm(float(opts["margin_mm"]))
+        sec.left_margin = sec.right_margin = _m
+        sec.top_margin = sec.bottom_margin = _m
     text_w = (sec.page_width - sec.left_margin - sec.right_margin)
     nst = doc.styles["Normal"]
     nst.font.name = font
@@ -1507,6 +1513,19 @@ def _build_docx_impl(struct_path, pdf_path, out_path, opts=None):
             # doan / de muc
             if it["role"] == "heading":
                 par = doc.add_heading(level=it["level"])
+                if it["level"] == 1:  # 1.6.8.9: dau trang chuong Chuong_N
+                    _chn = getattr(doc, "_sd_chapter_n", 0) + 1
+                    doc._sd_chapter_n = _chn
+                    from docx.oxml import OxmlElement as _Ox
+                    from docx.oxml.ns import qn as _qn
+
+                    _bs = _Ox("w:bookmarkStart")
+                    _bs.set(_qn("w:id"), str(10000 + _chn))
+                    _bs.set(_qn("w:name"), f"Chuong_{_chn}")
+                    _be = _Ox("w:bookmarkEnd")
+                    _be.set(_qn("w:id"), str(10000 + _chn))
+                    par._p.insert(0, _bs)
+                    par._p.append(_be)
             elif it["role"] == "list_item":
                 par = doc.add_paragraph(style="List Paragraph")
             else:

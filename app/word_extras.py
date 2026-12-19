@@ -27,8 +27,8 @@ import uuid
 FONT_CHOICES = ("Times New Roman", "Arial", "Calibri", "Cambria", "Tahoma", "Segoe UI")
 SIZE_CHOICES = (0, 10, 11, 12, 13, 14)  # 0 = nhu cu (11)
 SPACING_CHOICES = ("default", "1.0", "1.15", "1.5")
-PAPER_CHOICES = ("default", "A4", "Letter")
-PAPER_MM = {"A4": (210.0, 297.0), "Letter": (215.9, 279.4)}
+PAPER_CHOICES = ("default", "A4", "A5", "Letter")  # A5: mau xuat "Gui chia se nhe" (1.6.8.9)
+PAPER_MM = {"A4": (210.0, 297.0), "A5": (148.0, 210.0), "Letter": (215.9, 279.4)}
 MAP_KEEP = 60  # so ban do xuat Word giu lai (cu nhat bi xoa)
 _lock = threading.Lock()
 
@@ -70,6 +70,12 @@ def layout_opts(settings):
     pp = str(s.get("word_paper") or "default")
     if pp in PAPER_MM:
         o["paper"] = pp
+    try:
+        _mg = int(s.get("word_margin_mm") or 0)
+    except (TypeError, ValueError):
+        _mg = 0
+    if 8 <= _mg <= 40:  # 1.6.8.9 mau xuat: le trang Word (mm)
+        o["margin_mm"] = _mg
     if s.get("word_glossary_table"):
         o["glossary_table"] = True
     if s.get("word_dose_table"):

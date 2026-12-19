@@ -1827,11 +1827,19 @@ class App(_BASE_TK):
         # 1.6.8.8 lane B (A1/R3-1/R3-4/R3-5): nut that, noi vao loi san co.
         fm.add_command(label="Kiểm tra nhanh trước khi dịch", command=self._show_preflight)
         fm.add_command(label="Dịch tiếp hôm nay", command=self._today_start)
-        fm.add_command(label="Sao lưu ngay", command=self._backup_now)
-        fm.add_command(label="Khôi phục sao lưu…", command=self._restore_backup_dialog)
-        fm.add_command(label="Dọn đệm an toàn…", command=self._cleanup_cache_dialog)
-        fm.add_command(label="Quay lại bản trước cập nhật…",
-                       command=self._rollback_update_dialog)
+        # 1.6.8.9 don giao dien: 4 nut Sao luu/Khoi phuc/Don dem/Quay lai
+        # trung y het nut trong Cai dat > Nang cao -> bo khoi menu (van con
+        # duong o Nang cao). Thay bang gop/tach/nen trong luong san co.
+        fm.add_command(label="Gộp các chương PDF thành 1 sách…",
+                       command=self._merge_chapters_dialog)
+        fm.add_command(label="Tách sách PDF thành chương…",
+                       command=self._split_book_dialog)
+        fm.add_command(label="Nén ảnh quét trong PDF đã dịch…",
+                       command=self._compress_pdf_dialog)
+        fm.add_command(label="Kiểm tra Hình/Bảng được nhắc trong sách…",
+                       command=self._figure_refs_dialog)
+        fm.add_command(label="Kiểm tra bản xuất so với gốc…",
+                       command=self._compare_export_dialog)
         fm.add_separator()
         fm.add_command(label=self.t("menu_exit"), command=self.destroy)
         m.add_cascade(label=self.t("menu_file"), menu=fm)
@@ -5758,6 +5766,269 @@ class App(_BASE_TK):
             pass
 
 
+    # ------------------------------------------------ 1.6.8.9 lane B
+    def _on_export_preset(self, _event=None):
+        """Chon mau xuat -> cap nhat tom tat xem truoc + dong bo o Word/
+        cong tac nen (luu khi bam Luu cai dat). Khong doi "Xuat ra:"."""
+        from . import book1689 as BK
+
+        cb = getattr(self, "export_preset_combo", None)
+        if cb is None or cb.current() < 0:
+            return
+        name = BK.PRESET_ORDER[cb.current()]
+        lb = getattr(self, "export_preset_summary", None)
+        if lb is not None:
+            lb.configure(text=BK.preset_summary(name))
+        p = BK.EXPORT_PRESETS[name]
+        if name != "none":
+            for attr, val in (("word_paper_combo", self.t("word_paper_" + p["paper"])),
+                              ("word_size_combo", str(p["font_size"])),
+                              ("word_spacing_combo",
+                               self.t("word_spacing_" + p["line_spacing"].replace(".", "_")))):
+                c = getattr(self, attr, None)
+                if c is not None:
+                    try:
+                        c.set(val)
+                    except Exception:  # noqa: BLE001
+                        pass
+            v = getattr(self, "compress_scan_var", None)
+            if v is not None:
+                v.set(bool(p["compress"]))
+
+    def _merge_chapters_dialog(self):
+        """Gop nhieu PDF chuong thanh 1 sach lien tuc roi them vao hang
+        doi dich (trang da dich dung lai bo nho, khong dich lai)."""
+        from . import book1689 as BK
+
+        files = filedialog.askopenfilenames(
+            title="Chọn các file PDF chương để gộp (thứ tự theo tên file)",
+            initialdir=self._src_initialdir(), filetypes=[("PDF", "*.pdf")])
+        if not files or len(files) < 2:
+            if files:
+                messagebox.showinfo("Gộp chương", "Cần chọn ít nhất 2 file PDF chương.")
+            return
+        try:
+            plan = BK.plan_merge(list(files))
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror("Gộp chương", _safe_err_box(e, self._lang, ctx="export"))
+            return
+        lines = [f"• {f['title']}: {f['pages']} trang" for f in plan["files"]]
+        msg = ("Gộp thành 1 sách liên tục theo thứ tự:\n" + "\n".join(lines)
+               + f"\n\nTổng {plan['total_pages']} trang"
+               + (f", {plan['dup_pages']} trang trùng nhau (đã dịch thì dùng lại bộ nhớ, không dịch lại)"
+                  if plan["dup_pages"] else "")
+               + ".\nMỗi chương có trang ngăn + mục lục. File gộp sẽ được thêm vào hàng đợi dịch.")
+        if not messagebox.askyesno("Gộp chương thành 1 sách", msg):
+            return
+        first = plan["files"][0]["path"]
+        out = os.path.join(os.path.dirname(first), "Sach-gop.pdf")
+        try:
+            rep = BK.merge_pdfs(list(files), out, separator=True)
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror("Gộp chương", _safe_err_box(e, self._lang, ctx="export"))
+            return
+        self.add_paths([rep["path"]], sort=False)
+        self.log(f"Đã gộp {len(rep['chapters'])} chương, {rep['total_pages']} trang "
+                 f"(+ trang ngăn) thành {os.path.basename(rep['path'])}; "
+                 f"{rep['dup_pages']} trang trùng dùng lại bộ nhớ dịch.")
+        self.set_status(f"Đã gộp thành {os.path.basename(rep['path'])} — bấm Dịch để dịch cả sách.")
+
+    def _split_book_dialog(self):
+        """Tach sach thanh tung chuong (theo muc luc, khong co thi nhap
+        khoang trang) roi them cac chuong vao hang doi dich dan."""
+        from tkinter import simpledialog
+
+        from . import book1689 as BK
+
+        p = filedialog.askopenfilename(
+            title="Chọn sách PDF để tách thành chương",
+            initialdir=self._src_initialdir(), filetypes=[("PDF", "*.pdf")])
+        if not p:
+            return
+        try:
+            chapters, total = BK.plan_split(p)
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror("Tách chương", _safe_err_box(e, self._lang, ctx="export"))
+            return
+        ranges = ""
+        if len(chapters) < 2:
+            ranges = simpledialog.askstring(
+                "Tách chương",
+                f"Sách {total} trang không có mục lục chương. Nhập khoảng trang "
+                "mỗi chương cách nhau bằng dấu chấm phẩy, vd: 1-20; 21-45; 46-70",
+                parent=self)
+            if not ranges:
+                return
+            try:
+                chapters, total = BK.plan_split(p, ranges)
+            except Exception as e:  # noqa: BLE001
+                messagebox.showerror("Tách chương", _safe_err_box(e, self._lang, ctx="export"))
+                return
+        lines = [f"• {t}: trang {a}–{b}" for t, a, b in chapters[:20]]
+        if len(chapters) > 20:
+            lines.append(f"… và {len(chapters) - 20} chương nữa")
+        if not messagebox.askyesno(
+                "Tách sách thành chương",
+                f"Tách {os.path.basename(p)} ({total} trang) thành "
+                f"{len(chapters)} chương:\n" + "\n".join(lines)
+                + "\n\nCác chương được thêm vào hàng đợi, dịch dần từng chương "
+                  "(ngân sách ngày vẫn tự dừng/tiếp)."):
+            return
+        out_dir = os.path.join(os.path.dirname(p),
+                               os.path.splitext(os.path.basename(p))[0] + "-chuong")
+        try:
+            rep = BK.split_pdf(p, out_dir, ranges)
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror("Tách chương", _safe_err_box(e, self._lang, ctx="export"))
+            return
+        n = self.add_paths([f["path"] for f in rep["files"]])
+        self.log(f"Đã tách thành {len(rep['files'])} chương trong {out_dir} "
+                 f"({n} chương vào hàng đợi dịch dần).")
+        self.set_status(f"Đã tách {len(rep['files'])} chương — bấm Dịch để dịch dần từng chương.")
+
+    def _compress_pdf_dialog(self):
+        """Nen anh quet trong 1 PDF da dich thanh ban nhe de gui (file goc
+        giu nguyen, ban nen la file moi -nhe.pdf)."""
+        from . import book1689 as BK
+
+        p = filedialog.askopenfilename(
+            title="Chọn PDF đã dịch để nén ảnh quét (bản nhẹ để gửi)",
+            initialdir=self._src_initialdir(), filetypes=[("PDF", "*.pdf")])
+        if not p:
+            return
+        dst = BK._unique(os.path.splitext(p)[0] + "-nhe.pdf")
+        self.set_status("Đang nén ảnh quét…")
+        self.update_idletasks()
+        rep = BK.compress_scan_pdf(p, dst)
+        if rep.get("ok"):
+            msg = (f"Đã nén {rep['images_changed']} ảnh quét: "
+                   f"{rep['before'] / 1048576:.1f} MB → {rep['after'] / 1048576:.1f} MB "
+                   f"(giảm {rep['saved_pct']}%). Giữ nguyên lớp chữ + chỗ vàng.\n{dst}")
+            self.log(msg)
+            messagebox.showinfo("Nén ảnh quét", msg)
+        else:
+            try:
+                if os.path.exists(dst):
+                    os.remove(dst)
+            except OSError:
+                pass
+            messagebox.showinfo(
+                "Nén ảnh quét",
+                "Không nén thêm được (" + (rep.get("reason") or "ảnh đã vừa") +
+                "). File gốc giữ nguyên.")
+
+    def _figure_refs_dialog(self):
+        """Kiem Hinh/Bang duoc nhac co ton tai/dung trang khong; bam dup
+        dong lech/thieu de nhay toi trang nhac (dat o Trang:)."""
+        from . import book1689 as BK
+
+        pdfs = [f for f in (getattr(self, "files", None) or [])
+                if file_kind(f) == "pdf"]
+        p = pdfs[0] if pdfs else filedialog.askopenfilename(
+            title="Chọn sách PDF để kiểm tra Hình/Bảng",
+            initialdir=self._src_initialdir(), filetypes=[("PDF", "*.pdf")])
+        if not p:
+            return
+        try:
+            rep = BK.check_figure_refs(p)
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror("Kiểm tra Hình/Bảng",
+                                 _safe_err_box(e, self._lang, ctx="export"))
+            return
+        win = tk.Toplevel(self)
+        win.title(f"Hình/Bảng trong {os.path.basename(p)}")
+        win.transient(self)
+        rows = []  # (trang nhay, dong chu)
+        for it in rep["missing"]:
+            ten = "Bảng" if it["kind"] == "table" else "Hình"
+            rows.append((it["mention_pages"][0],
+                         f"THIẾU: {ten} {it['num']} được nhắc ở trang "
+                         f"{', '.join(map(str, it['mention_pages']))} "
+                         "nhưng không thấy chú thích"))
+        for it in rep["duplicates"]:
+            ten = "Bảng" if it["kind"] == "table" else "Hình"
+            rows.append((it["caption_pages"][0],
+                         f"TRÙNG: {ten} {it['num']} có chú thích ở nhiều "
+                         f"trang {', '.join(map(str, it['caption_pages']))}"))
+        for it in rep["captions"]:
+            ten = "Bảng" if it["kind"] == "table" else "Hình"
+            rows.append((it["caption_pages"][0],
+                         f"OK: {ten} {it['num']} ở trang "
+                         f"{', '.join(map(str, it['caption_pages']))}"
+                         + (f", nhắc ở trang {', '.join(map(str, it['mention_pages']))}"
+                            if it["mention_pages"] else ", chưa thấy nhắc trong chữ")))
+        if not rows:
+            rows = [(1, "Không thấy Hình/Bảng nào được nhắc trong lớp chữ "
+                        f"({rep['pages_with_text']}/{rep['pages']} trang có chữ; "
+                        "sách scan chưa OCR thì không kiểm được bằng cách này).")]
+        lb = tk.Listbox(win, width=92, height=min(24, len(rows)))
+        lb.pack(fill="both", expand=True, padx=8, pady=8)
+        for _pg, line in rows:
+            lb.insert("end", line)
+        ttk.Label(win, text=f"{len(rep['captions'])} hình/bảng có chú thích · "
+                            f"{len(rep['missing'])} thiếu · "
+                            f"{len(rep['duplicates'])} trùng số. "
+                            "Bấm đúp một dòng để nhảy tới trang đó.",
+                  style="Muted.TLabel").pack(pady=(0, 8))
+
+        def _jump(_e=None):
+            sel = lb.curselection()
+            if not sel:
+                return
+            pg = rows[sel[0]][0]
+            self._range_set_box(str(pg))
+            self.set_status(f"Đã đặt ô Trang: = {pg} (trang PDF) để xem/dịch/xuất.")
+            win.destroy()
+
+        lb.bind("<Double-Button-1>", _jump)
+
+    def _compare_export_dialog(self):
+        """Kiem ban xuat so goc (trang/doan/hinh/bang), bam dup dong lech
+        de nhay toi trang do."""
+        from . import book1689 as BK
+
+        pdfs = [f for f in (getattr(self, "files", None) or [])
+                if file_kind(f) == "pdf"]
+        src = pdfs[0] if pdfs else filedialog.askopenfilename(
+            title="Chọn file gốc", initialdir=self._src_initialdir(),
+            filetypes=[("PDF/Word", "*.pdf *.docx")])
+        if not src:
+            return
+        out = self._delivered_file_for(src) if pdfs else None
+        if not out or not os.path.exists(out):
+            out = filedialog.askopenfilename(
+                title="Chọn bản xuất để so với gốc",
+                initialdir=os.path.dirname(src),
+                filetypes=[("PDF/Word", "*.pdf *.docx")])
+        if not out:
+            return
+        try:
+            rep = BK.compare_export(src, out)
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror("Kiểm tra bản xuất",
+                                 _safe_err_box(e, self._lang, ctx="export"))
+            return
+        win = tk.Toplevel(self)
+        win.title(f"Bản xuất so với gốc — {os.path.basename(out)}")
+        win.transient(self)
+        rows = [(x["page"] or 1, x["text"]) for x in rep["issues"]] or [
+            (1, f"✓ Khớp gốc: {rep['out']} (gốc {rep['src']}).")]
+        lb = tk.Listbox(win, width=92, height=min(20, len(rows)))
+        lb.pack(fill="both", expand=True, padx=8, pady=8)
+        for _pg, line in rows:
+            lb.insert("end", line)
+        ttk.Label(win, text="Bấm đúp một dòng lệch để nhảy tới trang đó.",
+                  style="Muted.TLabel").pack(pady=(0, 8))
+
+        def _jump(_e=None):
+            sel = lb.curselection()
+            if sel:
+                self._range_set_box(str(rows[sel[0]][0]))
+                self.set_status(f"Đã đặt ô Trang: = {rows[sel[0]][0]}.")
+                win.destroy()
+
+        lb.bind("<Double-Button-1>", _jump)
+
     def _build_save_section(self, f, _hint, _wrap_self):
         """Nhom "Luu & mo ket qua" trong Cai dat (chi tiet DUY NHAT o day; man
         chinh chi hien lua chon dang dung + nut Doi…)."""
@@ -5807,6 +6078,29 @@ class App(_BASE_TK):
             self._set_outfmt_combos[_k] = _cb
             row += 1
         _hint(f, row, "hint_out_format")
+        row += 1
+        # 1.6.8.9: mau xuat theo muc dich, ngay duoi "Xuat ra:" (khong doi
+        # dinh dang cung nhu goc) + tom tat xem truoc truoc khi xuat.
+        from . import book1689 as _BK
+
+        ttk.Label(f, text="Mẫu xuất theo mục đích:").grid(
+            row=row, column=0, sticky="w", padx=6, pady=2)
+        self.export_preset_combo = ttk.Combobox(
+            f, state="readonly", width=44,
+            values=[_BK.EXPORT_PRESETS[k]["label"] for k in _BK.PRESET_ORDER])
+        self.export_preset_combo.current(
+            _BK.PRESET_ORDER.index(_BK.preset_of(self.settings)))
+        self.export_preset_combo.grid(row=row, column=1, columnspan=2,
+                                      sticky="w", padx=6, pady=2)
+        self.export_preset_combo.bind("<<ComboboxSelected>>",
+                                      self._on_export_preset)
+        row += 1
+        self.export_preset_summary = ttk.Label(
+            f, text=_BK.preset_summary(_BK.preset_of(self.settings)),
+            style="Muted.TLabel")
+        self.export_preset_summary.grid(row=row, column=1, columnspan=3,
+                                        sticky="we", padx=6, pady=(0, 4))
+        _wrap_self(self.export_preset_summary)
 
     def _build_word_look(self, f, row, _hint):
         """1.6.8.3 DON: "Tuỳ chỉnh Word" AN vao Cai dat > Nang cao (truoc o nhom Luu & mo). Tra ve hang ke tiep."""
@@ -9303,21 +9597,35 @@ class App(_BASE_TK):
                          "ocr_read_mode", "layout_preserve")
 
     def _chapter_list(self, path):
-        """E1/R2-2: [(tieu de, trang dau 1-based, trang cuoi)] tu muc luc/
-        bookmark PDF (uu tien muc cap 1 = chuong that)."""
+        """[(tieu de, trang dau, trang cuoi)] DUNG CHUNG du lieu chuong
+        voi tach chuong (book1689.plan_split, gom ca phan dau)."""
         try:
-            from . import job_plan1688 as _jp_ch
-            chapters, _total = _jp_ch.chapters_for_pdf(path)
+            from . import book1689 as _bk_ch
+
+            chapters, _total = _bk_ch.plan_split(path)
             return chapters
         except Exception:  # noqa: BLE001
             return []
 
-    def _show_chapters(self):
+    def _show_chapters(self, path=None):
+        # 1.6.8.9: dung file dang chon (menu chuot phai truyen dung file),
+        # chuong + trang in dung chung du lieu voi tach chuong.
         pdfs = [f for f in (getattr(self, "files", None) or []) if file_kind(f) == "pdf"]
-        if not pdfs:
+        target = path if path in pdfs else (
+            getattr(self, "_selected_file", None)
+            if getattr(self, "_selected_file", None) in pdfs
+            else (pdfs[0] if pdfs else None))
+        if not target:
             self.set_status(self.t("chapters_none"))
             return
-        chapters = self._chapter_list(pdfs[0])
+        pdfs = [target]
+        try:
+            from . import book1689 as _bk_ch
+
+            rows, _total, has_printed = _bk_ch.chapters_with_printed(target)
+        except Exception:  # noqa: BLE001
+            rows, has_printed = [], False
+        chapters = [(r["title"], r["a"], r["b"]) for r in rows]
         if not chapters:
             self.set_status(self.t("chapters_none"))
             return
@@ -9328,10 +9636,13 @@ class App(_BASE_TK):
         win.transient(self)
         lb = tk.Listbox(win, width=72, height=min(24, len(chapters)))
         lb.pack(fill="both", expand=True, padx=8, pady=8)
-        for title, a, b in chapters:
+        for r in rows:
+            a, b = r["a"], r["b"]
             n_done = sum(1 for p in range(a, b + 1) if p in done)
             mark = self.t("chapters_done", n=n_done, total=b - a + 1) if n_done else ""
-            lb.insert("end", f"{title}  —  trang {a}–{b}{mark}")
+            printed = (f" · trang in {r['printed_a']}–{r['printed_b']}"
+                       if has_printed else "")
+            lb.insert("end", f"{r['title']}  —  trang PDF {a}–{b}{printed}{mark}")
 
         def _pick(_e=None):
             sel = lb.curselection()
@@ -9351,6 +9662,55 @@ class App(_BASE_TK):
                    command=lambda: self._chapter_first(pdfs[0], chapters, lb, win)).pack(side="left", padx=3)
         ttk.Button(_row, text="Xuất riêng chương này",
                    command=lambda: self._chapter_export(pdfs[0], chapters, lb, win)).pack(side="left", padx=3)
+        # 1.6.8.9: nhay toi dau chuong + chon khoang trang IN (trong hop
+        # thoai nay, khong them dieu khien len man hinh chinh).
+        def _jump():
+            sel = lb.curselection()
+            if not sel:
+                return
+            _t, a, b = chapters[sel[0]]
+            self._range_set_box(f"{a}-{b}" if b > a else str(a))
+            try:
+                for idx, p in enumerate(getattr(self, "pages", None) or []):
+                    if p.get("source") == pdfs[0] and \
+                            int(p.get("page_in_file") or -1) + 1 == a:
+                        self.page_tree.selection_set(f"p{idx}")
+                        self.page_tree.see(f"p{idx}")
+                        self._on_page_select(None)
+                        break
+            except Exception:  # noqa: BLE001
+                pass
+            self.set_status(f"Đã nhảy tới đầu chương “{_t}” (trang PDF {a}) — "
+                            "ô Trang: đã đặt khoảng chương.")
+            win.destroy()
+
+        ttk.Button(_row, text="Nhảy tới đầu chương",
+                   command=_jump).pack(side="left", padx=3)
+        _prow = ttk.Frame(win)
+        _prow.pack(pady=(0, 8))
+        ttk.Label(_prow, text="Khoảng trang in:").pack(side="left", padx=3)
+        _pent = ttk.Entry(_prow, width=14)
+        _pent.pack(side="left", padx=3)
+
+        def _pick_printed():
+            from . import book1689 as _bk_ch
+
+            try:
+                a, b = _bk_ch.printed_range_to_pdf(pdfs[0], _pent.get())
+            except ValueError as e:
+                messagebox.showwarning("Khoảng trang in", str(e), parent=win)
+                return
+            self._range_set_box(f"{a}-{b}" if b > a else str(a))
+            self.set_status(f"Trang in {_pent.get().strip()} = trang PDF {a}–{b} "
+                            "— bấm Dịch/Xuất để làm khoảng này.")
+            win.destroy()
+
+        ttk.Button(_prow, text="Chọn khoảng trang in",
+                   command=_pick_printed).pack(side="left", padx=3)
+        if not has_printed:
+            ttk.Label(_prow, text="(sách không có nhãn trang in riêng — "
+                                  "số trang in = trang PDF)",
+                      style="Muted.TLabel").pack(side="left", padx=3)
 
 
     # -- sua ban dich trong app (EDIT_TRANSLATION_DESIGN.md) -------------
@@ -9368,7 +9728,7 @@ class App(_BASE_TK):
         menu.add_command(label="Ưu tiên thường",
                          command=lambda: self._set_queue_priority(path, 0))
         menu.add_command(label="Chương… (dịch trước / xuất riêng)",
-                         command=self._show_chapters)
+                         command=lambda: self._show_chapters(path))
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
@@ -9922,6 +10282,14 @@ class App(_BASE_TK):
         c = getattr(self, "outfmt_combo", None)
         if c is None:
             return
+        try:  # 1.6.8.9: kiem lien tuc trang/chuong truoc khi dich
+            from . import book1689 as _bk_pf
+
+            _pdfs = [f for f in files if str(f).lower().endswith(".pdf")]
+            if _pdfs:
+                warnings += _bk_pf.check_continuity(_pdfs)["issues"]
+        except Exception:  # noqa: BLE001 - kiem phu khong chan dich
+            pass
         try:
             kinds = self._outfmt_kinds()
             entries = self._outfmt_build_entries(kinds)
@@ -15449,6 +15817,24 @@ class App(_BASE_TK):
                             _hist.append((src, dst, "error"))
                         continue
                     summaries.append(self._layout_report_text(rep, format_layout_report))  # B5 + AE
+                    try:  # 1.6.8.9: kiem ban xuat so goc ngay sau xuat
+                        _outp = rep.get("output_path") or dst
+                        if _outp and os.path.exists(_outp) and \
+                                str(src).lower().endswith(".pdf"):
+                            from . import book1689 as _bk_ce
+
+                            _cmp = _bk_ce.compare_export(src, _outp)
+                            if _cmp["ok"]:
+                                _m = (f"✓ Kiểm bản xuất: khớp gốc "
+                                      f"({_cmp['out']['pages']} trang, "
+                                      f"{_cmp['out']['images']} hình).")
+                            else:
+                                _m = ("⚠ Kiểm bản xuất lệch gốc: "
+                                      + "; ".join(x["text"] for x in _cmp["issues"][:6]))
+                            self.job_queue.put(("log", _m))
+                            summaries.append(_m)
+                    except Exception:  # noqa: BLE001
+                        pass
                     try:  # 1.6.8.3 N2: so cho to vang (giu goc / can soat) cho dong ket qua
                         self._job_flag_n = int(getattr(self, "_job_flag_n", 0) or 0) + int(rep.get("flag_marks") or 0)
                     except (TypeError, ValueError, AttributeError):
@@ -17011,6 +17397,11 @@ class App(_BASE_TK):
                 with fitz.open(tmp) as doc:
                     out = fitz.open()
                     out.insert_pdf(doc, from_page=a - 1, to_page=b - 1)
+                    # 1.6.8.9: dau trang chuong + muc luc con doi ve trang file
+                    _toc = [[1, title, 1]] + [
+                        [min(lvl + 1, 6), t, pg - a + 1]
+                        for lvl, t, pg in doc.get_toc() if a <= pg <= b]
+                    out.set_toc(_toc)
                     out.save(dst, garbage=3, deflate=True)
                     out.close()
                 os.remove(tmp)
@@ -19287,6 +19678,17 @@ class App(_BASE_TK):
         row = self._build_speed_section(f, row, _wrap_self)
         # Tuy chinh Word (an tu nhom Luu & mo)
         row = self._build_word_look(f, row, _hint)
+        # 1.6.8.9: nen anh quet khi xuat PDF (mac dinh TAT; mau "Gui chia
+        # se nhe" tu bat). Giu lop chu + cho vang, san doc ro 120 DPI.
+        self.compress_scan_var = tk.BooleanVar(
+            value=bool(self.settings.get("compress_scan_pdf")))
+        _fr9, _lb9, _cb9 = self._mk_check(
+            f, "Nén ảnh quét khi xuất PDF (file nhẹ hơn, giữ lớp chữ + chỗ vàng)",
+            self.compress_scan_var)
+        _fr9.grid(row=row, column=0, columnspan=4, sticky="we", padx=6, pady=(6, 1))
+        _wrap_self(_lb9)
+        self.chk_compress_scan = _cb9
+        row += 1
         # Quen moi cho da sua (gop 2 nut Quen)
         ttk.Button(f, text=self.t("btn_forget_all_fixes"), command=self._forget_all_fixes).grid(
             row=row, column=0, columnspan=2, sticky="w", padx=6, pady=(4, 6))
@@ -19591,6 +19993,17 @@ class App(_BASE_TK):
         if _ab is not None:
             self.settings["auto_backup_dir"] = _ab.get().strip()
         self._save_settings_saveopen()  # SAVE: Luu & mo ket qua
+        _ep = getattr(self, "export_preset_combo", None)
+        if _ep is not None and _ep.current() >= 0:
+            from . import book1689 as _bk_save
+
+            _bk_save.apply_preset(
+                self.settings, _bk_save.PRESET_ORDER[_ep.current()])
+        _cv = getattr(self, "compress_scan_var", None)
+        if _cv is not None:
+            # Cong tac Nang cao la lua chon cuoi cua user (ke ca tat nen
+            # khi dang dung mau chia se).
+            self.settings["compress_scan_pdf"] = bool(_cv.get())
         self._save_settings_attention()  # T5
         self._save_settings_speed()  # P5
         migrate_settings_1683(self.settings)  # giu gia tri thuan Lens + Google + lua chon da bo

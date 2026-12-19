@@ -16,7 +16,7 @@ import re
 import sys
 
 APP_NAME = "SachDich Pro"
-VERSION = "1.6.8.8"
+VERSION = "1.6.8.9"
 
 
 # ---------------------------------------------------------------- duong dan
@@ -450,6 +450,12 @@ DEFAULT_SETTINGS = {
     "word_line_spacing": "default",
     "word_paper": "default",
     "word_glossary_table": False,
+    # 1.6.8.9 lane B: mau xuat theo muc dich (none/screen/print/study/share) +
+    # le Word theo mau + nen anh quet khi xuat PDF (mac dinh TAT; mau "share"
+    # tu bat). Khong doi luat "Xuat ra:" cung dinh dang nhu file goc.
+    "export_preset": "none",
+    "word_margin_mm": 0,
+    "compress_scan_pdf": False,
     "word_dose_table": False,
     "office_pdf": False,  # R0 CUOI (user 2026-12-07 11:09): mac dinh CHI cung dinh dang; bat tay trong Cai dat
     # (1.6.8.1 R0: tuy chon them ban PDF bang Office tren may - giu lam lua chon, khong bat san)

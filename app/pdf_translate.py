@@ -15695,6 +15695,19 @@ def _translate_pdf_layout_inner(
         _sample = {_oor[int(k * (len(_oor) - 1) / 3)] for k in range(4)} if _oor else set()
         _vp = sorted(_range_sel | _sample)
     _subset_fonts_file(dst_path, report, save_opts=_save_opts, verify_pages=_vp)
+    if opts.get("compress_scan_pdf"):  # 1.6.8.9: nen anh quet (mau chia se / Nang cao)
+        try:
+            from .book1689 import compress_scan_pdf as _csp
+
+            _cr = _csp(dst_path)
+            report["scan_compress"] = _cr
+            if _cr.get("ok"):
+                report["warnings"].append(
+                    f"Nén ảnh quét: {_cr['before'] / 1048576:.1f} MB -> "
+                    f"{_cr['after'] / 1048576:.1f} MB (giảm {_cr['saved_pct']}%, "
+                    f"{_cr['images_changed']} ảnh; giữ lớp chữ + chỗ vàng).")
+        except Exception as _e_c:  # noqa: BLE001 - nen loi khong hong ban dich
+            log_event("WARNING", "E-INT-01", f"nen anh quet: {type(_e_c).__name__}: {_e_c}")
     return report
 
 

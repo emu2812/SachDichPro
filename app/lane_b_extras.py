@@ -419,6 +419,12 @@ def recall_file_settings(store, path):
 
 # ---------------------------------------------------------------- changelog
 CHANGELOG = {
+    "1.6.8.9": [
+        "Trình sửa học từ chỗ bạn sửa tay, kiểm nhất quán thuật ngữ, tìm–thay toàn cuốn, dọn dấu câu/khoảng trắng, danh sách viết tắt và tên riêng giữ nguyên.",
+        "Đoạn khó, nhảy theo trang in/chương, phiên soát tiếp nối kèm ước lượng thời gian, kiểm dấu/phông/tràn khung trước xuất, sao lưu và hoàn tác cả phiên sửa.",
+        "Gộp nhiều PDF chương thành một sách, tách sách theo mục lục hoặc khoảng trang, mẫu xuất đọc/in/học/chia sẻ nhẹ và nén ảnh quét PDF.",
+        "Kiểm Hình/Bảng được nhắc, kiểm liên tục trang in/chương trước khi dịch, kiểm bản xuất so gốc, dấu trang chương; menu gọn hơn, vẫn chỉ Lens đọc và Google dịch.",
+    ],
     "1.6.8.8": [
         "Sửa bản dịch ngay cả khi sách dịch dở: soát chỗ vàng bằng bàn phím, nhãn giống hệt soát một lần, báo cáo chất lượng bấm nhảy tới chỗ sửa, trang cần soát trước, khoá chương, dải trạng thái từng trang, gộp/tách/sắp lại khối và đánh dấu không cần dịch.",
         "Sao lưu/khôi phục, ưu tiên hàng đợi, dịch tiếp sách dở không dịch lại, ưu tiên/xuất một chương, lượng Google hôm nay và ngày dự kiến xong ngay trên màn hình chính.",

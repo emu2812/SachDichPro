@@ -272,6 +272,13 @@ class EditStore:
             CREATE TABLE IF NOT EXISTS shared_glossary(
               specialty TEXT, term TEXT, trans TEXT, ts REAL,
               PRIMARY KEY(specialty, term));
+            CREATE TABLE IF NOT EXISTS hard_segments(
+              book_id TEXT, seg_key TEXT, page INTEGER, orig_norm TEXT,
+              note TEXT, ts REAL, PRIMARY KEY(book_id, seg_key));
+            CREATE TABLE IF NOT EXISTS learned_terms(
+              book_id TEXT, term_norm TEXT, term TEXT, trans TEXT,
+              old_phrase TEXT, status TEXT, ts REAL,
+              PRIMARY KEY(book_id, term_norm, trans));
             """
         )
         # Danh muc v2: co pha ghi (flags JSON) + meta (nhom nhan, mau dau
@@ -974,6 +981,129 @@ class EditStore:
         except Exception:
             return default
 
+    # -- doan kho (ghim + ghi chu, danh sach soat rieng) -------------------
+    def set_hard(self, book_id, seg_key, page, orig_text, note="",
+                 on=True):
+        """Ghim/bo ghim doan kho. Luu ca orig_norm + trang de danh muc
+        dung lai doi seg_id van gan lai dung doan (cung trang, cung
+        chu goc chuan hoa). Ghi chu di kem ghim, khong vao file dich."""
+        with self._lock:
+            conn = self._ensure()
+            if on:
+                conn.execute(
+                    "INSERT INTO hard_segments VALUES (?,?,?,?,?,?) "
+                    "ON CONFLICT(book_id,seg_key) DO UPDATE SET "
+                    "page=excluded.page, orig_norm=excluded.orig_norm, "
+                    "note=excluded.note, ts=excluded.ts",
+                    (book_id, str(seg_key), int(page or 1),
+                     norm_text(orig_text), str(note or ""), time.time()))
+            else:
+                conn.execute(
+                    "DELETE FROM hard_segments WHERE book_id=? AND "
+                    "seg_key=?", (book_id, str(seg_key)))
+            conn.commit()
+        return bool(on)
+
+    def hard_map(self, book_id):
+        with self._lock:
+            rows = self._ensure().execute(
+                "SELECT * FROM hard_segments WHERE book_id=? "
+                "ORDER BY page, ts", (book_id,)).fetchall()
+        return {r["seg_key"]: dict(r) for r in rows}
+
+    def hard_list(self, book_id, segments):
+        """Doan kho da gan vao danh muc (theo thu tu trang), kem ghi
+        chu ghim. Ghim mo coi (doan khong con trong danh muc) van
+        liet ke o cuoi voi trang + ghi chu, khong mat am tham."""
+        segs = [s for s in segments or [] if s.get("hard")]
+        seen = {s["seg_key"] for s in segs}
+        orphans = []
+        for key, h in self.hard_map(book_id).items():
+            if key not in seen and not any(
+                    s.get("hard_seg_key") == key for s in segs):
+                orphans.append({"seg_key": key, "page": h["page"],
+                                "orig": "", "trans": "",
+                                "hard": True, "hard_note": h["note"] or "",
+                                "orphan": True})
+        return segs + orphans
+
+    # -- thuat ngu hoc tu sua tay (quyet dinh duyet/bo qua) -----------------
+    def set_learned_decision(self, book_id, term, trans, status,
+                             old_phrase=""):
+        """status: approved / dismissed. Duyet 1 lan thi khong goi y
+        lai; bo qua thi khong lam phien lai cung cap thuat ngu."""
+        with self._lock:
+            conn = self._ensure()
+            conn.execute(
+                "INSERT INTO learned_terms VALUES (?,?,?,?,?,?,?) "
+                "ON CONFLICT(book_id,term_norm,trans) DO UPDATE SET "
+                "term=excluded.term, old_phrase=excluded.old_phrase, "
+                "status=excluded.status, ts=excluded.ts",
+                (book_id, norm_text(term).lower(), str(term or ""),
+                 str(trans or ""), str(old_phrase or ""),
+                 str(status or ""), time.time()))
+            conn.commit()
+
+    def learned_decisions(self, book_id):
+        with self._lock:
+            rows = self._ensure().execute(
+                "SELECT * FROM learned_terms WHERE book_id=?",
+                (book_id,)).fetchall()
+        return {(r["term_norm"], (r["trans"] or "").lower()): dict(r)
+                for r in rows}
+
+    def clear_learned_decision(self, book_id, term, trans):
+        with self._lock:
+            conn = self._ensure()
+            cur = conn.execute(
+                "DELETE FROM learned_terms WHERE book_id=? AND "
+                "term_norm=? AND trans=?",
+                (book_id, norm_text(term).lower(), str(trans or "")))
+            conn.commit()
+            return cur.rowcount > 0
+
+    # -- phien sua (hoan tac ca phien) --------------------------------------
+    def record_session_edits(self, book_id, session_id, edit_ids):
+        """Ghi cac ban sua cua 1 phien mo trinh sua (giu 3 phien gan
+        nhat) de hoan tac ca phien, ke ca sau khi dong/mo lai."""
+        ids = [str(i) for i in (edit_ids or []) if i]
+        if not ids:
+            return
+        sessions = self.editor_state(book_id, "edit_sessions", []) or []
+        for s in sessions:
+            if s.get("id") == session_id:
+                s["edit_ids"] = list(dict.fromkeys(
+                    (s.get("edit_ids") or []) + ids))
+                break
+        else:
+            sessions.append({"id": str(session_id), "ts": time.time(),
+                             "edit_ids": ids})
+        self.set_editor_state(book_id, "edit_sessions", sessions[-3:])
+
+    def edit_sessions(self, book_id):
+        return self.editor_state(book_id, "edit_sessions", []) or []
+
+    def undo_edit_session(self, book_id, session_id=None):
+        """Hoan tac toan bo ban sua cua 1 phien (mac dinh phien gan
+        nhat con ban sua active). Sao luu xoay vong truoc khi hoan
+        tac; lich su van giu. Tra so ban sua da tat."""
+        sessions = self.edit_sessions(book_id)
+        target = None
+        for s in reversed(sessions):
+            if session_id is None or s.get("id") == session_id:
+                target = s
+                break
+        if not target or not target.get("edit_ids"):
+            return 0
+        self.backup_rotate()
+        n = 0
+        for edit_id in reversed(target["edit_ids"]):
+            if self.delete_edit(edit_id):
+                n += 1
+        sessions = [s for s in sessions if s.get("id") != target["id"]]
+        self.set_editor_state(book_id, "edit_sessions", sessions)
+        return n
+
     # -- tu dien dung chung cung chuyen nganh (theo lua chon) --------------
     def share_glossary(self, specialty, terms):
         n = 0
@@ -1118,6 +1248,35 @@ class EditStore:
                     d["status"] = "yellow"
                     d["reason_code"] = "missing_sentence"
         out = self._apply_segment_ops(book_id, out)
+        # Doan kho: gan theo seg_key; danh muc dung lai doi seg_id thi
+        # gan lai theo cung trang + cung chu goc chuan hoa (1 doan).
+        hard = self.hard_map(book_id)
+        if hard:
+            by_page_norm = {}
+            for key, h in hard.items():
+                by_page_norm.setdefault(
+                    (int(h["page"] or 0), h["orig_norm"] or ""), (key, h))
+            used = set()
+            for d in out:
+                d["hard"] = False
+                d["hard_note"] = ""
+                hit = None
+                if d["seg_key"] in hard:
+                    hit = (d["seg_key"], hard[d["seg_key"]])
+                else:
+                    cand = by_page_norm.get(
+                        (int(d["page"] or 0), norm_text(d["orig"])))
+                    if cand and cand[0] not in used:
+                        hit = cand
+                if hit and hit[0] not in used:
+                    used.add(hit[0])
+                    d["hard"] = True
+                    d["hard_note"] = hit[1]["note"] or ""
+                    d["hard_seg_key"] = hit[0]
+        else:
+            for d in out:
+                d["hard"] = False
+                d["hard_note"] = ""
         return out
 
     # -- gop / tach / doi thu tu khoi --------------------------------------
@@ -3179,6 +3338,480 @@ def consistency_resolve(store, book_id, segments, orig, chosen_trans,
                            src=src, dst=dst, reason_code="consistency")
 
 
+# -- thuat ngu hoc tu sua tay + nhat quan theo thuat ngu + doan kho -------
+# Nguyen tac chung: chi goi y / xem truoc, nguoi dung duyet 1 lan moi ap;
+# khong bao gio ghi de ban sua tay, khong gui Google (moi cho ap thanh
+# ban sua occurrence co lich su + hoan tac ca lo), khong doan chu.
+
+_AUTO_REASONS = {"bulk_replace", "consistency", "consistency_term",
+                 "learned_term", "cleanup"}
+_EN_STOP = {
+    "the", "a", "an", "and", "or", "of", "to", "in", "on", "for",
+    "with", "by", "is", "are", "was", "were", "be", "been", "being",
+    "this", "that", "these", "those", "it", "its", "as", "at", "from",
+    "into", "than", "then", "when", "which", "who", "whom", "can",
+    "may", "also", "not", "no", "but", "if", "so", "such", "each",
+    "other", "more", "most", "between", "within", "during", "after",
+    "before", "through", "under", "over", "per", "via",
+}
+
+
+def _term_pat(term):
+    return re.compile(r"(?<!\w)" + re.escape(str(term).strip()) +
+                      r"(?!\w)", re.IGNORECASE)
+
+
+def _term_in(text, term):
+    if not str(term or "").strip():
+        return False
+    return _term_pat(term).search(str(text or "")) is not None
+
+
+def _replace_phrase_ci(text, old, new):
+    """Thay cum dich cu -> moi (khong phan biet hoa thuong, ranh gioi
+    tu), giu hoa chu dau neu cho cu viet hoa. Tra (chu moi, so cho)."""
+    if not str(old or "").strip():
+        return str(text or ""), 0
+    pat = _term_pat(old)
+
+    def _rep(m):
+        hit = m.group(0)
+        out = str(new)
+        if hit[:1].isupper() and out[:1].islower():
+            out = out[:1].upper() + out[1:]
+        return out
+
+    return pat.subn(_rep, str(text or ""))
+
+
+def _clean_phrase(words):
+    return " ".join(words).strip(" ,.;:!?()[]{}\"'“”‘’")
+
+
+def _diff_phrases(prev, edited):
+    """Cum bi sua tay giua ban dich may va ban sua (doi cum 1-4 tu).
+    Chi lay cum cu khong rong (thay the duoc), bo cum chi khac hoa
+    thuong/dau cau."""
+    import difflib
+    a = str(prev or "").split()
+    b = str(edited or "").split()
+    if not a or not b or a == b:
+        return []
+    out = []
+    sm = difflib.SequenceMatcher(a=[w.lower() for w in a],
+                                 b=[w.lower() for w in b],
+                                 autojunk=False)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "delete" and i2 - i1 <= 2 and i2 < len(a):
+            # Xoa tu thua truoc danh tu giu lai: "chat khang the" ->
+            # "khang the" (cum cu = tu bi xoa + 2 tu ke tiep).
+            ctx = a[i2:i2 + 2]
+            old = _clean_phrase(a[i1:i2] + ctx)
+            new = _clean_phrase([b[j1]] + ctx[1:]) if ctx else ""
+        elif tag == "insert" and j2 - j1 <= 2 and i1 >= 1:
+            # Them tu truoc cum giu lai: "bo the" -> "he bo the".
+            ctx = a[max(0, i1 - 2):i1]
+            old = _clean_phrase(ctx)
+            new = _clean_phrase(ctx + b[j1:j2])
+        elif tag == "replace":
+            old = _clean_phrase(a[i1:i2])
+            new = _clean_phrase(b[j1:j2])
+        else:
+            continue
+        if not old or not new or old.lower() == new.lower():
+            continue
+        if len(old.split()) > 4 or len(new.split()) > 4:
+            continue
+        if not any(c.isalpha() for c in old + new):
+            continue
+        out.append((old, new))
+    return out
+
+
+def _candidate_term(origs, segments):
+    """Thuat ngu goc ung vien cho 1 cum sua lap lai: cum 1-3 tu xuat
+    hien trong MOI doan da sua, hiem nhat trong cuon (tan suat doan
+    thap), bo tu dung. Chi la goi y - giao dien cho sua lai truoc khi
+    duyet. Tra '' neu khong co cum chung nao dang tin."""
+    def ngrams(text):
+        words = re.findall(r"[A-Za-zÀ-ỹ][A-Za-zÀ-ỹ\-']*", str(text or ""))
+        low = [w.lower() for w in words]
+        grams = {}
+        for n in (1, 2, 3):
+            for i in range(len(low) - n + 1):
+                g = low[i:i + n]
+                if g[0] in _EN_STOP or g[-1] in _EN_STOP:
+                    continue
+                if n == 1 and (len(g[0]) < 3 or g[0] in _EN_STOP):
+                    continue
+                grams[" ".join(g)] = " ".join(words[i:i + n])
+        return grams
+
+    per_orig = [ngrams(o) for o in origs]
+    if not per_orig:
+        return ""
+    common = set(per_orig[0])
+    for g in per_orig[1:]:
+        common &= set(g)
+    if not common:
+        return ""
+    total = max(1, len(segments or []))
+    df = {g: 0 for g in common}
+    for s in segments or []:
+        low = " " + " ".join(str(s.get("orig") or "").lower().split()) + " "
+        for g in common:
+            if _term_in(low, g):
+                df[g] += 1
+    # Hiem nhat thang; cum dai hon thang khi tan suat ngang nhau (cum
+    # dai dac trung hon). Cum qua pho bien (>60% doan) khong dang tin.
+    ranked = sorted(common, key=lambda g: (df[g], -len(g.split()),
+                                           -len(g)))
+    best = ranked[0]
+    if df[best] > max(4, 0.6 * total):
+        return ""
+    return per_orig[0][best]
+
+
+def learned_preview(segments, term, trans, old_phrases=()):
+    """Xem truoc ap thuat ngu da duyet len danh muc hien co: dem doan
+    se doi / da dung / bo qua vi da sua tay. Chi dem, khong sua."""
+    affected, already, skipped_edited = [], 0, 0
+    olds = [o for o in (old_phrases or []) if str(o).strip()
+            and str(o).strip().lower() != str(trans).strip().lower()]
+    for s in segments or []:
+        if s.get("status") == "no_translate":
+            continue
+        standalone = norm_text(s.get("orig")).lower() == \
+            norm_text(term).lower() if term else False
+        if term and not standalone and not _term_in(s.get("orig"), term):
+            continue
+        cur = str(s.get("trans") or "")
+        will = False
+        if standalone and cur.strip() != str(trans).strip():
+            will = True
+        elif any(_term_in(cur, o) for o in olds):
+            will = True
+        if will:
+            if s.get("edited"):
+                skipped_edited += 1
+            else:
+                affected.append(s)
+        elif term and _term_in(cur, trans):
+            already += 1
+    return {"affected": len(affected),
+            "pages": sorted({int(s["page"]) for s in affected}),
+            "already_ok": already, "skipped_edited": skipped_edited,
+            "hits": affected}
+
+
+def learned_term_suggestions(store, book_id, segments, glossary=None,
+                             threshold=2):
+    """Goi y thuat ngu tu sua tay lap lai (>= threshold lan o cac doan
+    khac nhau). Hai nguon: (A) doan goc ngan (<=8 tu) sua thanh cung
+    1 ban dich; (B) cung 1 cum dich bi sua tay thanh cung cum moi
+    trong cac doan dai khac nhau (thuat ngu goc ung vien = cum chung
+    hiem nhat, giao dien cho sua lai). Da duyet/bo qua hoac da co
+    trong tu dien cuốn dung ban dich thi khong goi y lai."""
+    threshold = max(2, int(threshold or 2))
+    glossary = {str(k).strip().lower(): str(v).strip()
+                for k, v in (glossary or {}).items() if str(k).strip()}
+    decisions = store.learned_decisions(book_id)
+    events, seen = [], set()
+    for e in store.list_edits(book_id, active_only=False):
+        if (e.get("reason_code") or "") in _AUTO_REASONS:
+            continue
+        edited = " ".join(str(e.get("edited_trans") or "").split())
+        prev = " ".join(str(e.get("prev_trans") or "").split())
+        orig = " ".join(str(e.get("orig_text") or "").split())
+        if not orig or not edited or edited == prev:
+            continue
+        key = (norm_text(orig).lower(), e.get("page"), e.get("seg_id"),
+               edited.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        events.append({"orig": orig, "edited": edited, "prev": prev,
+                       "page": e.get("page"), "seg_id": e.get("seg_id")})
+    sugg = {}
+
+    def _add(term, trans, old_phrases, times, pages, kind):
+        term = " ".join(str(term or "").split())
+        trans = " ".join(str(trans or "").split())
+        if not trans or times < threshold:
+            return
+        if term and glossary.get(term.lower()) == trans:
+            return
+        if (norm_text(term).lower(), trans.lower()) in decisions:
+            return
+        key = (norm_text(term).lower(), trans.lower(),
+               tuple(sorted(o.lower() for o in old_phrases)))
+        cur = sugg.get(key)
+        if cur is None or times > cur["times"]:
+            prev = learned_preview(segments, term, trans, old_phrases)
+            sugg[key] = {
+                "term": term, "trans": trans,
+                "old_phrases": sorted(set(old_phrases)),
+                "times": times, "pages": sorted({p for p in pages if p}),
+                "kind": kind, "preview": prev["affected"],
+                "preview_pages": prev["pages"],
+                "already_ok": prev["already_ok"],
+                "skipped_edited": prev["skipped_edited"]}
+
+    # (A) doan goc ngan sua lap lai thanh cung ban dich
+    groups = {}
+    for ev in events:
+        if len(ev["orig"].split()) <= 8:
+            groups.setdefault(norm_text(ev["orig"]).lower(),
+                              []).append(ev)
+    for evs in groups.values():
+        by_trans = {}
+        for ev in evs:
+            by_trans.setdefault(ev["edited"].lower(), []).append(ev)
+        for ev_list in by_trans.values():
+            places = {(ev["page"], ev["seg_id"]) for ev in ev_list}
+            if len(places) < threshold and len(ev_list) < threshold:
+                continue
+            _add(ev_list[0]["orig"], ev_list[0]["edited"],
+                 [ev["prev"] for ev in ev_list if ev["prev"]
+                  and ev["prev"] != ev_list[0]["orig"]],
+                 max(len(places), len(ev_list)),
+                 [ev["page"] for ev in ev_list], "short_segment")
+    # (B) cum dich bi sua lap lai trong doan dai
+    phrases = {}
+    for ev in events:
+        if len(ev["orig"].split()) <= 4 or not ev["prev"]:
+            continue
+        for old, new in _diff_phrases(ev["prev"], ev["edited"]):
+            phrases.setdefault((old.lower(), new.lower()),
+                               []).append((old, new, ev))
+    for (old_low, _new_low), hits in phrases.items():
+        places = {(ev["page"], ev["seg_id"], norm_text(ev["orig"]).lower())
+                  for _o, _n, ev in hits}
+        if len(places) < threshold:
+            continue
+        term = _candidate_term([ev["orig"] for _o, _n, ev in hits],
+                               segments)
+        _add(term, hits[0][1], [hits[0][0]], len(places),
+             [ev["page"] for _o, _n, ev in hits], "phrase")
+    return sorted(sugg.values(),
+                  key=lambda s: (-s["times"], -s["preview"],
+                                 s["term"].lower()))
+
+
+def apply_learned_term(store, book_id, segments, term, trans,
+                       old_phrases=(), src="auto", dst="vi"):
+    """Ap thuat ngu da duyet len cac doan chua sua tay (ban sua
+    occurrence, hoan tac ca lo bang bulk_replace_undo). Doan da sua
+    tay / khong-can-dich / chuong khoa khong bao gio bi ghi de. Ghi
+    quyet dinh approved de khong goi y lai. Tra dict so dem + edit_ids.
+    Tu dien cuốn (cho doan dich sau nay) do giao dien them qua
+    app.add_book_glossary_term - ham nay khong gui Google."""
+    prev = learned_preview(segments, term, trans, old_phrases)
+    olds = sorted({o for o in (old_phrases or []) if str(o).strip()},
+                  key=len, reverse=True)
+    edit_ids, occ, skipped_locked = [], 0, 0
+    if prev["hits"]:
+        store.backup_rotate()
+    for seg in prev["hits"]:
+        if store.page_locked(book_id, seg.get("page")):
+            skipped_locked += 1
+            continue
+        standalone = term and norm_text(seg.get("orig")).lower() == \
+            norm_text(term).lower()
+        if standalone:
+            new_trans, n = str(trans), 1
+        else:
+            new_trans, n = str(seg.get("trans") or ""), 0
+            for old in olds:
+                new_trans, k = _replace_phrase_ci(new_trans, old, trans)
+                n += k
+        if not n or new_trans == str(seg.get("trans") or ""):
+            continue
+        occ += n
+        edit_ids.append(store.save_edit(
+            book_id, seg["orig"], new_trans, scope="occurrence",
+            src=src, dst=dst, prev_trans=seg.get("trans") or "",
+            reason_code="learned_term", page=seg["page"],
+            seg_id=seg["seg_id"], role=seg.get("role") or "",
+            bbox=seg.get("bbox")))
+    store.set_learned_decision(
+        book_id, term, trans, "approved",
+        old_phrase="; ".join(olds))
+    return {"segments": len(edit_ids), "occurrences": occ,
+            "edit_ids": edit_ids,
+            "skipped_edited": prev["skipped_edited"],
+            "skipped_locked": skipped_locked,
+            "already_ok": prev["already_ok"]}
+
+
+def term_consistency_issues(segments, glossary=None, max_term_words=5):
+    """Nhat quan theo THUAT NGU toan cuon: thuat ngu goc ngan (doan
+    dung rieng <=5 tu hoac trong tu dien cuốn) bi dich thanh nhieu
+    cach. Dem ca cho dung rieng lan cho nam trong doan dai (ban dich
+    chua cach dich nao), kem trang; cho chua thuat ngu ma ban dich
+    khong chua cach dich nao dem rieng la 'chua ro' (khong tu sua)."""
+    standalone = {}
+    for s in segments or []:
+        orig = " ".join(str(s.get("orig") or "").split())
+        trans = " ".join(str(s.get("trans") or "").split())
+        if not orig or not trans or orig == trans:
+            continue
+        if len(orig.split()) > max_term_words or len(orig) > 80:
+            continue
+        if s.get("status") == "no_translate":
+            continue
+        standalone.setdefault(orig.lower(), {"term": orig,
+                                             "variants": {}})
+        v = standalone[orig.lower()]["variants"].setdefault(
+            trans.lower(), {"trans": trans, "count": 0, "pages": set()})
+        v["count"] += 1
+        v["pages"].add(int(s["page"]))
+    terms = {}
+    for key, info in standalone.items():
+        if len(info["variants"]) > 1:
+            terms[key] = info
+    for term, trans in (glossary or {}).items():
+        term = " ".join(str(term or "").split())
+        trans = " ".join(str(trans or "").split())
+        if not term or not trans or len(term.split()) > max_term_words:
+            continue
+        info = terms.setdefault(term.lower(),
+                                {"term": term, "variants": {}})
+        info["variants"].setdefault(
+            trans.lower(), {"trans": trans, "count": 0, "pages": set()})
+    issues = []
+    for info in terms.values():
+        term = info["term"]
+        variants = []
+        for v in info["variants"].values():
+            variants.append({"trans": v["trans"], "count": v["count"],
+                             "pages": sorted(v["pages"]),
+                             "in_context": 0, "context_pages": set()})
+        missing, missing_pages, total = 0, set(), 0
+        for s in segments or []:
+            if s.get("status") == "no_translate":
+                continue
+            if not _term_in(s.get("orig"), term):
+                continue
+            total += 1
+            cur = str(s.get("trans") or "")
+            hit = [v for v in variants if _term_in(cur, v["trans"])]
+            if hit:
+                for v in hit:
+                    v["in_context"] += 1
+                    v["context_pages"].add(int(s["page"]))
+            elif norm_text(s.get("orig")).lower() != \
+                    norm_text(term).lower():
+                missing += 1
+                missing_pages.add(int(s["page"]))
+        for v in variants:
+            v["context_pages"] = sorted(v["context_pages"])
+            v["total"] = v["count"] + v["in_context"]
+        variants.sort(key=lambda v: -v["total"])
+        inconsistent = len([v for v in variants if v["total"] > 0]) > 1 \
+            or (missing > 0 and any(v["total"] > 0 for v in variants))
+        if inconsistent and total >= 2:
+            issues.append({"term": term, "variants": variants,
+                           "missing": missing,
+                           "missing_pages": sorted(missing_pages),
+                           "total_segments": total})
+    issues.sort(key=lambda i: (-i["total_segments"], i["term"].lower()))
+    return issues
+
+
+def consistency_preview(segments, term, chosen, variants):
+    """Xem truoc chot 1 cach dich cho thuat ngu: doan se doi (thay
+    cach dich khac / doan dung rieng), doan 'chua ro' khong tu sua,
+    doan da sua tay bo qua. Chi dem."""
+    others = [v for v in (variants or [])
+              if str(v).strip().lower() != str(chosen).strip().lower()]
+    affected, missing, skipped_edited = [], 0, 0
+    for s in segments or []:
+        if s.get("status") == "no_translate" or \
+                not _term_in(s.get("orig"), term):
+            continue
+        cur = str(s.get("trans") or "")
+        standalone = norm_text(s.get("orig")).lower() == \
+            norm_text(term).lower()
+        will = (standalone and cur.strip() != str(chosen).strip()) or \
+            any(_term_in(cur, o) for o in others)
+        if will:
+            if s.get("edited"):
+                skipped_edited += 1
+            else:
+                affected.append(s)
+        elif not _term_in(cur, chosen):
+            missing += 1
+    return {"affected": len(affected),
+            "pages": sorted({int(s["page"]) for s in affected}),
+            "missing": missing, "skipped_edited": skipped_edited,
+            "hits": affected}
+
+
+def consistency_apply(store, book_id, segments, term, chosen, variants,
+                      src="auto", dst="vi"):
+    """Chot cach dich cho moi cho chua sua tay (occurrence, hoan tac
+    ca lo). 0 Google; doan sua tay/chuong khoa/khong-can-dich giu
+    nguyen; doan 'chua ro' khong tu sua (khong doan)."""
+    prev = consistency_preview(segments, term, chosen, variants)
+    others = sorted({str(v) for v in (variants or [])
+                     if str(v).strip().lower()
+                     != str(chosen).strip().lower()},
+                    key=len, reverse=True)
+    edit_ids, occ, skipped_locked = [], 0, 0
+    if prev["hits"]:
+        store.backup_rotate()
+    for seg in prev["hits"]:
+        if store.page_locked(book_id, seg.get("page")):
+            skipped_locked += 1
+            continue
+        standalone = norm_text(seg.get("orig")).lower() == \
+            norm_text(term).lower()
+        if standalone:
+            new_trans, n = str(chosen), 1
+        else:
+            new_trans, n = str(seg.get("trans") or ""), 0
+            for old in others:
+                new_trans, k = _replace_phrase_ci(new_trans, old, chosen)
+                n += k
+        if not n or new_trans == str(seg.get("trans") or ""):
+            continue
+        occ += n
+        edit_ids.append(store.save_edit(
+            book_id, seg["orig"], new_trans, scope="occurrence",
+            src=src, dst=dst, prev_trans=seg.get("trans") or "",
+            reason_code="consistency_term", page=seg["page"],
+            seg_id=seg["seg_id"], role=seg.get("role") or "",
+            bbox=seg.get("bbox")))
+    return {"segments": len(edit_ids), "occurrences": occ,
+            "edit_ids": edit_ids, "missing": prev["missing"],
+            "skipped_edited": prev["skipped_edited"],
+            "skipped_locked": skipped_locked}
+
+
+def export_hard_list(store, book_id, segments, path, fmt="txt"):
+    """Xuat danh sach doan kho (txt/csv) kem ghi chu ghim."""
+    rows = store.hard_list(book_id, segments)
+    if fmt == "csv":
+        import csv
+        with open(path, "w", encoding="utf-8-sig", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["Trang", "Ghi chú đoạn khó", "Bản gốc", "Bản dịch"])
+            for s in rows:
+                w.writerow([s["page"], s.get("hard_note") or "",
+                            s.get("orig") or "", s.get("trans") or ""])
+    else:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f"Danh sách đoạn khó ({len(rows)} đoạn)\n\n")
+            for s in rows:
+                f.write(f"Trang {s['page']}"
+                        + (f" · {s['hard_note']}"
+                           if s.get("hard_note") else "") + "\n"
+                        f"  Gốc: {s.get('orig') or '(đoạn không còn trong danh mục)'}\n"
+                        f"  Dịch: {s.get('trans') or ''}\n\n")
+    return len(rows)
+
+
 def export_yellow_list(segments, path, fmt="txt"):
     """Xuat/in danh sach cho vang (txt/csv/html in duoc)."""
     yellows = [s for s in segments or []
@@ -3392,3 +4025,510 @@ def compress_pdf(src_path, dst_path, garbage=3, deflate=True,
             "render_identical_sample": identical,
             "garbage": int(garbage), "deflate": bool(deflate),
             "deflate_images": bool(deflate_images)}
+
+
+# -- nhay trang in / chuong, uoc luong soat, kiem dau tieng Viet ---------
+
+def printed_page_map(segments):
+    """Do lech trang PDF <-> so trang in tren dau/chan trang.
+
+    Moi trang co dau/chan chua so: ung vien lech = trang PDF - so in.
+    Lech nao duoc nhieu trang ung ho nhat (>=3 trang va >=50% trang
+    co so) thi dung. Tra {'offset': int|None, 'votes': n, 'pages': n,
+    'map': {so_in: trang_pdf}}. Khong du bang chung -> offset None
+    (giao dien bao ro, khong doan). So La Ma phan dau sach khong tinh."""
+    from collections import Counter
+    votes = Counter()
+    pages_with = set()
+    for s in segments or []:
+        if s.get("role") != "header_footer":
+            continue
+        page = int(s.get("page") or 0)
+        if page < 1:
+            continue
+        for num in numbers_in(s.get("orig")):
+            try:
+                printed = int(float(num.replace(",", ".")))
+            except ValueError:
+                continue
+            if 1 <= printed <= 5000 and str(printed) == num.strip():
+                votes[page - printed] += 1
+                pages_with.add(page)
+    if not votes:
+        return {"offset": None, "votes": 0, "pages": 0, "map": {}}
+    offset, n = votes.most_common(1)[0]
+    if n < 3 or n < 0.5 * len(pages_with):
+        return {"offset": None, "votes": n, "pages": len(pages_with),
+                "map": {}}
+    total = max((int(s.get("page") or 0) for s in segments or []),
+                default=0)
+    return {"offset": offset, "votes": n, "pages": len(pages_with),
+            "map": {p - offset: p for p in range(1, total + 1)
+                    if p - offset >= 1}}
+
+
+def chapter_priority(segments, chapters):
+    """Thu tu chuong nen soát truoc: diem nhu trang soát truoc
+    (vang than bai x3 + con goc x4 + lech so x5 + nghi thieu cau x5
+    + vang nhan x1) cong theo chuong, kem so dem de giai thich."""
+    from .edit_review import page_status
+    status = {r["page"]: r for r in page_status(segments)}
+    out = []
+    for title, a, b in chapters or []:
+        rows = [status[p] for p in range(int(a), int(b) + 1)
+                if p in status]
+        agg = {k: sum(r[k] for r in rows) for k in
+               ("real_yellow", "label_yellow", "english",
+                "num_mismatch", "missing", "yellow", "total",
+                "reviewed")}
+        score = (agg["real_yellow"] * 3 + agg["english"] * 4
+                 + agg["num_mismatch"] * 5 + agg["missing"] * 5
+                 + agg["label_yellow"])
+        out.append(dict(agg, title=str(title), page_from=int(a),
+                        page_to=int(b), score=score))
+    out.sort(key=lambda c: (-c["score"], c["page_from"]))
+    return out
+
+
+def review_eta(segments, actions, elapsed_sec):
+    """Uoc luong thoi gian soát vang con lai theo toc do THAT cua
+    phien (so doan da soát/sua xong trong thoi gian phien). Chua du
+    du lieu (<3 doan hoac <60 giay) thi noi ro chua uoc luong duoc,
+    khong bia so. Tra dict kem khoang +-30%."""
+    remaining = sum(1 for s in segments or []
+                    if s.get("status") in YELLOW_STATUSES
+                    and not s.get("reviewed") and not s.get("edited"))
+    out = {"remaining": remaining, "actions": int(actions or 0),
+           "elapsed_sec": round(float(elapsed_sec or 0)),
+           "per_hour": None, "eta_minutes": None,
+           "eta_low": None, "eta_high": None}
+    if remaining == 0:
+        out.update(per_hour=None, eta_minutes=0, eta_low=0, eta_high=0)
+        return out
+    if int(actions or 0) < 3 or float(elapsed_sec or 0) < 60:
+        return out
+    per_hour = float(actions) / (float(elapsed_sec) / 3600.0)
+    eta = remaining / per_hour * 60.0
+    out.update(per_hour=round(per_hour, 1), eta_minutes=round(eta),
+               eta_low=round(eta * 0.7), eta_high=round(eta * 1.3))
+    return out
+
+
+_MOJIBAKE_RE = re.compile(
+    r"Ã[\x80-\xbf]|Ä[\x80-\xbf]|Æ°|â€|ðŸ|�|□")
+# Ky tu hop le trong ban dich Viet: Latin + Viet, Hy Lap, so, dau cau
+# thuong, ky hieu khoa hoc pho bien. Ngoai tap nay = nghi loi font.
+_VI_OK_RE = re.compile(
+    r"^[\x20-\x7e -ÿĀ-ỹͰ-Ͽἀ-῿"
+    r"‐-―‘-”•…‰‹›€"
+    r"°±×÷≤≥≠≈∞µ·→←↑↓α-ωΑ-Ω"
+    r"▪◾◂▸▴▾∼ﬁﬂﬀﬃﬄ\u2000-\u200a\u202f"
+    r"′″−\t\n\r]*$")
+
+
+def vi_text_issues(segments):
+    """Kiem dau tieng Viet / loi font truoc khi xuat. Chi LIET KE cho
+    nguoi dung bam nhay sua, khong tu doan/tu sua im lang:
+    - ky tu thay the / o vuong / vung dung rieng (glyph font hong)
+    - mojibake (chu Viet bi giai ma sai)
+    - dau to hop roi (dau thanh dung rieng, chong dau khong gop duoc)
+    - ky tu la ngoai bo Viet/Latin/Hy Lap (nghi loi font)
+    - doan dai con nguyen ASCII trong ban dich Viet (nghi mat dau/
+      chua dich) - chi khi trang thai khong phai giu goc/khong dich."""
+    issues = []
+    for s in segments or []:
+        trans = str(s.get("trans") or "")
+        if not trans.strip():
+            continue
+        found = []
+        if any(ord(c) < 32 and c not in "\t\n\r" for c in trans):
+            found.append(("control_char",
+                          "Có ký tự điều khiển ẩn trong bản dịch"))
+        if any("\ue000" <= c <= "\uf8ff" for c in trans):
+            found.append(("font_glyph",
+                          "Có ký tự vùng riêng của font (glyph hỏng)"))
+        if "�" in trans or "□" in trans:
+            found.append(("replacement",
+                          "Có ký tự thay thế/ô vuông (mất chữ)"))
+        elif _MOJIBAKE_RE.search(trans):
+            found.append(("mojibake",
+                          "Nghi chữ Việt bị giải mã sai (mojibake)"))
+        # Dau to hop: dung sau khoang trang/dau cau, hoac chong >=2 dau
+        # ma NFC khong gop thanh 1 chu (vd a + sac + huyen).
+        bad_comb = False
+        for i, c in enumerate(trans):
+            if unicodedata.combining(c):
+                prev = trans[i - 1] if i else " "
+                if not prev.isalpha() and not unicodedata.combining(prev):
+                    bad_comb = True
+                    break
+        if not bad_comb:
+            nfc = unicodedata.normalize("NFC", trans)
+            if any(unicodedata.combining(c) for c in nfc) and \
+                    unicodedata.normalize("NFC", nfc) == nfc and \
+                    re.search(r"[A-Za-zÀ-ỹ][̀-ͯ]{2,}", trans):
+                bad_comb = True
+        if bad_comb:
+            found.append(("combining",
+                          "Dấu thanh/dấu phụ bị rời hoặc chồng dấu"))
+        trans_nc = "".join(c for c in trans
+                           if ord(c) >= 32 or c in "\t\n\r")
+        if not _VI_OK_RE.match(trans_nc):
+            strange = sorted({c for c in trans_nc
+                              if not _VI_OK_RE.match(c)})
+            if strange:
+                found.append(("strange_char",
+                              "Ký tự lạ nghi lỗi font: "
+                              + " ".join(strange[:8])))
+        if s.get("status") not in YELLOW_STATUSES and \
+                s.get("status") != "no_translate" and \
+                len(trans.split()) >= 8 and \
+                not any(ord(c) > 127 for c in trans) and \
+                str(s.get("orig") or "").strip().lower() != \
+                trans.strip().lower():
+            found.append(("no_diacritics",
+                          "Đoạn dài không có dấu tiếng Việt nào — "
+                          "nghi mất dấu/chưa dịch"))
+        for kind, detail in found:
+            issues.append({"seg_key": s.get("seg_key"),
+                           "page": int(s.get("page") or 0),
+                           "kind": kind, "detail": detail,
+                           "snippet": " ".join(trans.split())[:110]})
+    issues.sort(key=lambda i: (i["page"], i["kind"]))
+    return issues
+
+
+# -- don khoang trang/dau cau/viet hoa, viet tat, tran khung --------------
+# Don dep CHI cham khoang trang, dau cau lap va hoa chu dau cau; khong
+# bao gio doi chu so (kiem numbers_in truoc/sau tung doan), khong doan
+# chu, khong ghi de ban sua tay. Xem truoc tung loai + hoan tac ca loat.
+
+CLEANUP_LABELS = {
+    "double_space": "Khoảng trắng lặp / thừa đầu-cuối",
+    "space_before_punct": "Khoảng trắng trước dấu câu",
+    "missing_space": "Thiếu khoảng trắng sau dấu câu",
+    "repeated_punct": "Dấu câu lặp (,, ;; !! ?? ..)",
+    "sentence_capital": "Chữ thường đầu câu",
+}
+_ABBREV_NO_CAP = {"vd", "tr", "ths", "bs", "tp", "nxb", "stt", "bsck",
+                  "pgs", "ts", "gs", "cn", "ks", "dr", "mr", "mrs",
+                  "fig", "no", "vol", "pp", "ed", "al"}
+
+
+def _cleanup_text(text, types, role=""):
+    """Tra (chu da don, {loai: so cho}) chi ap cac loai duoc chon."""
+    types = set(types or CLEANUP_LABELS)
+    out = str(text or "")
+    counts = {}
+
+    def sub(kind, pat, repl, s, flags=0):
+        new, n = re.subn(pat, repl, s, flags=flags)
+        if n:
+            counts[kind] = counts.get(kind, 0) + n
+        return new
+
+    if "repeated_punct" in types:
+        out = sub("repeated_punct", r"([,;:!?])\1+", r"\1", out)
+        out = sub("repeated_punct", r"(?<!\.)\.\.(?!\.)", ".", out)
+    if "space_before_punct" in types:
+        out = sub("space_before_punct", r"[ \t]+([,.;:!?%\)\]])",
+                  r"\1", out)
+        out = sub("space_before_punct", r"([\(\[])[ \t]+", r"\1", out)
+    if "missing_space" in types and "@" not in out \
+            and "http" not in out.lower():
+        # Chu thuong + .!? + Chu hoa: them khoang trang. So thap phan
+        # (1.5) va dau phay thap phan khong bao gio bi cham.
+        out = sub("missing_space",
+                  r"([a-zà-ỹ])([.!?])([A-ZÀ-Ỹ])", r"\1\2 \3", out)
+    if "double_space" in types:
+        out = sub("double_space", r"[ \t]{2,}", " ", out)
+        stripped = out.strip()
+        if stripped != out:
+            counts["double_space"] = counts.get("double_space", 0) + 1
+            out = stripped
+    if "sentence_capital" in types:
+        def _cap(m):
+            word_before = m.group(1)
+            if word_before.lower() in _ABBREV_NO_CAP or \
+                    len(word_before) == 1:
+                return m.group(0)
+            counts["sentence_capital"] = \
+                counts.get("sentence_capital", 0) + 1
+            punct = m.group(2).strip()
+            return (word_before + punct + " " + m.group(3).upper())
+        out = re.sub(r"([A-Za-zÀ-ỹ]+)([.!?]\s*)([a-zà-ỹ])", _cap, out)
+        # Khong viet hoa dau doan: doan co the la phan tiep cua cau
+        # bi cat cot/trang, viet hoa se sai. Chi hoa sau .!? trong
+        # cung doan.
+    return out, counts
+
+
+def _cleanup_eligible(seg):
+    trans = str(seg.get("trans") or "")
+    return bool(trans.strip()) and not seg.get("edited") \
+        and seg.get("status") != "no_translate" and "__" not in trans
+
+
+def cleanup_preview(segments, types=None):
+    """Xem truoc don dep theo tung loai: so cho, so doan, trang, vi
+    du truoc/sau. Chi dem, khong sua."""
+    types = list(types or CLEANUP_LABELS)
+    report = {t: {"label": CLEANUP_LABELS[t], "count": 0, "segments": 0,
+                  "pages": set(), "examples": []} for t in types}
+    skipped_edited = 0
+    for s in segments or []:
+        if s.get("edited"):
+            _new, c = _cleanup_text(s.get("trans"), types,
+                                    s.get("role") or "")
+            if c:
+                skipped_edited += 1
+            continue
+        if not _cleanup_eligible(s):
+            continue
+        new, counts = _cleanup_text(s.get("trans"), types,
+                                    s.get("role") or "")
+        if not counts or numbers_in(new) != numbers_in(s.get("trans")):
+            continue
+        for kind, n in counts.items():
+            r = report[kind]
+            r["count"] += n
+            r["segments"] += 1
+            r["pages"].add(int(s["page"]))
+            if len(r["examples"]) < 3:
+                r["examples"].append({
+                    "page": int(s["page"]),
+                    "before": " ".join(str(s["trans"]).split())[:100],
+                    "after": " ".join(new.split())[:100]})
+    for r in report.values():
+        r["pages"] = sorted(r["pages"])
+    return {"types": report, "skipped_edited": skipped_edited}
+
+
+def cleanup_apply(store, book_id, segments, types, src="auto", dst="vi"):
+    """Ap don dep cac loai da chon (occurrence, sao luu truoc, hoan
+    tac ca loat bang bulk_replace_undo). Doan sua tay/chuong khoa/
+    khong-can-dich/placeholder giu nguyen; doan nao doi so thi bo qua
+    (khong bao gio doi so/lieu/don vi)."""
+    types = [t for t in (types or []) if t in CLEANUP_LABELS]
+    edit_ids, occ, skipped_locked, skipped_numbers = [], 0, 0, 0
+    todo = []
+    for s in segments or []:
+        if not _cleanup_eligible(s):
+            continue
+        new, counts = _cleanup_text(s.get("trans"), types,
+                                    s.get("role") or "")
+        if not counts or new == str(s.get("trans") or ""):
+            continue
+        if numbers_in(new) != numbers_in(s.get("trans")):
+            skipped_numbers += 1
+            continue
+        todo.append((s, new, sum(counts.values())))
+    if todo:
+        store.backup_rotate()
+    for seg, new, n in todo:
+        if store.page_locked(book_id, seg.get("page")):
+            skipped_locked += 1
+            continue
+        occ += n
+        edit_ids.append(store.save_edit(
+            book_id, seg["orig"], new, scope="occurrence",
+            src=src, dst=dst, prev_trans=seg.get("trans") or "",
+            reason_code="cleanup", page=seg["page"],
+            seg_id=seg["seg_id"], role=seg.get("role") or "",
+            bbox=seg.get("bbox")))
+    return {"segments": len(edit_ids), "occurrences": occ,
+            "edit_ids": edit_ids, "skipped_locked": skipped_locked,
+            "skipped_numbers": skipped_numbers}
+
+
+_ABBR_RE = re.compile(
+    r"(?<![\w-])([A-Za-z][A-Za-z0-9α-ωΑ-Ω]*(?:-[A-Za-z0-9α-ωΑ-Ω]+)*)"
+    r"(?![\w-])")
+
+
+_ROMAN = {"II", "III", "IV", "VI", "VII", "VIII", "IX", "XI", "XII"}
+
+
+def _is_abbrev(tok):
+    if len(tok) < 2 or tok.islower() or tok in _ROMAN:
+        return False
+    letters = [c for c in tok if c.isalpha()]
+    if not letters:
+        return False
+    if tok.isupper():
+        return True
+    # Tron hoa thuong kieu IgG / mRNA / TNF-α: co chu hoa khong o dau
+    # hoac kem so/Hy Lap.
+    if any(c.isupper() for c in tok[1:]):
+        return True
+    return any(c.isdigit() or c in "α-ωΑ-Ω" for c in tok) and \
+        any(c.isupper() for c in tok)
+
+
+def abbreviation_list(segments):
+    """Danh sach viet tat toan sach tu ban goc: so lan, trang, lan dau
+    xuat hien (seg_key de bam nhay), giai thich kem theo neu ban goc
+    co dang 'cum day du (VT)' hoac 'VT (cum day du)'."""
+    found = {}
+    for s in segments or []:
+        orig = str(s.get("orig") or "")
+        seen_here = set()
+        for m in _ABBR_RE.finditer(orig):
+            tok = m.group(1)
+            if not _is_abbrev(tok):
+                continue
+            info = found.setdefault(tok, {
+                "abbr": tok, "count": 0, "pages": set(),
+                "first_page": int(s.get("page") or 0),
+                "first_seg_key": s.get("seg_key"), "expansion": ""})
+            info["count"] += 1
+            info["pages"].add(int(s.get("page") or 0))
+            if tok in seen_here or info["expansion"]:
+                seen_here.add(tok)
+                continue
+            seen_here.add(tok)
+            # VT (giai thich) hoac giai thich (VT)
+            after = re.match(r"\s*\(([^)]{3,90})\)",
+                             orig[m.end():m.end() + 100])
+            before = orig[max(0, m.start() - 100):m.start()]
+            letters = [c.lower() for c in tok if c.isalpha()]
+            if after and not _is_abbrev(after.group(1).strip()):
+                cand_words = after.group(1).split()
+                # Giai thich sau ngoac chi nhan khi >=2 tu hoac chu
+                # cai dau khop viet tat (tranh chu thich mau sac
+                # kieu "IgG (green)" bi nhan lam giai thich).
+                if len(cand_words) >= 2 or (
+                        cand_words
+                        and cand_words[0][0].lower() == letters[0]):
+                    info["expansion"] = " ".join(cand_words)
+            if not info["expansion"] and before.rstrip().endswith("("):
+                words = re.findall(r"[A-Za-zÀ-ỹ][A-Za-zÀ-ỹ\-']*",
+                                   before)
+                # Cum truoc ngoac: chu cai dau tung tu phai khop cac
+                # chu cai cua viet tat (IgG <- immunoglobulin G).
+                for k in range(2, min(len(words),
+                                      len(letters) + 1) + 1):
+                    cand = words[-k:]
+                    initials = [w[0].lower() for w in cand]
+                    if initials == letters[:k] or (
+                            initials[0] == letters[0]
+                            and initials[-1] == letters[-1]):
+                        info["expansion"] = " ".join(cand)
+                        break
+    out = []
+    for info in found.values():
+        info = dict(info, pages=sorted(info["pages"]))
+        out.append(info)
+    out.sort(key=lambda i: (-i["count"], i["abbr"].lower()))
+    return out
+
+
+def overflow_risks(segments, ratio_warn=1.6):
+    """Doan dich dai bat thuong nguy co tran khung: ti le ky tu
+    dich/goc cao (kem uoc luong vua khung khi co bbox). Chi canh bao
+    + goi y muc rut gon, nguoi dung tu sua - khong tu cat chu."""
+    risks = []
+    for s in segments or []:
+        orig = " ".join(str(s.get("orig") or "").split())
+        trans = " ".join(str(s.get("trans") or "").split())
+        if len(trans) < 80 or len(orig) < 40:
+            continue
+        if s.get("status") == "no_translate":
+            continue
+        ratio = len(trans) / max(1, len(orig))
+        bbox = s.get("bbox")
+        fit = False
+        font_size = (s.get("meta") or {}).get("font_size")
+        if bbox and font_size:
+            # Chi dung fit_risk khi co co chu that trong danh muc;
+            # uoc co chu tu chieu cao khung bao thua hang tram doan
+            # binh thuong (do Roitt 144: 493 canh bao gia).
+            try:
+                fit = fit_risk(orig, trans, bbox, float(font_size))
+            except Exception:
+                fit = False
+        if ratio < ratio_warn and not fit:
+            continue
+        target = int(len(orig) * 1.3)
+        risks.append({
+            "seg_key": s.get("seg_key"), "page": int(s.get("page") or 0),
+            "ratio": round(ratio, 2), "orig_chars": len(orig),
+            "trans_chars": len(trans), "fit_risk": bool(fit),
+            "edited": bool(s.get("edited")),
+            "suggestion": (f"Rút gọn khoảng "
+                           f"{max(0, len(trans) - target)} ký tự "
+                           f"(về ~{target}) nếu nghĩa vẫn đủ — "
+                           "bạn tự sửa, app không tự cắt."),
+            "snippet": trans[:110]})
+    risks.sort(key=lambda r: (-r["ratio"], r["page"]))
+    return risks
+
+
+# -- uu tien soát vang + nhac sao luu --------------------------------------
+
+def inconsistent_terms(segments):
+    """Thuat ngu ngan dung rieng bi dich nhieu cach (re, O(n)) - dung
+    xep uu tien soát; kiem sau theo ngu canh o term_consistency_issues."""
+    variants = {}
+    for s in segments or []:
+        orig = " ".join(str(s.get("orig") or "").split())
+        trans = " ".join(str(s.get("trans") or "").split())
+        if not orig or not trans or orig == trans:
+            continue
+        if len(orig.split()) > 5 or len(orig) > 80:
+            continue
+        variants.setdefault(orig.lower(), set()).add(trans.lower())
+    return {t for t, v in variants.items() if len(v) > 1}
+
+
+def yellow_priority(seg, bad_terms=None):
+    """Muc quan trong khi soát (nho = soát truoc):
+    0 so/lieu/don vi, 1 nghi sot cau, 2 giu nguyen goc (chua dich),
+    3 thuat ngu/nhat quan, 4 vang khac, 5 nhan ngan."""
+    flags = set(seg.get("flags") or [])
+    if seg.get("reason_code"):
+        flags.add(seg["reason_code"])
+    if seg.get("status") == "number_mismatch" or flags & {
+            "num", "E-NUM-01", "E-PLACE-01", "ocr_num"}:
+        return 0
+    if "missing_sentence" in flags:
+        return 1
+    if seg.get("is_label") and "term" not in flags:
+        return 5
+    if seg.get("status") == "kept_original":
+        return 2
+    if flags & {"term", "lone"}:
+        return 3
+    if bad_terms:
+        orig_low = str(seg.get("orig") or "").lower()
+        if any(t in orig_low for t in bad_terms):
+            return 3
+    if seg.get("is_label"):
+        return 5
+    return 4
+
+
+def priority_order(segments, bad_terms=None):
+    """Danh sach soát mac dinh: theo muc quan trong, trong cung muc
+    theo trang/thu tu doan."""
+    return sorted(segments or [], key=lambda s: (
+        yellow_priority(s, bad_terms), int(s.get("page") or 0),
+        str(s.get("seg_id") or "")))
+
+
+BACKUP_REMIND_THRESHOLD = 50
+
+
+def backup_reminder_state(store, book_id,
+                          threshold=BACKUP_REMIND_THRESHOLD):
+    """So ban sua chua sao luu ra file (tu lan xuat sao luu gan nhat).
+    Nguong ro: >=50 ban sua moi thi nhac 1 lan/phien, tat nhac duoc."""
+    total = len([h for h in store.history(book_id, limit=100000)
+                 if h.get("action") == "save"])
+    last = int(store.editor_state(book_id, "last_backup_edit_count", 0)
+               or 0)
+    off = bool(store.editor_state(book_id, "backup_remind_off", False))
+    pending = max(0, total - last)
+    return {"total_edits": total, "pending": pending,
+            "threshold": int(threshold), "off": off,
+            "should_remind": pending >= int(threshold) and not off}

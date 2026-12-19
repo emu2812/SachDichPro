@@ -34,6 +34,7 @@ FILTERS = [
     ("edited", "Đã sửa"),
     ("unreviewed", "Chưa soát"),
     ("bookmarked", "Đã đánh dấu trang"),
+    ("hard", "Đoạn khó"),
     ("all", "Tất cả đoạn"),
 ]
 YELLOW_STATUSES = {"yellow", "kept_original", "near_match", "not_fit",
@@ -70,8 +71,11 @@ def segment_matches(seg, filt, query="", page_from=None, page_to=None):
         return False
     if filt == "bookmarked" and not seg.get("bookmarked"):
         return False
+    if filt == "hard" and not seg.get("hard"):
+        return False
     if filt not in ("all", "yellow", "focus", "picture_text", "edited",
-                    "unreviewed", "labels", "bookmarked", "real_yellow",
+                    "unreviewed", "labels", "bookmarked", "hard",
+                    "real_yellow",
                     "label_yellow", "missing_sentence",
                     "no_translate") and st != filt:
         return False
@@ -157,6 +161,15 @@ class EditWindow(tk.Toplevel):
         self._src_img = None
         self._crop_img = None
         self._last_bulk_edit_ids = []
+        # Phien soát/sua: toc do that cho uoc luong thoi gian + hoan
+        # tac ca phien (ghi ben trong store, dong/mo lai van hoan tac
+        # duoc phien truoc).
+        import time as _time
+        import uuid as _uuid
+        self._session_id = _uuid.uuid4().hex[:12]
+        self._session_started = _time.time()
+        self._session_actions = 0
+        self._preexport_ack = False
         self.title(f"Sửa bản dịch — {os.path.basename(src_path)}")
         self.transient(app)
         self._build(initial_filter)
@@ -183,6 +196,7 @@ class EditWindow(tk.Toplevel):
         self.bind("<Alt-Down>", lambda _e: self.step_shown(1))
         self.bind("<Alt-Up>", lambda _e: self.step_shown(-1))
         self.bind("<F1>", lambda _e: self.show_help())
+        self.bind("<Control-g>", lambda _e: self.jump_dialog())
         # C1 soát mot tay: Alt+J/K vang tiep/truoc, Alt+L da soát +
         # tiep, Alt+; luu + tiep, Alt+' hoan tac. Phim don j/k/l khi
         # khong dang go trong o chu (tranh nuot chu tieng Viet).
@@ -362,12 +376,12 @@ class EditWindow(tk.Toplevel):
                                   justify="left")
         self.crop_lbl.pack(fill="x", pady=(0, 4))
         ttk.Label(right, text="Bản gốc:").pack(anchor="w")
-        self.orig_text = tk.Text(right, height=6, width=44, wrap="word",
+        self.orig_text = tk.Text(right, height=3, width=44, wrap="word",
                                  state="disabled")
         self.orig_text.pack(fill="both", expand=True)
         ttk.Label(right, text="Bản dịch (sửa tại đây):").pack(
             anchor="w", pady=(6, 0))
-        self.trans_text = tk.Text(right, height=7, width=44, wrap="word", undo=True)
+        self.trans_text = tk.Text(right, height=4, width=44, wrap="word", undo=True)
         self.trans_text.pack(fill="both", expand=True)
         self.trans_text.bind("<<Modified>>", self._on_modified)
         self.note_lbl = ttk.Label(right, text="", wraplength=440,
@@ -390,7 +404,7 @@ class EditWindow(tk.Toplevel):
                                                  sticky="w", padx=(8, 0))
         self.apply_lbl = ttk.Label(scope, text="", wraplength=180,
                                    justify="left")
-        self.apply_lbl.grid(row=0, column=2, sticky="w", padx=(8, 0))
+        self.apply_lbl.grid(row=2, column=0, columnspan=3, sticky="w")
         # 1.6.8.7: radio dau trang o HANG RIENG - ban cu cung hang 3 radio
         # + nhan dem cho -> tran mep phai panel o 1520/1536/1280 (125%).
         self.hf_radio = ttk.Radiobutton(
@@ -400,15 +414,19 @@ class EditWindow(tk.Toplevel):
                            pady=(2, 0))
         note_row = ttk.Frame(right)
         note_row.pack(fill="x", pady=(6, 0))
-        ttk.Label(note_row, text="Ghi chú:").pack(side="left")
+        note_row.columnconfigure(1, weight=1)
+        ttk.Label(note_row, text="Ghi chú:").grid(row=0, column=0)
         self.note_var = tk.StringVar()
-        note_ent = ttk.Entry(note_row, textvariable=self.note_var, width=10)
-        note_ent.pack(side="left", fill="x", expand=True, padx=(4, 4))
+        note_ent = ttk.Entry(note_row, textvariable=self.note_var)
+        note_ent.grid(row=0, column=1, columnspan=3, sticky="ew",
+                      padx=(4, 0))
         note_ent.bind("<Return>", lambda _e: self.save_note())
-        ttk.Button(note_row, text="Lưu ghi chú", width=12,
-                   command=self.save_note).pack(side="left")
-        ttk.Button(note_row, text="🔖 Dấu trang", width=13,
-                   command=self.toggle_bookmark).pack(side="left", padx=(4, 0))
+        ttk.Button(note_row, text="Lưu chú",
+                   command=self.save_note).grid(
+                       row=1, column=2, pady=(3, 0))
+        ttk.Button(note_row, text="Dấu trang",
+                   command=self.toggle_bookmark).grid(
+                       row=1, column=3, padx=(4, 0), pady=(3, 0))
         body.add(right, weight=3)
 
         self.status_lbl = ttk.Label(self, text="", wraplength=1140,
@@ -419,7 +437,6 @@ class EditWindow(tk.Toplevel):
                       wraplength=max(200, self.winfo_width() - 20)),
                   add="+")
         btns = ttk.Frame(self)
-        btns.pack(side="bottom", fill="x", padx=8, pady=(4, 4))
         # A4: 2 hang nut hanh dong - 1 hang tran mep o 1280/125%.
         _brow1 = ttk.Frame(btns)
         _brow1.pack(fill="x")
@@ -435,54 +452,79 @@ class EditWindow(tk.Toplevel):
                        side="left", padx=(6, 0))
         ttk.Button(_brow1, text="Chỗ vàng tiếp (F3)",
                    command=self.next_yellow).pack(side="left", padx=(6, 0))
-        ttk.Button(_brow2, text="Thêm vào từ điển cuốn",
-                   command=self.add_glossary).pack(side="left")
-        ttk.Button(_brow2, text="Lịch sử sửa",
-                   command=self.show_history).pack(side="left", padx=(6, 0))
-        ttk.Button(_brow2, text="Sửa chưa gắn được",
-                   command=self.show_unattached).pack(side="left",
-                                                     padx=(6, 0))
+        # Gon giao dien 1.6.8.9: "Them vao tu dien cuon / Lich su sua /
+        # Sua chua gan duoc" vao menu nhom ben duoi (it dung, trung
+        # duong voi hop sua tren trang + goi y thuat ngu); hang nay chi
+        # con hanh dong cot loi + xuat lai.
         ttk.Button(_brow2, text="Không cần dịch",
-                   command=self.toggle_no_translate).pack(
-                       side="left", padx=(6, 0))
+                   command=self.toggle_no_translate).pack(side="left")
+        self.btn_hard = ttk.Button(
+            _brow2, text="Đoạn khó", command=self.toggle_hard)
+        self.btn_hard.pack(side="left", padx=(6, 0))
         self.btn_export = ttk.Button(_brow2, text="Xuất lại bản đã sửa",
                                      command=self.reexport)
         self.btn_export.pack(side="right")
         tools = ttk.Frame(self)
         tools.pack(side="bottom", fill="x", padx=8, pady=(0, 2))
+        btns.pack(side="bottom", fill="x", padx=8, pady=(4, 4))
         self._tools_frame = tools
-        _tool_defs = (
-                ("Tìm–thay toàn cuốn", self.bulk_replace_dialog),
-                ("Bảng thuật ngữ", self.terminology_dialog),
-                ("Kiểm nhất quán", self.consistency_dialog),
-                ("Danh sách vàng", self.yellow_list_dialog),
-                ("Mục lục cá nhân", self.personal_toc_dialog),
-                ("So hai bản xuất", self.compare_dialog),
-                ("Đọc điện thoại", self.phone_export),
-                ("Nén PDF", self.compress_dialog),
-                ("Từ điển chung", self.shared_glossary_dialog),
+        # Gon giao dien 1.6.8.9 (user: bo thua/lap): 21 nut cong cu
+        # 3 hang -> 5 nut menu nhom 1 hang. Khong bo tinh nang nao;
+        # tinh nang moi (goi y thuat ngu / doan kho) vao dung nhom,
+        # khong them hang nut. Duong cot loi (luu/vang/xuat lai) o
+        # hang tren khong doi.
+        self._tool_groups = (
+            ("Thuật ngữ ▾", (
+                ("Gợi ý từ sửa tay…", self.learned_dialog),
+                ("Kiểm nhất quán thuật ngữ…", self.consistency_dialog),
+                ("Tìm–thay toàn cuốn…", self.bulk_replace_dialog),
+                ("Thêm đoạn đang chọn vào từ điển cuốn",
+                 self.add_glossary),
+                ("Dọn khoảng trắng/dấu câu/viết hoa…",
+                 self.cleanup_dialog),
+                ("Danh sách viết tắt…", self.abbreviations_dialog),
+                ("Tên riêng giữ nguyên…", self.proper_names_dialog),
+                ("Bảng thuật ngữ…", self.terminology_dialog),
+                ("Từ điển chung…", self.shared_glossary_dialog))),
+            ("Danh sách ▾", (
+                ("Nhảy tới trang in / chương… (Ctrl+G)",
+                 self.jump_dialog),
+                ("Đoạn khó…", self.hard_dialog),
+                ("Danh sách vàng…", self.yellow_list_dialog),
+                ("Mục lục cá nhân…", self.personal_toc_dialog),
+                ("Soát trước + thời gian còn lại…",
+                 self.review_first_dialog),
+                ("Soát chương…", self.chapters_dialog),
+                ("Nhãn giống…", self.label_groups_dialog),
+                ("Lịch sử sửa…", self.show_history),
+                ("Sửa chưa gắn được…", self.show_unattached),
+                ("Hoàn tác cả phiên sửa…", self.undo_session_dialog))),
+            ("Cấu trúc đoạn ▾", (
+                ("Gộp đoạn sau", self.merge_with_next),
+                ("Tách đoạn…", self.split_dialog),
+                ("Đảo khối sau", self.reorder_with_next),
+                ("Hoàn tác gộp/tách", self.undo_segment_op))),
+            ("Xuất & so ▾", (
+                ("Kiểm trước xuất (dấu/font/tràn khung)…",
+                 self.preexport_dialog),
+                ("So hai bản xuất…", self.compare_dialog),
+                ("Đọc điện thoại…", self.phone_export),
+                ("Nén PDF…", self.compress_dialog))),
+            ("Hiển thị ▾", (
                 ("Song ngữ cạnh nhau", self.toggle_bilingual),
                 ("Chế độ tối", self.toggle_dark),
-                ("A−", lambda: self.font_scale(0.9)),
-                ("A+", lambda: self.font_scale(1.1)),
-                ("Trợ giúp (F1)", self.show_help),
-                ("Trang soát trước", self.review_first_dialog),
-                ("Soát chương", self.chapters_dialog),
-                ("Nhãn giống", self.label_groups_dialog),
-                ("Gộp đoạn sau", self.merge_with_next),
-                ("Tách đoạn", self.split_dialog),
-                ("Đảo khối sau", self.reorder_with_next),
-                ("Hoàn tác gộp/tách", self.undo_segment_op))
-        # 1.6.8.7: 14 nut cong cu chia 2 hang - ban cu 1 hang tran mep
-        # phai o cua so 1520/1536/1280 (nut Tro giup/A+ bi cut, 125%).
-        _per = 7
-        for _i in range(0, len(_tool_defs), _per):
-            _row_defs = _tool_defs[_i:_i + _per]
-            _trow = ttk.Frame(tools)
-            _trow.pack(fill="x", pady=(0, 2))
-            for label, cmd in _row_defs:
-                ttk.Button(_trow, text=label, command=cmd).pack(
-                    side="left", padx=(0, 4))
+                ("Chữ nhỏ hơn (A−)", lambda: self.font_scale(0.9)),
+                ("Chữ lớn hơn (A+)", lambda: self.font_scale(1.1)),
+                ("Trợ giúp (F1)", self.show_help))))
+        _trow = ttk.Frame(tools)
+        _trow.pack(fill="x", pady=(0, 2))
+        for group_label, items in self._tool_groups:
+            mb = ttk.Menubutton(_trow, text=group_label)
+            menu = tk.Menu(mb, tearoff=0)
+            for label, cmd in items:
+                menu.add_command(label=label, command=cmd)
+            mb.configure(menu=menu)
+            mb.pack(side="left", padx=(0, 4))
         # Cua so thap: hang nut duoi duoc cap truoc, than giua co lai
         # (khong de nut cong cu bi day ra ngoai day cua so).
         try:
@@ -526,10 +568,17 @@ class EditWindow(tk.Toplevel):
     def load_catalog(self):
         self.set_status("Đang dựng danh mục đoạn từ bản dịch đã lưu "
                         "(không gọi Google/Lens)…")
+        # Doc tuy chon o luong chinh: luong nen doc bien Tk se loi
+        # "main thread is not in main loop" khi cua so chua vao
+        # mainloop / dang ban.
+        try:
+            _opts_main = self.app._current_options()
+        except Exception:
+            _opts_main = {}
 
         def work():
             try:
-                opts = self.app._current_options()
+                opts = _opts_main
                 fingerprint = UE.catalog_fingerprint(
                     self.book_id, self.src_path, opts, self.prev_out)
                 segs = self.store.list_segments(self.book_id)
@@ -653,10 +702,27 @@ class EditWindow(tk.Toplevel):
                     "Google/Lens.")
             + _partial_note)
         self._draw_page_strip()
-        # Nho vi tri doc/sua + bo loc + che do toi/co chu lan truoc
+        # Phien soát: mo lai tiep dung doan/chuong-trang/loc/tim lan
+        # truoc (chi khi khong co dich nhay tu ngoai truyen vao).
         state = self.store.editor_state(self.book_id, "position", {}) or {}
-        if state.get("filter"):
-            self.filter_var.set(state["filter"])
+        if not self.initial_seg_key and not self.initial_page:
+            if state.get("filter"):
+                self.filter_var.set(state["filter"])
+            if state.get("search"):
+                self.search_var.set(state["search"])
+            if state.get("page_from"):
+                self.page_from_var.set(str(state["page_from"]))
+            if state.get("page_to"):
+                self.page_to_var.set(str(state["page_to"]))
+            if state.get("seg_key"):
+                self.set_status(
+                    self.status_lbl.cget("text")
+                    + f" Tiếp tục phiên soát trước: trang "
+                      f"{state.get('page') or '?'}"
+                      + (f", chương/trang {state['page_from']}–"
+                         f"{state['page_to']}"
+                         if state.get("page_from") else "")
+                      + f", lọc “{state.get('filter') or 'Chỗ vàng'}”.")
         self._dark = bool(self.store.editor_state(
             self.book_id, "dark", False))
         if self._dark:
@@ -673,6 +739,33 @@ class EditWindow(tk.Toplevel):
             page = int(self.current["page"]) if self.current else \
                 int(state.get("page") or 1)
             self.preview_goto(page, seg=self.current)
+        self.after(600, self.maybe_backup_reminder)
+
+    def _save_session_state(self):
+        """Luu phien soát: doan dang chon, trang, khoang chuong/trang,
+        bo loc, chu tim - mo lai tiep dung cho."""
+        try:
+            self.store.set_editor_state(
+                self.book_id, "position",
+                {"seg_key": self.current["seg_key"]
+                 if self.current else None,
+                 "page": int(self.current["page"])
+                 if self.current else self._preview_page,
+                 "filter": self.filter_var.get(),
+                 "search": self.search_var.get(),
+                 "page_from": self.page_from_var.get().strip(),
+                 "page_to": self.page_to_var.get().strip()})
+        except Exception:
+            pass
+
+    def _record_session(self, edit_ids):
+        ids = [i for i in (edit_ids or []) if i]
+        if ids:
+            try:
+                self.store.record_session_edits(
+                    self.book_id, self._session_id, ids)
+            except Exception:
+                pass
 
     def _reload_segments(self):
         """Nap lai danh muc tu store; khong bao gio nhan danh muc bi rut
@@ -717,7 +810,16 @@ class EditWindow(tk.Toplevel):
                  if segment_matches(s, filt, "", pf, pt)]
         if query:
             shown = UE.search_segments(shown, query)
-        self.shown = body_first(shown)
+        # Mac dinh danh sach soát theo muc quan trong: so/lieu/don vi
+        # > sot cau > giu goc > thuat ngu/nhat quan > vang khac >
+        # nhan ngan. Bo loc khac giu thu tu trang de doc lien mach.
+        if filt in ("yellow", "real_yellow", "label_yellow",
+                    "focus", "missing_sentence", "number_mismatch",
+                    "kept_original", "near_match", "not_fit"):
+            bad = UE.inconsistent_terms(self.segments)
+            self.shown = UE.priority_order(shown, bad)
+        else:
+            self.shown = body_first(shown)
         self._display_rows = group_label_rows(self.shown)
         self.tree.delete(*self.tree.get_children())
         status_vi = {"yellow": "Vàng", "kept_original": "Giữ gốc",
@@ -731,16 +833,20 @@ class EditWindow(tk.Toplevel):
                 preview += f"  (×{count} chỗ giống hệt)"
             if seg.get("bookmarked"):
                 preview = "🔖 " + preview
+            if seg.get("hard"):
+                preview = "📌 " + preview
             self.tree.insert("", "end", iid=str(i),
                              values=(seg["page"],
                                      status_vi.get(seg["status"],
                                                    seg["status"]),
                                      preview))
         stats = UE.reviewed_stats(self.segments)
+        n_hard = sum(1 for s in self.segments if s.get("hard"))
         self.count_lbl.configure(
             text=f"{len(self.shown)} đoạn · vàng thân bài "
                  f"{stats['real_yellow']} · nhãn {stats['label_yellow']} "
-                 f"· đã soát {stats['percent']}%")
+                 + (f"· 📌 khó {n_hard} " if n_hard else "")
+                 + f"· đã soát {stats['percent']}%")
         self._draw_page_strip()
         if self._display_rows:
             idx = 0
@@ -780,7 +886,8 @@ class EditWindow(tk.Toplevel):
             text=f"Trang {seg['page']} · {role_vi.get(seg.get('role'), seg.get('role') or '')}"
                  + (f" · {reason}" if reason else "")
                  + (" · đã sửa tay" if seg.get("edited") else "")
-                 + (" · đã soát" if seg.get("reviewed") else ""))
+                 + (" · đã soát" if seg.get("reviewed") else "")
+                 + (" · 📌 đoạn khó" if seg.get("hard") else ""))
         self._set_text(self.orig_text, seg["orig"])
         self._set_text(self.trans_text,
                        draft if draft is not None else seg["trans"])
@@ -802,15 +909,15 @@ class EditWindow(tk.Toplevel):
             self.apply_lbl.configure(
                 text=f"(sẽ áp cho {n_same} chỗ giống hệt)"
                 if n_same > 1 else "")
-        self.note_var.set(seg.get("note") or "")
-        self._show_crop(seg)
+        self.note_var.set(seg.get("hard_note") or seg.get("note") or "")
         try:
-            self.store.set_editor_state(
-                self.book_id, "position",
-                {"seg_key": seg["seg_key"], "page": seg["page"],
-                 "filter": self.filter_var.get()})
+            self.btn_hard.configure(
+                text="Bỏ ghim khó" if seg.get("hard")
+                else "Đoạn khó")
         except Exception:
             pass
+        self._show_crop(seg)
+        self._save_session_state()
         self._update_note()
 
     def _on_select(self, _event=None):
@@ -1163,6 +1270,8 @@ class EditWindow(tk.Toplevel):
             bbox=seg.get("bbox"))
         self.store.clear_draft(self.book_id, seg["seg_key"])
         self.store.mark_reviewed(self.book_id, seg["seg_key"], True)
+        self._record_session([edit_id])
+        self._session_actions += 1
         if add_glossary:
             orig = " ".join(seg["orig"].split())
             self.app.add_book_glossary_term(
@@ -1278,19 +1387,20 @@ class EditWindow(tk.Toplevel):
         self.refresh_list(keep_key=self.current["seg_key"])
 
     def next_yellow(self):
-        yellows = [s for s in self.segments
-                   if s["status"] in YELLOW_STATUSES]
+        yellows = UE.priority_order(
+            [s for s in self.segments
+             if s["status"] in YELLOW_STATUSES],
+            UE.inconsistent_terms(self.segments))
         if not yellows:
             self.set_status("Không còn chỗ vàng nào.")
             return
         cur = self.current["seg_key"] if self.current else None
         nxt = yellows[0]
         if cur:
-            keys = [s["seg_key"] for s in self.segments]
+            keys = [s["seg_key"] for s in yellows]
             pos = keys.index(cur) if cur in keys else -1
-            after = [s for s in yellows
-                     if keys.index(s["seg_key"]) > pos]
-            nxt = after[0] if after else yellows[0]
+            nxt = yellows[pos + 1] if 0 <= pos + 1 < len(yellows) \
+                else yellows[0]
         self.filter_var.set("Chỗ vàng")
         self.refresh_list(keep_key=nxt["seg_key"])
 
@@ -1386,16 +1496,17 @@ class EditWindow(tk.Toplevel):
 
     # -- duyet bang ban phim / ghi chu / dau trang -------------------------
     def prev_yellow(self):
-        yellows = [s for s in self.segments
-                   if s["status"] in YELLOW_STATUSES]
+        yellows = UE.priority_order(
+            [s for s in self.segments
+             if s["status"] in YELLOW_STATUSES],
+            UE.inconsistent_terms(self.segments))
         if not yellows:
             self.set_status("Không còn chỗ vàng nào.")
             return
         cur = self.current["seg_key"] if self.current else None
-        keys = [s["seg_key"] for s in self.segments]
-        pos = keys.index(cur) if cur in keys else len(keys)
-        before = [s for s in yellows if keys.index(s["seg_key"]) < pos]
-        nxt = before[-1] if before else yellows[-1]
+        keys = [s["seg_key"] for s in yellows]
+        pos = keys.index(cur) if cur in keys else 0
+        nxt = yellows[pos - 1] if pos > 0 else yellows[-1]
         self.filter_var.set("Chỗ vàng")
         self.refresh_list(keep_key=nxt["seg_key"])
 
@@ -1416,6 +1527,7 @@ class EditWindow(tk.Toplevel):
         if self.current:
             self.store.mark_reviewed(self.book_id,
                                      self.current["seg_key"], True)
+            self._session_actions += 1
             self._reload_segments()
         self.next_yellow()
         stats = UE.reviewed_stats(self.segments)
@@ -1425,11 +1537,41 @@ class EditWindow(tk.Toplevel):
     def save_note(self):
         if not self.current:
             return
-        self.store.set_note(self.book_id, self.current["seg_key"],
-                            self.note_var.get().strip())
+        note = self.note_var.get().strip()
+        self.store.set_note(self.book_id, self.current["seg_key"], note)
+        if self.current.get("hard"):
+            self.store.set_hard(
+                self.book_id,
+                self.current.get("hard_seg_key")
+                or self.current["seg_key"],
+                self.current["page"], self.current["orig"], note,
+                on=True)
         self._reload_segments()
         self.set_status("Đã lưu ghi chú cá nhân cho đoạn (xuất riêng, "
                         "không vào file dịch).")
+
+    def toggle_hard(self):
+        """Ghim/bo ghim doan kho kem ghi chu dang go o o Ghi chu.
+        Danh sach rieng: bo loc 'Đoạn khó' + menu Danh sách ▾."""
+        if not self.current:
+            return
+        seg = self.current
+        note = self.note_var.get().strip()
+        if seg.get("hard"):
+            self.store.set_hard(
+                self.book_id, seg.get("hard_seg_key") or seg["seg_key"],
+                seg["page"], seg["orig"], "", on=False)
+            msg = "Đã bỏ ghim đoạn khó."
+        else:
+            self.store.set_hard(self.book_id, seg["seg_key"],
+                                seg["page"], seg["orig"], note, on=True)
+            if note:
+                self.store.set_note(self.book_id, seg["seg_key"], note)
+            msg = ("Đã ghim đoạn khó — xem ở bộ lọc “Đoạn khó” hoặc "
+                   "menu Danh sách ▾ → Đoạn khó.")
+        self._reload_segments()
+        self.set_status(msg)
+        self.refresh_list(keep_key=seg["seg_key"])
 
     def toggle_bookmark(self):
         if not self.current:
@@ -1519,6 +1661,7 @@ class EditWindow(tk.Toplevel):
             src=opts.get("src_lang", "auto"),
             dst=opts.get("dst_lang", "vi"))
         self._last_bulk_edit_ids = ids
+        self._record_session(ids)
         self._reload_segments()
         self.refresh_list()
         if messagebox.askyesno(
@@ -1574,37 +1717,102 @@ class EditWindow(tk.Toplevel):
             self.set_status(f"Đã xuất bảng thuật ngữ {n} dòng: {path}")
 
     def consistency_dialog(self):
-        issues = UE.consistency_issues(self.segments)
-        if not issues:
+        """Nhat quan thuat ngu toan cuon: cung thuat ngu goc dich
+        nhieu cach (dem + trang, ca trong doan dai), chon cach dung,
+        xem truoc so doan se doi, ap ca lo + hoan tac ca lo, 0 Google.
+        Doan sua tay khong bi ghi de; doan chua ro cach dich khong tu
+        sua (khong doan)."""
+        issues = UE.term_consistency_issues(
+            self.segments, glossary=self._glossary_now())
+        seg_issues = [i for i in UE.consistency_issues(self.segments)
+                      if len(i["orig"].split()) > 5]
+        if not issues and not seg_issues:
             messagebox.showinfo(
                 "Kiểm nhất quán",
-                "Không có đoạn gốc nào bị dịch thành nhiều bản khác nhau.",
-                parent=self)
+                "Không có thuật ngữ/đoạn gốc nào bị dịch thành nhiều "
+                "cách khác nhau.", parent=self)
             return
-        lines = []
-        flat = []
+        lines, flat = [], []
         for issue in issues[:60]:
-            lines.append(f"Gốc: {issue['orig'][:100]}")
+            lines.append(
+                f"Thuật ngữ: {issue['term']} — {issue['total_segments']} "
+                f"đoạn chứa"
+                + (f", {issue['missing']} đoạn chưa rõ cách dịch "
+                   f"(trang {', '.join(map(str, issue['missing_pages'][:6]))})"
+                   if issue["missing"] else ""))
             flat.append(None)
             for v in issue["variants"]:
-                lines.append(f"    → {v['trans'][:90]}  ({v['count']} chỗ, "
-                             f"trang {', '.join(map(str, v['pages'][:6]))})")
-                flat.append((issue["orig"], v["trans"]))
+                pages = sorted(set(v["pages"]) | set(v["context_pages"]))
+                lines.append(
+                    f"    → {v['trans'][:90]}  ({v['total']} chỗ: "
+                    f"{v['count']} đứng riêng + {v['in_context']} trong "
+                    f"đoạn dài, trang {', '.join(map(str, pages[:6]))})")
+                flat.append(("term", issue, v["trans"]))
+        for issue in seg_issues[:20]:
+            lines.append(f"Đoạn gốc: {issue['orig'][:100]}")
+            flat.append(None)
+            for v in issue["variants"]:
+                lines.append(f"    → {v['trans'][:90]}  ({v['count']} "
+                             f"chỗ, trang "
+                             f"{', '.join(map(str, v['pages'][:6]))})")
+                flat.append(("segment", issue, v["trans"]))
 
         def pick(idx):
-            if idx < len(flat) and flat[idx]:
-                orig, chosen = flat[idx]
-                opts = self.app._current_options()
-                UE.consistency_resolve(
-                    self.store, self.book_id, self.segments, orig, chosen,
-                    src=opts.get("src_lang", "auto"),
-                    dst=opts.get("dst_lang", "vi"))
+            if idx >= len(flat) or not flat[idx]:
+                return
+            kind, issue, chosen = flat[idx]
+            src, dst = self._opts_src_dst()
+            if kind == "segment":
+                n_same = sum(1 for s in self.segments
+                             if s["orig"] == issue["orig"]
+                             and s["trans"] != chosen
+                             and not s.get("edited"))
+                if not messagebox.askyesno(
+                        "Kiểm nhất quán",
+                        f"Chốt “{chosen[:80]}” cho mọi chỗ giống hệt "
+                        f"({n_same} chỗ chưa sửa tay sẽ đổi, 0 lượt "
+                        "Google)?", parent=self):
+                    return
+                edit_id = UE.consistency_resolve(
+                    self.store, self.book_id, self.segments,
+                    issue["orig"], chosen, src=src, dst=dst)
+                self._record_session([edit_id])
                 self._reload_segments()
                 self.refresh_list()
-                self.set_status("Đã chốt một bản dịch cho mọi chỗ giống hệt.")
+                self.set_status("Đã chốt một bản dịch cho mọi chỗ "
+                                "giống hệt.")
+                return
+            variants = [v["trans"] for v in issue["variants"]]
+            prev = UE.consistency_preview(
+                self.segments, issue["term"], chosen, variants)
+            if not messagebox.askyesno(
+                    "Kiểm nhất quán thuật ngữ",
+                    f"Chốt “{issue['term']}” → “{chosen}” toàn sách?\n\n"
+                    f"Sẽ đổi {prev['affected']} đoạn (trang "
+                    f"{', '.join(map(str, prev['pages'][:10]))}), "
+                    f"bỏ qua {prev['skipped_edited']} đoạn đã sửa tay, "
+                    f"{prev['missing']} đoạn chưa rõ cách dịch giữ "
+                    "nguyên để bạn soát tay. 0 lượt Google, hoàn tác "
+                    "cả lô được.", parent=self):
+                return
+            self.store.backup_rotate()
+            rep = UE.consistency_apply(
+                self.store, self.book_id, self.segments,
+                issue["term"], chosen, variants, src=src, dst=dst)
+            self._record_session(rep["edit_ids"])
+            self._reload_segments()
+            self.refresh_list()
+            self._offer_undo_batch(
+                "Đã chốt thuật ngữ",
+                f"Đã chốt “{issue['term']}” → “{chosen}”: đổi "
+                f"{rep['occurrences']} chỗ trong {rep['segments']} "
+                f"đoạn (0 lượt Google); {rep['missing']} đoạn chưa rõ "
+                "giữ nguyên để soát tay.",
+                rep["edit_ids"])
         self._list_dialog(
-            f"Kiểm nhất quán — {len(issues)} gốc có nhiều bản dịch "
-            "(bấm đúp bản muốn chốt)", lines, on_pick=pick)
+            f"Kiểm nhất quán — {len(issues)} thuật ngữ + "
+            f"{len(seg_issues)} đoạn gốc dịch nhiều cách "
+            "(bấm đúp cách muốn chốt)", lines, on_pick=pick)
 
     def yellow_list_dialog(self):
         path = filedialog.asksaveasfilename(
@@ -2139,10 +2347,44 @@ class EditWindow(tk.Toplevel):
 
     # -- trang can soát truoc / chuong / nhan --------------------------------
     def review_first_dialog(self):
+        import time as _t
+        eta = UE.review_eta(
+            self.segments, self._session_actions,
+            _t.time() - self._session_started)
+        chapters, _total = self._chapters()
+        prio = [c for c in UE.chapter_priority(self.segments, chapters)
+                if c["score"] > 0]
+        head = []
+        if eta["remaining"] == 0:
+            head.append("Không còn chỗ vàng chưa soát.")
+        elif eta["eta_minutes"] is not None:
+            head.append(
+                f"Còn {eta['remaining']} chỗ vàng chưa soát · tốc độ "
+                f"phiên này {eta['per_hour']} đoạn/giờ "
+                f"({eta['actions']} đoạn trong "
+                f"{eta['elapsed_sec'] // 60} phút) · ước lượng còn "
+                f"~{eta['eta_minutes']} phút "
+                f"(khoảng {eta['eta_low']}–{eta['eta_high']} phút).")
+        else:
+            head.append(
+                f"Còn {eta['remaining']} chỗ vàng chưa soát · chưa đủ "
+                f"dữ liệu tốc độ phiên này ({eta['actions']} đoạn đã "
+                "soát/sửa) để ước lượng thời gian — soát từ 3 đoạn "
+                "trở lên rồi mở lại hộp này.")
+        if prio:
+            head.append("Chương nên soát trước (nhiều vàng/lệch số/"
+                        "sót câu trước):")
+            for c in prio[:8]:
+                head.append(
+                    f"  {c['title']} (trang {c['page_from']}–"
+                    f"{c['page_to']}): {c['yellow']} vàng · "
+                    f"{c['num_mismatch']} lệch số · {c['missing']} "
+                    f"nghi thiếu câu · {c['english']} còn gốc")
+            head.append("")
         rows = ER.review_first_pages(
             self.segments, done_pages=set(self.partial_pages)
             if self.partial_pages else None)
-        lines = []
+        lines = list(head)
         for r in rows:
             parts = []
             if r["real_yellow"]:
@@ -2160,23 +2402,15 @@ class EditWindow(tk.Toplevel):
             lines = ["Không còn trang nào cần soát trước."]
 
         def pick(idx):
-            if idx < len(rows):
+            idx -= len(head)
+            if 0 <= idx < len(rows):
                 self.goto_page(rows[idx]["page"])
-        self._list_dialog("Trang soát trước (bấm để sửa trang đó)",
-                          lines, on_pick=pick)
+        self._list_dialog(
+            "Soát trước + thời gian còn lại (bấm trang để sửa)",
+            lines, on_pick=pick)
 
     def chapters_dialog(self):
-        total = self._preview_total or max(
-            (int(s["page"]) for s in self.segments), default=1)
-        toc = []
-        try:
-            import fitz
-            with fitz.open(self.src_path) as doc:
-                toc = doc.get_toc()
-                total = len(doc)
-        except Exception:
-            pass
-        chapters = ER.chapters_from_toc(toc, total)
+        chapters, total = self._chapters()
         locks = self.store.chapter_locks(self.book_id)
         stats = ER.chapter_stats(self.segments, chapters,
                                  locked={k: True for k in locks})
@@ -2199,12 +2433,9 @@ class EditWindow(tk.Toplevel):
             if not sel:
                 return
             c = stats[sel[0]]
-            self.page_from_var.set(str(c["page_from"]))
-            self.page_to_var.set(str(c["page_to"]))
-            self.filter_var.set("Chỗ vàng")
-            self.refresh_list()
-            self.goto_page(c["page_from"])
             win.destroy()
+            self.goto_chapter((c["title"], c["page_from"],
+                               c["page_to"]))
 
         def toggle_lock():
             sel = lb.curselection()
@@ -2248,6 +2479,617 @@ class EditWindow(tk.Toplevel):
         self._list_dialog("Nhãn ngắn giống nhau — soát một lần, áp mọi chỗ",
                           lines, on_pick=pick)
 
+    # -- goi y thuat ngu / nhat quan / doan kho (1.6.8.9 lane A) ----------
+    def _glossary_now(self):
+        try:
+            return dict(self.app._current_options().get("glossary")
+                        or {})
+        except Exception:
+            return {}
+
+    def _opts_src_dst(self):
+        opts = self.app._current_options()
+        return (opts.get("src_lang", "auto"),
+                opts.get("dst_lang", "vi"))
+
+    def _offer_undo_batch(self, title, msg, edit_ids, extra=""):
+        if edit_ids and messagebox.askyesno(
+                title, msg + " Hoàn tác toàn bộ lô này?" + extra,
+                parent=self):
+            undone = UE.bulk_replace_undo(self.store, edit_ids)
+            self._reload_segments()
+            self.refresh_list()
+            self.set_status(f"Đã hoàn tác {undone} đoạn của lô vừa rồi "
+                            "(lịch sử vẫn giữ).")
+            return True
+        self.set_status(msg)
+        return False
+
+    def learned_dialog(self):
+        threshold = int(self.store.editor_state(
+            self.book_id, "learn_threshold", 2) or 2)
+        sugg = UE.learned_term_suggestions(
+            self.store, self.book_id, self.segments,
+            glossary=self._glossary_now(), threshold=threshold)
+        win = tk.Toplevel(self)
+        win.title("Gợi ý thuật ngữ từ sửa tay")
+        win.geometry("920x520")
+        win.transient(self)
+        ttk.Label(
+            win, wraplength=880, justify="left",
+            text=(f"Thuật ngữ/cụm bạn đã sửa tay giống nhau từ "
+                  f"{threshold} lần trở lên. Duyệt một lần: thêm vào "
+                  "từ điển cuốn (đoạn dịch sau này tự áp, đoạn đã sửa "
+                  "không gửi Google) và áp cho các đoạn chưa sửa tay "
+                  "theo số xem trước. Không ghi đè bản sửa tay.")).pack(
+                      anchor="w", padx=8, pady=(8, 4))
+        bar = ttk.Frame(win)
+        bar.pack(fill="x", padx=8)
+        ttk.Label(bar, text="Ngưỡng số lần sửa:").pack(side="left")
+        thr_var = tk.StringVar(value=str(threshold))
+        thr = ttk.Combobox(bar, textvariable=thr_var, state="readonly",
+                           width=5, values=["2", "3", "4", "5"])
+        thr.pack(side="left", padx=(4, 0))
+
+        def _thr_changed(_e=None):
+            self.store.set_editor_state(
+                self.book_id, "learn_threshold", int(thr_var.get()))
+            win.destroy()
+            self.learned_dialog()
+        thr.bind("<<ComboboxSelected>>", _thr_changed)
+        lb = tk.Listbox(win, width=125, height=16)
+        lb.pack(fill="both", expand=True, padx=8, pady=8)
+        for s in sugg:
+            lb.insert(
+                "end",
+                f"“{s['term'] or '(chưa rõ thuật ngữ gốc)'}” → "
+                f"“{s['trans']}” · sửa tay {s['times']} lần "
+                f"(trang {', '.join(map(str, s['pages'][:6]))})"
+                + (f" · cụm cũ: {', '.join(s['old_phrases'][:3])}"
+                   if s["old_phrases"] else "")
+                + f" · sẽ áp {s['preview']} đoạn"
+                + (f" (trang {', '.join(map(str, s['preview_pages'][:6]))})"
+                   if s["preview_pages"] else "")
+                + (f" · đã đúng {s['already_ok']}" if s["already_ok"]
+                   else "")
+                + (f" · bỏ qua {s['skipped_edited']} đoạn đã sửa tay"
+                   if s["skipped_edited"] else ""))
+        if not sugg:
+            lb.insert("end", "Chưa có thuật ngữ nào được sửa tay lặp "
+                             "lại đủ ngưỡng. Sửa tay như thường, app "
+                             "sẽ gợi ý khi đủ số lần.")
+        ttk.Label(win, text="Thuật ngữ gốc (sửa lại được trước khi duyệt):"
+                  ).pack(anchor="w", padx=8)
+        term_var = tk.StringVar()
+        ttk.Entry(win, textvariable=term_var, width=60).pack(
+            anchor="w", padx=8, pady=(2, 4))
+
+        def _on_pick(_e=None):
+            sel = lb.curselection()
+            if sel and sel[0] < len(sugg):
+                term_var.set(sugg[sel[0]]["term"])
+        lb.bind("<<ListboxSelect>>", _on_pick)
+        if sugg:
+            lb.selection_set(0)
+            _on_pick()
+
+        def approve():
+            sel = lb.curselection()
+            if not sel or sel[0] >= len(sugg):
+                return
+            s = sugg[sel[0]]
+            term = term_var.get().strip()
+            if not term:
+                messagebox.showinfo(
+                    "Gợi ý thuật ngữ",
+                    "Hãy điền thuật ngữ gốc trước khi duyệt (để vào "
+                    "từ điển cuốn và áp cho đoạn dịch sau này).",
+                    parent=win)
+                return
+            src, dst = self._opts_src_dst()
+            self.app.add_book_glossary_term(self.src_path, term,
+                                            s["trans"])
+            rep = UE.apply_learned_term(
+                self.store, self.book_id, self.segments, term,
+                s["trans"], s["old_phrases"], src=src, dst=dst)
+            self._record_session(rep["edit_ids"])
+            self._reload_segments()
+            self.refresh_list()
+            win.destroy()
+            self._offer_undo_batch(
+                "Đã duyệt thuật ngữ",
+                f"Đã thêm “{term}” → “{s['trans']}” vào từ điển cuốn "
+                f"và áp {rep['occurrences']} chỗ trong "
+                f"{rep['segments']} đoạn chưa sửa tay (0 lượt Google)"
+                + (f"; bỏ qua {rep['skipped_edited']} đoạn đã sửa tay"
+                   if rep["skipped_edited"] else "")
+                + (f"; {rep['skipped_locked']} đoạn thuộc chương khoá"
+                   if rep["skipped_locked"] else "") + ".",
+                rep["edit_ids"],
+                extra=" (Thuật ngữ vẫn ở trong từ điển cuốn.)")
+
+        def dismiss():
+            sel = lb.curselection()
+            if not sel or sel[0] >= len(sugg):
+                return
+            s = sugg[sel[0]]
+            self.store.set_learned_decision(
+                self.book_id, term_var.get().strip() or s["term"],
+                s["trans"], "dismissed",
+                old_phrase="; ".join(s["old_phrases"]))
+            win.destroy()
+            self.set_status("Đã bỏ qua gợi ý này — không gợi ý lại "
+                            "cùng thuật ngữ.")
+            self.learned_dialog()
+
+        btns = ttk.Frame(win)
+        btns.pack(fill="x", padx=8, pady=(0, 8))
+        ttk.Button(btns, text="Duyệt + áp theo xem trước",
+                   command=approve).pack(side="left")
+        ttk.Button(btns, text="Bỏ qua gợi ý này",
+                   command=dismiss).pack(side="left", padx=(6, 0))
+        ttk.Button(btns, text="Đóng",
+                   command=win.destroy).pack(side="right")
+
+    def hard_dialog(self):
+        rows = self.store.hard_list(self.book_id, self.segments)
+        lines = []
+        for s in rows:
+            lines.append(
+                f"📌 Trang {s['page']}"
+                + (f" · {s['hard_note']}" if s.get("hard_note") else "")
+                + " · " + (" ".join(str(s.get("orig") or "").split())[:80]
+                           or "(đoạn không còn trong danh mục)"))
+
+        def pick(idx):
+            if idx < len(rows) and not rows[idx].get("orphan"):
+                self.filter_var.set("Đoạn khó")
+                self.page_from_var.set("")
+                self.page_to_var.set("")
+                self.refresh_list(keep_key=rows[idx]["seg_key"])
+        win = self._list_dialog(
+            f"Đoạn khó ({len(rows)} đoạn — bấm đúp để nhảy tới sửa)",
+            lines or ["Chưa ghim đoạn khó nào. Chọn đoạn, gõ ghi chú "
+                      "rồi bấm 📌 Đoạn khó."],
+            on_pick=pick if rows else None)
+        bar = ttk.Frame(win)
+        bar.pack(pady=(0, 8))
+
+        def export(fmt, ext, types):
+            path = filedialog.asksaveasfilename(
+                parent=win, defaultextension=ext, filetypes=types,
+                initialfile=f"danh-sach-doan-kho{ext}")
+            if path:
+                n = UE.export_hard_list(self.store, self.book_id,
+                                        self.segments, path, fmt)
+                self.set_status(f"Đã xuất danh sách {n} đoạn khó: {path}")
+        ttk.Button(bar, text="Xuất danh sách đoạn khó (txt)",
+                   command=lambda: export(
+                       "txt", ".txt", [("Văn bản", "*.txt")])).pack(
+                           side="left")
+        ttk.Button(bar, text="Xuất CSV",
+                   command=lambda: export(
+                       "csv", ".csv", [("CSV", "*.csv")])).pack(
+                           side="left", padx=(6, 0))
+        ttk.Button(bar, text="Lọc Đoạn khó",
+                   command=lambda: (win.destroy(),
+                                    self.filter_var.set("Đoạn khó"),
+                                    self.refresh_list())).pack(
+                                        side="left", padx=(6, 0))
+
+    # -- nhay trang in / chuong ---------------------------------------------
+    def _chapters(self):
+        total = self._preview_total or max(
+            (int(s["page"]) for s in self.segments), default=1)
+        toc = []
+        try:
+            import fitz
+            with fitz.open(self.src_path) as doc:
+                toc = doc.get_toc()
+                total = len(doc)
+        except Exception:
+            pass
+        return ER.chapters_from_toc(toc, total), total
+
+    def goto_chapter(self, chapter):
+        _title, a, b = chapter
+        self.page_from_var.set(str(a))
+        self.page_to_var.set(str(b))
+        self.filter_var.set("Chỗ vàng")
+        in_ch = [s for s in self.segments if a <= int(s["page"]) <= b]
+        target = next((s for s in UE.priority_order(
+            in_ch, UE.inconsistent_terms(self.segments))
+            if s.get("status") in YELLOW_STATUSES),
+            in_ch[0] if in_ch else None)
+        self.refresh_list(keep_key=target["seg_key"] if target else None)
+        if self._preview_pdf:
+            self.preview_goto(int(target["page"]) if target else a,
+                              seg=target)
+        self._save_session_state()
+        self.set_status(
+            f"Chương “{_title}” (trang PDF {a}–{b}): "
+            f"{sum(1 for s in in_ch if s.get('status') in YELLOW_STATUSES)}"
+            " chỗ vàng, đã xếp theo mức quan trọng.")
+
+    def jump_dialog(self):
+        chapters, total = self._chapters()
+        pmap = UE.printed_page_map(self.segments)
+        win = tk.Toplevel(self)
+        win.title("Nhảy tới trang in / chương")
+        win.geometry("760x520")
+        win.transient(self)
+        if pmap["offset"] is not None:
+            note = (f"Số trang in lệch trang PDF {pmap['offset']:+d} "
+                    f"(đối chiếu {pmap['votes']} đầu/chân trang). "
+                    "Gõ số trang in trên sách giấy:")
+        else:
+            note = ("Chưa đối chiếu được số trang in từ đầu/chân trang "
+                    "(thiếu bằng chứng — không đoán). Gõ trang PDF:")
+        ttk.Label(win, text=note, wraplength=720,
+                  justify="left").pack(anchor="w", padx=8, pady=(8, 4))
+        row = ttk.Frame(win)
+        row.pack(fill="x", padx=8)
+        page_var = tk.StringVar()
+        ent = ttk.Entry(row, textvariable=page_var, width=10)
+        ent.pack(side="left")
+        ttk.Label(row, text=f"  (sách {total} trang PDF)").pack(
+            side="left")
+
+        def go_printed():
+            try:
+                n = int(page_var.get().strip())
+            except ValueError:
+                return
+            pdf_page = pmap["map"].get(n) if pmap["offset"] is not None \
+                else n
+            if pdf_page is None or not 1 <= pdf_page <= total:
+                messagebox.showinfo(
+                    "Nhảy trang",
+                    f"Không có trang in {n} trong sách này.",
+                    parent=win)
+                return
+            win.destroy()
+            self.goto_page(pdf_page)
+            if pmap["offset"] is not None:
+                self.set_status(
+                    f"Trang in {n} = trang PDF {pdf_page}. "
+                    + self.status_lbl.cget("text"))
+        ttk.Button(row, text="Nhảy tới trang",
+                   command=go_printed).pack(side="left", padx=(8, 0))
+        ent.bind("<Return>", lambda _e: go_printed())
+        ttk.Label(win, text="Hoặc chọn chương theo mục lục (bấm đúp):"
+                  ).pack(anchor="w", padx=8, pady=(10, 2))
+        lb = tk.Listbox(win, width=100, height=16)
+        lb.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        for title, a, b in chapters:
+            printed = ""
+            if pmap["offset"] is not None:
+                printed = f" · trang in {a - pmap['offset']}–" \
+                          f"{b - pmap['offset']}"
+            lb.insert("end", f"{title} — trang PDF {a}–{b}{printed}")
+
+        def pick(_e=None):
+            sel = lb.curselection()
+            if sel:
+                win.destroy()
+                self.goto_chapter(chapters[sel[0]])
+        lb.bind("<Double-Button-1>", pick)
+        bar = ttk.Frame(win)
+        bar.pack(fill="x", padx=8, pady=(0, 8))
+        ttk.Button(bar, text="Soát chương đã chọn",
+                   command=pick).pack(side="left")
+        ttk.Button(bar, text="Đóng",
+                   command=win.destroy).pack(side="right")
+        ent.focus_set()
+
+    # -- kiem truoc xuat / don dep / viet tat / ten rieng --------------------
+    def preexport_issues(self):
+        return (UE.vi_text_issues(self.segments),
+                UE.overflow_risks(self.segments))
+
+    def preexport_dialog(self):
+        vi, over = self.preexport_issues()
+        rows = [("vi", i) for i in vi] + [("over", r) for r in over]
+        lines = []
+        for kind, i in rows:
+            if kind == "vi":
+                lines.append(f"Trang {i['page']} · {i['detail']} · "
+                             f"{i['snippet']}")
+            else:
+                lines.append(
+                    f"Trang {i['page']} · Dịch dài gấp {i['ratio']} lần "
+                    f"gốc ({i['trans_chars']}/{i['orig_chars']} ký tự) "
+                    f"nguy cơ tràn khung · {i['suggestion']} · "
+                    f"{i['snippet']}")
+
+        def pick(idx):
+            if idx < len(rows) and rows[idx][1].get("seg_key"):
+                self.goto_segment(rows[idx][1]["seg_key"])
+        self._list_dialog(
+            f"Kiểm trước xuất — {len(vi)} chỗ dấu/font, {len(over)} "
+            "đoạn dài nguy cơ tràn khung (bấm đúp để sửa; app không "
+            "tự sửa/tự cắt)",
+            lines or ["Không thấy lỗi dấu/font hay đoạn dài bất "
+                      "thường. Vẫn nên đọc mắt bản xuất."],
+            on_pick=pick if rows else None)
+        return vi, over
+
+    def cleanup_dialog(self):
+        preview = UE.cleanup_preview(self.segments)
+        win = tk.Toplevel(self)
+        win.title("Dọn khoảng trắng / dấu câu / viết hoa toàn sách")
+        win.geometry("920x540")
+        win.transient(self)
+        ttk.Label(
+            win, wraplength=880, justify="left",
+            text=("Chỉ dọn khoảng trắng, dấu câu lặp và hoa chữ đầu "
+                  "câu. Tuyệt đối không đổi số/liều/đơn vị/tên thuốc "
+                  "(đoạn nào đổi số sẽ bị bỏ qua), không đoán chữ, "
+                  "không ghi đè đoạn đã sửa tay"
+                  + (f" (bỏ qua {preview['skipped_edited']} đoạn đã "
+                     "sửa tay có chỗ dọn được)."
+                     if preview["skipped_edited"] else ".")
+                  + " Sao lưu trước khi áp, hoàn tác cả loạt được.")).pack(
+                      anchor="w", padx=8, pady=(8, 4))
+        vars_ = {}
+        for kind, r in preview["types"].items():
+            var = tk.BooleanVar(value=r["count"] > 0)
+            vars_[kind] = var
+            ttk.Checkbutton(
+                win, variable=var,
+                text=(f"{r['label']}: {r['count']} chỗ trong "
+                      f"{r['segments']} đoạn"
+                      + (f" (trang {', '.join(map(str, r['pages'][:8]))})"
+                         if r["pages"] else ""))).pack(
+                             anchor="w", padx=8)
+            for ex in r["examples"][:2]:
+                ttk.Label(
+                    win, wraplength=860, justify="left",
+                    text=f"    Trang {ex['page']}: “{ex['before']}” → "
+                         f"“{ex['after']}”").pack(anchor="w", padx=8)
+
+        def apply():
+            types = [k for k, v in vars_.items() if v.get()]
+            if not types:
+                return
+            src, dst = self._opts_src_dst()
+            rep = UE.cleanup_apply(self.store, self.book_id,
+                                   self.segments, types,
+                                   src=src, dst=dst)
+            self._record_session(rep["edit_ids"])
+            self._reload_segments()
+            self.refresh_list()
+            win.destroy()
+            self._offer_undo_batch(
+                "Đã dọn toàn sách",
+                f"Đã dọn {rep['occurrences']} chỗ trong "
+                f"{rep['segments']} đoạn (0 lượt Google, số/liều "
+                "không đổi)"
+                + (f"; bỏ qua {rep['skipped_locked']} đoạn chương khoá"
+                   if rep["skipped_locked"] else "") + ".",
+                rep["edit_ids"])
+        bar = ttk.Frame(win)
+        bar.pack(fill="x", padx=8, pady=(10, 8))
+        ttk.Button(bar, text="Áp các loại đã chọn",
+                   command=apply).pack(side="left")
+        ttk.Button(bar, text="Đóng",
+                   command=win.destroy).pack(side="right")
+
+    def abbreviations_dialog(self):
+        abbrs = UE.abbreviation_list(self.segments)
+        win = tk.Toplevel(self)
+        win.title(f"Danh sách viết tắt toàn sách ({len(abbrs)})")
+        win.geometry("920x520")
+        win.transient(self)
+        ttk.Label(
+            win, wraplength=880, justify="left",
+            text=("Viết tắt lấy từ bản gốc; giải thích là cụm kèm theo "
+                  "ở lần đầu xuất hiện nếu sách có ghi. Bấm đúp để "
+                  "nhảy tới lần đầu. Thêm vào từ điển cuốn để các "
+                  "đoạn dịch sau giữ đúng.")).pack(
+                      anchor="w", padx=8, pady=(8, 4))
+        lb = tk.Listbox(win, width=125, height=18)
+        lb.pack(fill="both", expand=True, padx=8, pady=4)
+        for a in abbrs:
+            lb.insert(
+                "end",
+                f"{a['abbr']} — {a['count']} lần, trang "
+                f"{', '.join(map(str, a['pages'][:8]))}, đầu tiên "
+                f"trang {a['first_page']}"
+                + (f" · {a['expansion']}" if a["expansion"]
+                   else " · (sách không ghi giải thích kèm theo)"))
+        if not abbrs:
+            lb.insert("end", "Không thấy viết tắt nào trong bản gốc.")
+        ttk.Label(win, text="Bản dịch/giữ nguyên cho viết tắt đã chọn:"
+                  ).pack(anchor="w", padx=8)
+        trans_var = tk.StringVar()
+        ttk.Entry(win, textvariable=trans_var, width=60).pack(
+            anchor="w", padx=8, pady=(2, 4))
+
+        def _on_pick(_e=None):
+            sel = lb.curselection()
+            if sel and sel[0] < len(abbrs):
+                a = abbrs[sel[0]]
+                trans_var.set(a["expansion"] or a["abbr"])
+        lb.bind("<<ListboxSelect>>", _on_pick)
+        if abbrs:
+            lb.selection_set(0)
+            _on_pick()
+
+        def jump(_e=None):
+            sel = lb.curselection()
+            if sel and sel[0] < len(abbrs) and \
+                    abbrs[sel[0]]["first_seg_key"]:
+                win.destroy()
+                self.goto_segment(abbrs[sel[0]]["first_seg_key"])
+        lb.bind("<Double-Button-1>", jump)
+
+        def add_gloss():
+            sel = lb.curselection()
+            if not sel or sel[0] >= len(abbrs):
+                return
+            a = abbrs[sel[0]]
+            trans = trans_var.get().strip()
+            if not trans:
+                return
+            self.app.add_book_glossary_term(self.src_path, a["abbr"],
+                                            trans)
+            self.set_status(f"Đã thêm vào từ điển cuốn: “{a['abbr']}” "
+                            f"→ “{trans}”.")
+        bar = ttk.Frame(win)
+        bar.pack(fill="x", padx=8, pady=(0, 8))
+        ttk.Button(bar, text="Nhảy tới lần đầu xuất hiện",
+                   command=jump).pack(side="left")
+        ttk.Button(bar, text="Thêm vào từ điển cuốn",
+                   command=add_gloss).pack(side="left", padx=(6, 0))
+        ttk.Button(bar, text="Đóng",
+                   command=win.destroy).pack(side="right")
+
+    def proper_names_dialog(self):
+        win = tk.Toplevel(self)
+        win.title("Tên riêng giữ nguyên toàn sách")
+        win.geometry("820x500")
+        win.transient(self)
+        ttk.Label(
+            win, wraplength=780, justify="left",
+            text=("Tên riêng/công thức/mã trong danh sách này được giữ "
+                  "nguyên mọi chỗ giống hệt toàn sách, không tô vàng, "
+                  "không gửi Google (cùng cơ chế “Không cần dịch”)."
+                  )).pack(anchor="w", padx=8, pady=(8, 4))
+        lb = tk.Listbox(win, width=110, height=16)
+        lb.pack(fill="both", expand=True, padx=8, pady=4)
+        names = []
+
+        def reload_list():
+            names.clear()
+            names.extend(self.store.list_no_translate(self.book_id))
+            lb.delete(0, "end")
+            for name in names:
+                n = sum(1 for s in self.segments
+                        if UE.norm_text(s["orig"])
+                        == UE.norm_text(name))
+                lb.insert("end", f"{name} — {n} chỗ trong danh mục")
+            if not names:
+                lb.insert("end", "Chưa có tên riêng nào. Gõ tên bên "
+                                 "dưới hoặc chọn đoạn rồi bấm "
+                                 "“Không cần dịch”.")
+        reload_list()
+        row = ttk.Frame(win)
+        row.pack(fill="x", padx=8)
+        name_var = tk.StringVar(
+            value=" ".join((self.current or {}).get("orig", "").split())
+            if self.current else "")
+        ttk.Entry(row, textvariable=name_var, width=50).pack(side="left")
+
+        def add_name():
+            name = name_var.get().strip()
+            if not name:
+                return
+            self.store.mark_no_translate(self.book_id, name)
+            self._reload_segments()
+            self.refresh_list()
+            reload_list()
+            n = sum(1 for s in self.segments
+                    if s.get("status") == "no_translate"
+                    and UE.norm_text(s["orig"]) == UE.norm_text(name))
+            self.set_status(
+                f"Đã giữ nguyên “{name}” cho {n} chỗ toàn sách: "
+                "không vàng, không gửi Google.")
+
+        def remove_name():
+            sel = lb.curselection()
+            if not sel or sel[0] >= len(names):
+                return
+            name = names[sel[0]]
+            self.store.unmark_no_translate(self.book_id, name)
+            self._reload_segments()
+            self.refresh_list()
+            reload_list()
+            self.set_status(f"Đã xoá “{name}” khỏi danh sách giữ "
+                            "nguyên — các chỗ đó dịch bình thường.")
+        ttk.Button(row, text="Thêm giữ nguyên",
+                   command=add_name).pack(side="left", padx=(6, 0))
+        bar = ttk.Frame(win)
+        bar.pack(fill="x", padx=8, pady=(8, 8))
+        ttk.Button(bar, text="Xoá tên đã chọn",
+                   command=remove_name).pack(side="left")
+        ttk.Button(bar, text="Đóng",
+                   command=win.destroy).pack(side="right")
+
+    # -- phien sua / sao luu ---------------------------------------------------
+    def undo_session_dialog(self):
+        sessions = self.store.edit_sessions(self.book_id)
+        total = sum(len(s.get("edit_ids") or []) for s in sessions)
+        if not total:
+            messagebox.showinfo(
+                "Hoàn tác cả phiên sửa",
+                "Chưa có phiên sửa nào được ghi để hoàn tác.",
+                parent=self)
+            return
+        last = sessions[-1]
+        import time as _t
+        when = _t.strftime("%d/%m %H:%M",
+                           _t.localtime(last.get("ts") or _t.time()))
+        if not messagebox.askyesno(
+                "Hoàn tác cả phiên sửa",
+                f"Hoàn tác toàn bộ {len(last.get('edit_ids') or [])} "
+                f"bản sửa của phiên gần nhất (bắt đầu {when})?\n\n"
+                "App sao lưu xoay vòng trước khi hoàn tác; lịch sử "
+                "sửa vẫn giữ để khôi phục lại được.", parent=self):
+            return
+        n = self.store.undo_edit_session(self.book_id)
+        self._reload_segments()
+        self.refresh_list()
+        self.set_status(f"Đã hoàn tác cả phiên: {n} bản sửa "
+                        "(đã sao lưu trước khi hoàn tác).")
+
+    def maybe_backup_reminder(self):
+        """Nhac sao luu 1 lan/phien khi >=50 ban sua chua sao luu ra
+        file; co nut sao luu ngay va tat nhac."""
+        if getattr(self, "_backup_reminded", False):
+            return
+        state = UE.backup_reminder_state(self.store, self.book_id)
+        if not state["should_remind"]:
+            return
+        self._backup_reminded = True
+        win = tk.Toplevel(self)
+        win.title("Nhắc sao lưu bản sửa")
+        win.transient(self)
+        ttk.Label(
+            win, wraplength=520, justify="left",
+            text=(f"Cuốn này đã có {state['pending']} bản sửa kể từ "
+                  f"lần sao lưu ra file gần nhất (ngưỡng nhắc: "
+                  f"{state['threshold']}). Sao lưu ra file JSON để "
+                  "giữ công sửa khi đổi máy/cài lại.")).pack(
+                      padx=10, pady=(10, 6))
+        bar = ttk.Frame(win)
+        bar.pack(fill="x", padx=10, pady=(0, 10))
+
+        def backup_now():
+            path = filedialog.asksaveasfilename(
+                parent=win, defaultextension=".json",
+                filetypes=[("JSON", "*.json")],
+                initialfile="lich-su-sua.json")
+            if path:
+                self.store.export_json(self.book_id, path)
+                self.store.set_editor_state(
+                    self.book_id, "last_backup_edit_count",
+                    state["total_edits"])
+                self.set_status(f"Đã sao lưu bản sửa: {path}")
+            win.destroy()
+
+        def turn_off():
+            self.store.set_editor_state(
+                self.book_id, "backup_remind_off", True)
+            self.set_status("Đã tắt nhắc sao lưu cho cuốn này.")
+            win.destroy()
+        ttk.Button(bar, text="Sao lưu ngay",
+                   command=backup_now).pack(side="left")
+        ttk.Button(bar, text="Để sau",
+                   command=win.destroy).pack(side="left", padx=(6, 0))
+        ttk.Button(bar, text="Tắt nhắc",
+                   command=turn_off).pack(side="left", padx=(6, 0))
+
     def show_help(self):
         self._list_dialog("Trợ giúp trình sửa bản dịch (tiếng Việt)", [
             "Ctrl+S — lưu sửa đoạn đang chọn (hết vàng ngay).",
@@ -2273,6 +3115,19 @@ class EditWindow(tk.Toplevel):
             "Tìm: gõ tiếng Anh hoặc tiếng Việt, có dấu hay không dấu "
             "đều tìm được trong toàn cuốn.",
             "Tìm–thay toàn cuốn có xem trước số chỗ và hoàn tác.",
+            "Danh sách soát xếp theo mức quan trọng: số/liều/đơn vị "
+            "trước, rồi sót câu, giữ gốc, thuật ngữ/nhất quán, nhãn "
+            "ngắn cuối. F3 đi theo thứ tự này.",
+            "Ctrl+G — nhảy tới số trang in / chương theo mục lục. "
+            "Mở lại trình sửa tiếp đúng đoạn/chương/lọc phiên trước.",
+            "📌 Đoạn khó — ghim đoạn khó kèm ghi chú; lọc riêng, xuất "
+            "danh sách được (menu Danh sách ▾).",
+            "Menu Thuật ngữ ▾ — gợi ý từ sửa tay lặp lại, kiểm nhất "
+            "quán, dọn khoảng trắng/dấu câu/viết hoa, viết tắt, tên "
+            "riêng giữ nguyên. Mọi lô đều xem trước + hoàn tác cả lô, "
+            "0 lượt Google, không ghi đè bản sửa tay.",
+            "Xuất lại có kiểm dấu/font/tràn khung trước; app chỉ "
+            "liệt kê để bạn sửa, không tự sửa/tự cắt chữ.",
             "Ghi chú/dấu trang là của riêng bạn, xuất riêng, không vào "
             "file dịch. Vị trí sửa được nhớ cho lần mở sau.",
             "Xuất lại bản đã sửa dùng bản dịch đã lưu, 0 lượt "
@@ -2281,6 +3136,23 @@ class EditWindow(tk.Toplevel):
 
 
     def reexport(self):
+        if not self._preexport_ack and self.segments:
+            vi, over = self.preexport_issues()
+            if vi or over:
+                choice = messagebox.askyesnocancel(
+                    "Kiểm trước xuất",
+                    f"Thấy {len(vi)} chỗ dấu/font và {len(over)} đoạn "
+                    "dịch dài nguy cơ tràn khung.\n\n"
+                    "Có = xem danh sách để sửa trước.\n"
+                    "Không = vẫn xuất lại như hiện tại.\n"
+                    "Huỷ = dừng xuất.",
+                    parent=self)
+                if choice is None:
+                    return
+                if choice:
+                    self.preexport_dialog()
+                    return
+                self._preexport_ack = True
         self._stash_draft()
         if self._dirty and self.current:
             if messagebox.askyesno(
@@ -2319,6 +3191,7 @@ class EditWindow(tk.Toplevel):
                         "không mất.")
 
     def _close(self):
+        self._save_session_state()
         self._stash_draft()
         if self._preview_tmp:
             import shutil
