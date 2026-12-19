@@ -9786,6 +9786,13 @@ class App(_BASE_TK):
                          command=lambda: self._set_queue_priority(path, 0))
         menu.add_command(label="Chương… (dịch trước / xuất riêng)",
                          command=lambda: self._show_chapters(path))
+        # 1.6.9.2: dich uu tien 1 phan Office (sheet/trang chieu/
+        # chuong Word) - trong menu chuot phai cua file, khong them
+        # dieu khien len man hinh chinh (don giao dien).
+        if str(path).lower().endswith((".docx", ".xlsx", ".pptx")):
+            menu.add_command(
+                label="Dịch ưu tiên một phần…",
+                command=lambda: self._partial_priority_dialog(path))
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
@@ -9898,6 +9905,7 @@ class App(_BASE_TK):
             from .office import translate_office
             with self.translator.cache_only(), self.translator.reuse_flagged():
                 rep = translate_office(src_path, dst, self.translator, opts)
+            rep = self._office_1692_finish(src_path, dst, rep)
             store.clear_dirty_pages(book_id)
             return dst, dict(rep or {}, edited_pages=store.reexport_pages(book_id))
         # anh: dung lai qua duong PDF bo cuc roi tra anh/PDF theo duoi dich
@@ -12092,6 +12100,9 @@ class App(_BASE_TK):
                             rep = translate_office(src, dst, self.translator, _o)
                     else:
                         rep = translate_office(src, dst, self.translator, _o)
+                    # 1.6.9.2: xuat mot phan PowerPoint cung kiem
+                    # tran khung (0 Google/Lens, chi sua file da ghi).
+                    rep = self._office_1692_finish(src, dst, rep)
                     kept = int(rep.get("failed_blocks") or 0)
                 self.job_queue.put(("log", "ⓘ " + self.t(
                     "log_export_now_office", f=os.path.basename(dst), kept=kept)))
@@ -14755,6 +14766,15 @@ class App(_BASE_TK):
         if warns:
             lines.append(self.t("office_rep_warns", n=len(warns)))
             lines += ["  - " + self._user_warn(w) for w in warns[:10]]
+        # 1.6.9.2: liet ke tung khung PowerPoint tran/vang + phan
+        # chua dich (khong chi dem tong) ngay trong bao cao file.
+        _ov = rep.get("pptx_overflow_1692") or {}
+        for _it in _ov.get("items") or []:
+            if _it.get("action") in ("yellow", "no_box", "preexisting"):
+                lines.append("  - " + str(_it.get("reason_vi") or ""))
+        _part = rep.get("partial_1692") or {}
+        if _part:
+            lines.append("  - " + str(_part.get("summary_vi") or ""))
         return "\n".join(lines)
 
     def _office_lang(self, opts):
@@ -14763,6 +14783,57 @@ class App(_BASE_TK):
             return None
         _lg = getattr(self.translator, "last_src_lang", None)
         return _lg if isinstance(_lg, str) and _lg and _lg != "auto" else None
+
+    def _office_1692_wrap(self, path):
+        """1.6.9.2: neu user da chon dich uu tien 1 phan file nay ->
+        boc translator (phan con lai khong gui dich, giu goc).
+        Tra (translator_dung, plan|None, proxy|None)."""
+        try:
+            from . import core1692_b as _c1692
+            from . import job_plan1688 as _jp
+
+            entry = _jp.partial_priority_for(config.BASE_DIR, path)
+            if not entry:
+                return self.translator, None, None
+            units = _c1692.list_units(path)
+            plan = _c1692.plan_partial(units, entry.get("selected") or [])
+            if not plan["selected"] or not plan["deferred"]:
+                return self.translator, None, None
+            proxy = _c1692.PriorityTranslator(self.translator, plan)
+            return proxy, plan, proxy
+        except Exception:  # noqa: BLE001 - loi thi dich ca file nhu cu
+            return self.translator, None, None
+
+    def _office_1692_finish(self, path, dst, rep, plan=None, proxy=None):
+        """1.6.9.2 sau khi ghi file Office: PowerPoint kiem tran
+        tung khung (thu nho/xuong dong trong khung goc, tran het
+        muc thi vang + liet ke tung trang/khung, gom ghi chu); dich
+        uu tien thi to vang phan chua dich + dem, sua so da dich
+        cho trung thuc, ghi phan da xong de dich tiep khong dich
+        lai. Loi o buoc nay khong hong file dich."""
+        try:
+            from . import core1692_b as _c1692
+            from . import job_plan1688 as _jp
+
+            if plan is not None and proxy is not None:
+                stats = dict(proxy.stats1692)
+                rep["partial_deferred_blocks"] = int(
+                    stats.get("deferred") or 0)
+                rep["translated"] = max(
+                    0, int(rep.get("translated") or 0)
+                    - int(stats.get("deferred") or 0))
+                rep["translated_blocks"] = rep["translated"]
+                _c1692.mark_deferred_yellow(dst, plan, rep)
+                _jp.mark_partial_done(config.BASE_DIR, path,
+                                      plan["selected"])
+            if str(dst).lower().endswith(".pptx"):
+                _c1692.fit_pptx_overflow(path, dst, rep)
+        except Exception as e:  # noqa: BLE001
+            rep.setdefault("warnings", []).append(
+                "Chưa kiểm được tràn khung/phần chưa dịch "
+                f"({type(e).__name__}); file dịch giữ nguyên, hãy "
+                "soát bằng mắt.")
+        return rep
 
     def _process_office_file(self, path, opts):
         """Dich file Office (DOCX/XLSX/PPTX) giu nguyen dinh dang.
@@ -14802,10 +14873,13 @@ class App(_BASE_TK):
                 raise OSError(self.t("save_nowhere_short"))
             # 1.6.8.6: nghi nhip cham ngay trong 1 file Office dai.
             self.translator.office_slow_rest = True
+            _tr1692, _plan1692, _proxy1692 = self._office_1692_wrap(path)
             try:
-                rep = translate_office(path, dst, self.translator, opts)
+                rep = translate_office(path, dst, _tr1692, opts)
             finally:
                 self.translator.office_slow_rest = False
+            rep = self._office_1692_finish(path, dst, rep,
+                                           _plan1692, _proxy1692)
             self._output_paths[path] = dst  # SAVE: nut Mo file / Mo thu muc
             self._job_outputs.append(dst)
             if getattr(self, "_auto_exported", None) is None:
@@ -17540,6 +17614,91 @@ class App(_BASE_TK):
         threading.Thread(target=_run, daemon=True).start()
         return True
 
+    def _partial_priority_dialog(self, path):
+        """1.6.9.2: chon sheet/trang chieu/chuong dich truoc, xuat
+        mot phan (phan con lai goc + vang + dem), dich tiep sau
+        khong dich lai phan da xong (bo nho dich). Chuong PDF dung
+        hop thoai Chuong san co."""
+        from . import core1692_b as _c1692
+        from . import job_plan1688 as _jp
+
+        units = _c1692.list_units(path)
+        if not units:
+            self.set_status("File này không chia được thành "
+                            "sheet/trang chiếu/chương để dịch ưu tiên.")
+            return False
+        entry = _jp.partial_priority_for(config.BASE_DIR, path)
+        chosen = set(entry.get("selected") or []) if entry else set()
+        done = set(entry.get("done") or []) if entry else set()
+        win = tk.Toplevel(self)
+        win.title(f"Dịch ưu tiên một phần — {os.path.basename(path)}")
+        win.transient(self)
+        ttk.Label(
+            win, wraplength=640, justify="left",
+            text="Chọn phần dịch trước (bấm giữ Ctrl để chọn nhiều). "
+                 "Phần còn lại giữ nguyên gốc + tô vàng + đếm rõ khi "
+                 "xuất; dịch tiếp sau không dịch lại phần đã xong.").pack(
+            anchor="w", padx=10, pady=(10, 4))
+        lb = tk.Listbox(win, width=84, height=min(20, len(units)),
+                        selectmode="extended", exportselection=False)
+        lb.pack(fill="both", expand=True, padx=10, pady=6)
+        for i, u in enumerate(units):
+            mark = " · đã dịch xong" if u["id"] in done else ""
+            lb.insert("end", f"{u['label']} — {u['chars']} ký tự{mark}")
+            if u["id"] in chosen:
+                lb.selection_set(i)
+        status = ttk.Label(win, text="", style="Muted.TLabel",
+                           wraplength=640)
+        status.pack(anchor="w", padx=10)
+
+        def _selected():
+            return [units[i]["id"] for i in lb.curselection()]
+
+        def _first():
+            sel = _selected()
+            if not sel:
+                status.configure(text="Hãy chọn ít nhất một phần.")
+                return
+            _jp.set_partial_priority(config.BASE_DIR, path, sel,
+                                     done_ids=sorted(done))
+            plan = _c1692.plan_partial(units, sel)
+            win.destroy()
+            self.log("ⓘ " + plan["summary_vi"])
+            self.set_status(plan["summary_vi"])
+            if not self._job_active():
+                self._start_job()
+
+        def _rest():
+            _jp.set_partial_priority(config.BASE_DIR, path, [],
+                                     done_ids=sorted(done | chosen))
+            win.destroy()
+            msg = ("Dịch tiếp phần còn lại của "
+                   f"{os.path.basename(path)}; phần đã xong lấy từ bộ "
+                   "nhớ dịch, không gọi Google lại.")
+            self.log("ⓘ " + msg)
+            self.set_status(msg)
+            if not self._job_active():
+                self._start_job()
+
+        def _export_partial():
+            win.destroy()
+            if not self._export_now():
+                self.set_status(
+                    "Chưa có phần đã dịch để xuất; hãy dịch phần đã "
+                    "chọn trước, rồi bấm “Xuất file đã dịch”.")
+
+        row = ttk.Frame(win)
+        row.pack(pady=(4, 10))
+        ttk.Button(row, text="Dịch phần đã chọn trước",
+                   command=_first).pack(side="left", padx=3)
+        ttk.Button(row, text="Xuất phần đã dịch ngay",
+                   command=_export_partial).pack(side="left", padx=3)
+        ttk.Button(row, text="Dịch tiếp phần còn lại",
+                   command=_rest).pack(side="left", padx=3)
+        ttk.Button(row, text="Đóng",
+                   command=win.destroy).pack(side="left", padx=3)
+        return True
+
     def _backup_now(self):
         """A1: sao luu ngay (TM + ban sua + dot do + cai dat)."""
         try:
@@ -17569,8 +17728,19 @@ class App(_BASE_TK):
             cands.append((f"{b.get('date', '')} — {os.path.basename(b['dir'])}",
                           b["dir"], "daily"))
         for b in _jp.list_state_backups(config.BASE_DIR):
-            cands.append((f"{b.get('created_at', '')} — {os.path.basename(b['dir'])}",
+            # 1.6.9.2 don giao dien: ban truoc cap nhat ghi ro o day
+            # (truoc la nut rieng "Quay lai ban truoc cap nhat" trung
+            # dung danh sach nay) + ban tu sao luu ban sua/tu dien
+            # thanh 1 dong (truoc la nut rieng) - khong mat duong nao.
+            _tag = (" — trước cập nhật" if b.get("kind") == "pre-update"
+                    else "")
+            cands.append((f"{b.get('created_at', '')} — "
+                          f"{os.path.basename(b['dir'])}{_tag}",
                           b["dir"], "state"))
+        _auto_dir = str(self.settings.get("auto_backup_dir") or "").strip()
+        if _auto_dir and _jp.latest_auto_backup(_auto_dir):
+            cands.append(("Bản tự sao lưu bản sửa/từ điển mới nhất "
+                          f"({_auto_dir})", _auto_dir, "auto"))
         if not cands:
             messagebox.showinfo("Khôi phục sao lưu",
                                 "Chưa có bản sao lưu nào. Bấm “Sao lưu ngay” "
@@ -17597,6 +17767,10 @@ class App(_BASE_TK):
                     "Khôi phục sao lưu",
                     f"Khôi phục bản {_label}?\nBộ nhớ dịch, bản sửa, đợt "
                     "dang dở và cài đặt sẽ về đúng bản đó."):
+                return
+            if kind == "auto":
+                win.destroy()
+                self._restore_auto_backup()
                 return
             restored = (_lx.restore_backup(config.BASE_DIR, d)
                         if kind == "daily"
@@ -19818,6 +19992,21 @@ class App(_BASE_TK):
         _wrap_self(_lb10)
         self.chk_deskew = _cb10
         row += 1
+        # 1.6.9.2: kiem tra bang Word/Excel THAT (mac dinh TAT; mo an
+        # chi doc ban dich sau khi dich, may khong co Office thi bo qua,
+        # loi chi liet ke Can soat, khong bao gio chan file ra).
+        self.office_com_verify_var = tk.BooleanVar(
+            value=bool(self.settings.get("office_com_verify")))
+        _fr11, _lb11, _cb11 = self._mk_check(
+            f, "Kiểm tra bản dịch Word/Excel bằng Word/Excel thật trên máy "
+               "(mở ẩn chỉ đọc sau khi dịch; máy không có Office thì bỏ "
+               "qua, lỗi chỉ liệt kê Cần soát, không bao giờ chặn file ra)",
+            self.office_com_verify_var)
+        _fr11.grid(row=row, column=0, columnspan=4, sticky="we",
+                   padx=6, pady=(6, 1))
+        _wrap_self(_lb11)
+        self.chk_office_com_verify = _cb11
+        row += 1
         # Quen moi cho da sua (gop 2 nut Quen)
         ttk.Button(f, text=self.t("btn_forget_all_fixes"), command=self._forget_all_fixes).grid(
             row=row, column=0, columnspan=2, sticky="w", padx=6, pady=(4, 6))
@@ -19837,10 +20026,10 @@ class App(_BASE_TK):
             _lb_row, text="Dọn đệm an toàn…",
             command=self._cleanup_cache_dialog)
         self.btn_cleanup_cache.pack(side="left", padx=3)
-        self.btn_rollback_update = ttk.Button(
-            _lb_row, text="Quay lại bản trước cập nhật…",
-            command=self._rollback_update_dialog)
-        self.btn_rollback_update.pack(side="left", padx=3)
+        # 1.6.9.2 don giao dien: bo nut "Quay lai ban truoc cap
+        # nhat" + "Khoi phuc ban sua/tu dien" - ca hai la 1 dong
+        # trong hop thoai "Khoi phuc sao luu" (bang chung trong
+        # core1692_b.DECLUTTER_1692), khong mat duong khoi phuc nao.
         row += 1
         ttk.Label(f, text="Thư mục tự sao lưu bản sửa/từ điển:").grid(
             row=row, column=0, sticky="w", padx=6, pady=4)
@@ -19850,10 +20039,6 @@ class App(_BASE_TK):
             0, str(self.settings.get("auto_backup_dir") or ""))
         ttk.Button(f, text=self.t("btn_browse"),
                    command=self._browse_auto_backup).grid(row=row, column=2, padx=4)
-        self.btn_restore_auto = ttk.Button(
-            f, text="Khôi phục bản sửa/từ điển",
-            command=self._restore_auto_backup)
-        self.btn_restore_auto.grid(row=row, column=3, padx=4)
         row += 1
         # UIC: bo o nhap URL LibreTranslate (an hoan toan; gia tri cu giu nguyen trong settings.json, khong dung).
         # fix45 E2: bo o "Ma khoa DeepL" (user chot KEYLESS-ONLY 2026-11-22).
@@ -20136,6 +20321,9 @@ class App(_BASE_TK):
         _dv = getattr(self, "deskew_var", None)
         if _dv is not None:
             self.settings["ocr_deskew"] = bool(_dv.get())
+        _ocv = getattr(self, "office_com_verify_var", None)
+        if _ocv is not None:
+            self.settings["office_com_verify"] = bool(_ocv.get())
         self._save_settings_attention()  # T5
         self._save_settings_speed()  # P5
         migrate_settings_1683(self.settings)  # giu gia tri thuan Lens + Google + lua chon da bo

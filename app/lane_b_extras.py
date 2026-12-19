@@ -419,6 +419,12 @@ def recall_file_settings(store, path):
 
 # ---------------------------------------------------------------- changelog
 CHANGELOG = {
+    "1.6.9.2": [
+        "Office kiểm kỹ sau dịch: Word giữ đầu/chân trang, bảng, hình, phông và dấu tiếng Việt; Excel giữ nguyên công thức, số, ngày và tên sheet — chỗ lệch tô vàng và liệt kê Cần soát, không bao giờ chặn file ra.",
+        "Ghi chú và bình luận trong Word/Excel/PowerPoint được dịch tại chỗ; chỗ chưa dịch được tô vàng và đếm rõ.",
+        "PowerPoint chống tràn từng khung: chữ dài tự thu nhỏ/xuống dòng trong khung gốc, tràn hết mức thì tô vàng cả khung và liệt kê từng trang chiếu, kể cả ghi chú thuyết trình.",
+        "Dịch ưu tiên một phần: chuột phải file Office chọn sheet/trang chiếu/chương dịch trước, phần còn lại giữ gốc tô vàng và đếm rõ; dịch tiếp sau lấy phần đã dịch từ bộ nhớ, không gọi Google lại. Tuỳ chọn kiểm tra bằng Word/Excel thật ở Cài đặt > Nâng cao (mặc định tắt).",
+    ],
     "1.6.9.1": [
         "Kiểm bảng đúng ô, công thức/ký hiệu Hy Lạp/chỉ số và chú thích, số Hình/Bảng khớp toàn sách; chỗ lệch liệt kê để soát, bấm nhảy tới đoạn.",
         "Ảnh chụp hai trang sách được tách thành hai trang đọc và dịch riêng khi chắc chắn; ảnh gốc giữ nguyên.",

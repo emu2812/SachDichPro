@@ -16,7 +16,7 @@ import re
 import sys
 
 APP_NAME = "SachDich Pro"
-VERSION = "1.6.9.1"
+VERSION = "1.6.9.2"
 
 
 # ---------------------------------------------------------------- duong dan
@@ -457,6 +457,12 @@ DEFAULT_SETTINGS = {
     "word_margin_mm": 0,
     "compress_scan_pdf": False,
     "word_dose_table": False,
+    # 1.6.9.2: kiem tra ban dich Word/Excel bang chinh Word/Excel THAT
+    # tren may (mo an chi doc sau khi dich, khong sua file, loi chi liet
+    # ke Can soat, KHONG BAO GIO chan file ra). Mac dinh TAT (mo Office
+    # moi file ton vai giay); bat o Cai dat > Nang cao. May khong co
+    # Office thi bo qua + bao ro, van giao file nhu cu.
+    "office_com_verify": False,
     "office_pdf": False,  # R0 CUOI (user 2026-12-07 11:09): mac dinh CHI cung dinh dang; bat tay trong Cai dat
     # (1.6.8.1 R0: tuy chon them ban PDF bang Office tren may - giu lam lua chon, khong bat san)
     # 1.6.8 B1 (user 2026-12-02 19:52 dong y gui anh trang len Google Lens; 20:10 chon Lens): doc trang

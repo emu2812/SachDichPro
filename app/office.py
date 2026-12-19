@@ -3937,6 +3937,107 @@ def _fix_core_dates(path, report=None):
     return n[0]
 
 
+def _verify1692_hook(src_path, tmp_path, ext, translator, opts, report, sink, com_only=False):
+    """1.6.9.2 Lane A: kiem tra sau dich (Word cau truc/font/dau/dau-chan
+    trang/bang/anh, Excel bao toan cong thuc/so/ngay/ten sheet, ghi chu/
+    binh luan da dich hay con giu goc). Loi -> vang cho khoanh duoc +
+    liet ke Can soat, KHONG BAO GIO chan file ra, khong dich lai.
+    com_only=True: chi mo ban dich bang Word/Excel THAT (opts
+    word_com_verify/excel_com_verify/office_com_verify (cong tac
+    Cai dat > Nang cao), mac dinh tat) sau khi file da
+    hoan thien, truoc khi thay file dich."""
+    try:
+        from . import core1692_a as _c1692
+
+        if com_only:
+            if not (opts.get("word_com_verify") or opts.get("excel_com_verify")
+                    or opts.get("office_com_verify")):  # cong tac Nang cao 1.6.9.2
+                return
+            res = _c1692.verify_office(
+                src_path, tmp_path, ext, com=True, apply=False, pure=False,
+                com_pdf=opts.get("verify_render_pdf"),
+                timeout=int(opts.get("verify_com_timeout", 120) or 120))
+            # Chi lay phan COM (kiem tra tinh da chay o moc truoc).
+            com_issues = [i for i in res["issues"]
+                          if i["kind"].endswith(("_com_failed", "_com_mismatch"))
+                          and i.get("severity") != "info"]
+            _com_info = [i for i in res["issues"]
+                         if i["kind"].endswith(("_com_failed", "_com_mismatch"))
+                         and i.get("severity") == "info"]
+            for _ii in _com_info:
+                report.setdefault("warnings", []).append(
+                    "Kiểm tra bằng Office thật: " + str(_ii.get("detail", ""))
+                    + "; file dịch vẫn giao bình thường, kiểm tra cấu "
+                    "trúc/công thức/ghi chú vẫn đã chạy.")
+            rep = report.setdefault("verify1692", {})
+            rep["com"] = res.get("com")
+            rep.setdefault("issues", []).extend(com_issues)
+            for iss in com_issues:
+                sink.setdefault("review_items", []).append(
+                    {"page": None, "block": iss.get("where", ""),
+                     "src": iss.get("src", ""), "dst": iss.get("dst", ""),
+                     "symbols": f"{iss.get('label_vi', iss['kind'])}: {iss.get('detail', '')}"})
+            if com_issues:
+                report.setdefault("warnings", []).append(
+                    _c1692.summary_vi(com_issues))
+            _dst_com = (res.get("com") or {}).get("dst") or {}
+            if _dst_com.get("status") == "no_office":
+                # User da bat cong tac nhung may khong co Office that:
+                # bao ro da bo qua, file dich van giao binh thuong.
+                report.setdefault("warnings", []).append(
+                    "Máy không có Word/Excel thật nên đã bỏ qua kiểm tra "
+                    "bằng Office thật; file dịch vẫn giao bình thường, "
+                    "kiểm tra cấu trúc/công thức/ghi chú vẫn đã chạy.")
+            return
+
+        def _should(text):
+            # Cung bo loc voi luong dich: chu can dich that moi bao con
+            # giu goc (so/ma/ten rieng/da la tieng dich thi khong bao).
+            try:
+                if str(opts.get("dst_lang") or "").startswith("vi"):
+                    from .vi_protect import is_vi_source
+
+                    if is_vi_source("auto", text):
+                        return False
+                return _needs_translation(
+                    text, opts.get("src_lang"),
+                    vi=_office_is_vi(opts, translator, text))
+            except Exception:  # noqa: BLE001
+                return False
+
+        res = _c1692.verify_office(src_path, tmp_path, ext,
+                                   should_translate=_should)
+        notes = res.get("notes") or {}
+        report["notes_translated"] = int(notes.get("translated", 0) or 0)
+        report["notes_kept"] = int(notes.get("kept", 0) or 0) \
+            + int(notes.get("missing", 0) or 0)
+        report["verify1692"] = {
+            "stats": res.get("stats") or {}, "notes": notes,
+            "issues": res["issues"][:50],
+            "issue_count": len(res["issues"]),
+            "yellowed": int(res.get("yellowed", 0) or 0)}
+        if res.get("xlsx_flags"):
+            sink.setdefault("xlsx_flags", set()).update(res["xlsx_flags"])
+        if res.get("yellowed"):
+            report["flag_marks"] = int(report.get("flag_marks", 0) or 0) \
+                + int(res["yellowed"])
+        for iss in res["issues"]:
+            if iss.get("severity") == "info":
+                continue
+            sink.setdefault("review_items", []).append(
+                {"page": None, "block": iss.get("where", ""),
+                 "src": iss.get("src", ""), "dst": iss.get("dst", ""),
+                 "symbols": f"{iss.get('label_vi', iss['kind'])}: {iss.get('detail', '')}"})
+        if res.get("summary_vi"):
+            report.setdefault("warnings", []).append(res["summary_vi"])
+        if report["notes_kept"]:
+            report.setdefault("warnings", []).append(
+                f"{report['notes_kept']} ghi chú/bình luận chưa dịch được "
+                "- đã tô vàng chỗ khoanh được, xem danh sách cần soát")
+    except Exception as _sd_e:  # noqa: BLE001 - kiem tra khong chan file ra
+        _sd_note("office._verify1692_hook", _sd_e)
+
+
 def translate_office(src_path, dst_path, translator, opts, progress=None):
     """Dich file Office theo duoi. Tra ve bao cao."""
     ext = os.path.splitext(src_path)[1].lower()
@@ -4017,6 +4118,13 @@ def translate_office(src_path, dst_path, translator, opts, progress=None):
                 _fit_selfcheck(src_path, _tmp, ext, report, opts, sink)
             except Exception as _sd_e:  # noqa: BLE001
                 _sd_note("office.translate_office", _sd_e)
+        if not _lost and not report.get("dnh_kept_file") \
+                and opts.get("office_verify1692", True):
+            # 1.6.9.2 Lane A: kiem tra Word/Excel/ghi chu SAU chot
+            # do-no-harm, TRUOC to vang Excel (o Excel lech duoc them
+            # vao cung danh sach vang) va truoc ve chu trong anh.
+            _verify1692_hook(src_path, _tmp, ext, translator, opts,
+                             report, sink)
         if _lost:
             _keep_original_office(src_path, _tmp, _lost, report)
         elif ext == ".xlsx" and sink.get("xlsx_flags") and not report.get("dnh_kept_file"):
@@ -4051,6 +4159,11 @@ def translate_office(src_path, dst_path, translator, opts, progress=None):
         except Exception as _sd_e:  # noqa: BLE001
             _sd_note("office._fix_chart_fonts", _sd_e)
         (report or {}).pop("_chart_font_parts", None)
+        if not _lost and not report.get("dnh_kept_file"):
+            # 1.6.9.2 Lane A: Word/Excel THAT mo ban dich kiem tra
+            # (chi khi opts bat; loi chi liet ke, khong chan file ra).
+            _verify1692_hook(src_path, _tmp, ext, translator, opts,
+                             report, sink, com_only=True)
         os.replace(_tmp, dst_path)
         outdest.verify_written(dst_path)  # FIXJ-P2
     finally:

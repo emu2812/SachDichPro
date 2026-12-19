@@ -844,3 +844,77 @@ def excluded_pages_from_segments(segments):
     return sorted(page - 1 for page, segs in by_page.items()
                   if segs and all(s.get("status") == "no_translate"
                                   for s in segs))
+
+
+# ------------------------------------- 1.6.9.2 dich uu tien mot phan
+PARTIAL_PRIORITY_NAME = "partial_priority_1692.json"
+
+
+def _partial_priority_path(base_dir):
+    return os.path.join(base_dir, PARTIAL_PRIORITY_NAME)
+
+
+def load_partial_priority(base_dir):
+    """{book_id: {path, selected[], done[], updated}} - lua chon
+    sheet/trang chieu/chuong dich truoc, nho theo noi dung file
+    (doi ten/di chuyen van dung). Chi id don vi, khong chua chu sach."""
+    data = _read_json(_partial_priority_path(base_dir), {})
+    if not isinstance(data, dict):
+        return {}
+    return {k: v for k, v in data.items() if isinstance(v, dict)}
+
+
+def set_partial_priority(base_dir, path, selected_ids, done_ids=None):
+    """Dat/bo lua chon dich uu tien cho 1 file. selected rong = dich
+    tiep phan con lai (ca file; phan da xong lay tu bo nho dich, 0
+    lan goi Google cho phan do) -> xoa lua chon, giu danh sach da
+    xong de bao cao. Tra entry hoac None."""
+    ident = file_identity(path)
+    if not ident["book_id"]:
+        return None
+    try:
+        reg = load_partial_priority(base_dir)
+        old = reg.get(ident["book_id"]) or {}
+        done = sorted({str(x) for x in
+                       (done_ids if done_ids is not None
+                        else old.get("done") or [])})
+        selected = [str(x) for x in (selected_ids or [])]
+        if not selected and not done:
+            reg.pop(ident["book_id"], None)
+            _atomic_write_json(_partial_priority_path(base_dir), reg)
+            return None
+        entry = {"book_id": ident["book_id"], "path": ident["path"],
+                 "name": ident["name"], "selected": selected,
+                 "done": done, "updated": time.time()}
+        reg[ident["book_id"]] = entry
+        if len(reg) > 60:
+            keep = sorted(reg.items(),
+                          key=lambda kv: -float(kv[1].get("updated") or 0))[:60]
+            reg = dict(keep)
+        _atomic_write_json(_partial_priority_path(base_dir), reg)
+        return entry
+    except Exception:  # noqa: BLE001 - loi ghi khong hong dot dich
+        return None
+
+
+def partial_priority_for(base_dir, path):
+    """Lua chon uu tien cua file nay (theo noi dung), None neu chua
+    chon/dich ca file nhu thuong."""
+    ident = file_identity(path)
+    if not ident["book_id"]:
+        return None
+    entry = load_partial_priority(base_dir).get(ident["book_id"])
+    if not entry or not entry.get("selected"):
+        return None
+    return entry
+
+
+def mark_partial_done(base_dir, path, done_ids):
+    """Ghi phan da dich xong (de dich tiep chi lam phan con lai,
+    phan da xong khong dich lai). Giu nguyen lua chon hien tai."""
+    entry = partial_priority_for(base_dir, path)
+    selected = list(entry.get("selected") or []) if entry else []
+    old_done = list(entry.get("done") or []) if entry else []
+    return set_partial_priority(
+        base_dir, path, selected,
+        done_ids=sorted(set(old_done) | {str(x) for x in done_ids or []}))
