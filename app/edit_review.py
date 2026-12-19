@@ -13,6 +13,9 @@ YELLOW_STATUSES = {"yellow", "kept_original", "near_match", "not_fit",
 from .core1690_a import OCR_FLAG_WEIGHTS, rank_ocr_pages  # noqa: E402
 from .core1691_a import collect_issues as _collect1691  # noqa: E402
 from .core1694_a import collect_issues as _collect1694  # noqa: E402
+from .core1695_a import check_doc_links as _check_doc_links  # noqa: E402
+from .core1695_a import classify_segments as _classify1695  # noqa: E402
+from .core1695_b import collect_issues as _collect1695b  # noqa: E402
 
 
 def core1691_issues(segments):
@@ -34,6 +37,95 @@ def core1694_issues(segments):
         return _collect1694(segments)
     except Exception:  # noqa: BLE001 - bao cao khong bao gio hong
         return []
+
+
+def core1695_issues(segments):
+    """1.6.9.5 lane B: bang noi trang (tieu de lap/hang mat-trung) /
+    chu thich noi trang-dau mo coi / hop kien thuc. Chi gan co vang
+    + liet ke, 0 Google/Lens, khong tu sua ban dich. Danh sach
+    soát liet ke CA cho da vang san (nhu 1.6.9.1/1.6.9.4) nen bo
+    trang thai vang khi kiem; ban sua/duyet/khong-can-dich giu."""
+    try:
+        probe = []
+        for seg in segments or []:
+            if isinstance(seg, dict) and \
+                    seg.get("status") in YELLOW_STATUSES and \
+                    not seg.get("edited") and not seg.get("reviewed"):
+                seg = dict(seg, status="translated")
+            probe.append(seg)
+        return _collect1695b(probe)
+    except Exception:  # noqa: BLE001 - bao cao khong bao gio hong
+        return []
+
+
+def page_type_report(segments, total_pages=None):
+    """1.6.9.5 lane A: loai tung trang (bia/muc luc/chi muc/tai
+    lieu tham khao/than sach) tu danh muc segment da co. Doan gop
+    nhieu dong duoc tach dong de ty le mau dong dung; chua chac =
+    than sach (dich binh thuong, khong bo noi dung vi doan)."""
+    try:
+        pseudo = []
+        for seg in segments or []:
+            if not isinstance(seg, dict):
+                continue
+            for line in str(seg.get("orig") or "").splitlines() or [""]:
+                if line.strip():
+                    pseudo.append({"page": seg.get("page") or 0,
+                                   "orig": line,
+                                   "role": seg.get("role") or ""})
+        return _classify1695(pseudo, total_pages=total_pages)
+    except Exception:  # noqa: BLE001 - bao cao khong bao gio hong
+        return {"rows": [], "counts": {}, "references_pages": [],
+                "google_saved": {"pages": 0, "segments": 0,
+                                 "chars": 0, "calls_est": 0},
+                "summary_vi": ""}
+
+
+def references_pages(segments, total_pages=None):
+    """Trang tai lieu tham khao CHAC CHAN (chi loai nay duoc giu
+    goc khong vang + bo qua Google); trang chua chac khong vao day."""
+    return set(page_type_report(segments, total_pages)
+               .get("references_pages") or [])
+
+
+def check_export_links(src_path, out_path):
+    """1.6.9.5 lane A: kiem dich link noi bo + muc luc PDF sau xuat.
+    Cung so trang -> anh xa dong nhat, so ca dich sai/mat; khac so
+    trang -> chi liet ke dich hong ngoai khoang cua ban xuat (khong
+    doan anh xa). Khong sua file o day; sua an toan nam o kiem chung
+    sau xuat (output_audit, chi tren file tam truoc khi giao)."""
+    empty = {"issues": [], "checked": 0, "ok": 0, "summary_vi": ""}
+    try:
+        import os
+
+        if not src_path or not out_path \
+                or not str(src_path).lower().endswith(".pdf") \
+                or not str(out_path).lower().endswith(".pdf") \
+                or not os.path.isfile(src_path) \
+                or not os.path.isfile(out_path):
+            return empty
+        try:
+            import pymupdf as fitz
+        except ImportError:
+            import fitz
+        src = fitz.open(src_path)
+        out = fitz.open(out_path)
+        try:
+            if len(src) == len(out):
+                mapping = {i: i for i in range(1, len(src) + 1)}
+                return _check_doc_links(src, out, mapping)
+            rep = _check_doc_links(
+                out, out, {i: i for i in range(1, len(out) + 1)})
+            rep["summary_vi"] = (
+                f"Link/mục lục: bản xuất {len(out)} trang khác gốc "
+                f"{len(src)} trang nên chỉ kiểm đích hỏng ngoài "
+                f"khoảng trang của bản xuất. " + rep["summary_vi"])
+            return rep
+        finally:
+            src.close()
+            out.close()
+    except Exception:  # noqa: BLE001 - bao cao khong bao gio hong
+        return empty
 
 
 def _fold(text):

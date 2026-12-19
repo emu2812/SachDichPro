@@ -419,6 +419,12 @@ def recall_file_settings(store, path):
 
 # ---------------------------------------------------------------- changelog
 CHANGELOG = {
+    "1.6.9.5": [
+        "Nhận diện bìa/mục lục/chỉ mục/tài liệu tham khảo/thân sách: chưa chắc thì dịch như thân sách; tài liệu tham khảo chắc chắn giữ nguyên gốc, đếm rõ, không tô vàng lỗi, không gửi Google.",
+        "Kiểm bảng nối trang, chú thích nối trang/cột, dấu chú thích mồ côi và hộp kiến thức: chỗ lệch tô vàng kèm lý do, liệt kê trong danh sách soát của trình sửa.",
+        "Sau xuất kiểm đích link nội bộ và mục lục PDF: đích sai/mất sửa an toàn theo trang gốc, đích hỏng liệt kê để soát, không chặn file ra.",
+        "Giao diện không thêm điều khiển mới; vẫn chỉ Lens đọc, chỉ Google dịch, nhịp an toàn giữ nguyên.",
+    ],
     "1.6.9.4": [
         "Phát hiện chữ Anh còn sót, kiểm phủ định/điều kiện/phạm vi, ngoặc và cặp số–đơn vị: chỗ lệch tô vàng kèm lý do tiếng Việt, không thêm lượt Google/Lens.",
         "Danh sách soát riêng thuốc/liều: lệch đơn vị/liều/đường dùng/tần suất xếp lên đầu kèm bản gốc và bản dịch, bấm nhảy tới đoạn.",

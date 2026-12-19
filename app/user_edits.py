@@ -151,6 +151,26 @@ REASON_VI = {
     "bracket_missing": "Nghi mất cặp ngoặc/nội dung trong ngoặc — đối chiếu bản gốc",
     "bracket_number": "Số trong ngoặc lệch bản gốc — đối chiếu bản gốc",
     "unit_mismatch": "Đơn vị mất/đổi/thêm so với bản gốc — kiểm tra số + đơn vị/liều",
+    # 1.6.9.5: cau truc sach (loai trang + bang/chu thich/hop noi
+    # trang). Tai lieu tham khao chac chan giu goc co chu dich:
+    # dem ro, KHONG vang loi. Con lai chi gan co vang + ly do.
+    "references_kept": "Tài liệu tham khảo giữ nguyên gốc theo quy định (không tô vàng lỗi)",
+    "table_header_mismatch": "Tiêu đề bảng lặp ở trang sau lệch bản gốc — đối chiếu bảng nối trang",
+    "table_header_trans_inconsistent": "Tiêu đề bảng lặp dịch không nhất quán giữa hai trang",
+    "table_header_untranslated": "Tiêu đề bảng lặp ở trang sau chưa được dịch",
+    "table_row_duplicated": "Hàng bảng trùng ở ranh giới trang — kiểm tra hàng lặp",
+    "table_row_lost": "Nghi mất hàng bảng ở ranh giới trang — đối chiếu bản gốc",
+    "table_row_cells": "Hàng bảng thiếu/thừa ô so với số cột — đối chiếu bảng gốc",
+    "table_caption_mismatch": "Chú thích bảng tiếp theo lệch số bảng — đối chiếu bản gốc",
+    "table_continuation_orphan": "Bảng ghi tiếp theo nhưng không thấy phần trước — kiểm tra thứ tự trang",
+    "footnote_marker_orphan": "Dấu chú thích trong thân bài không có chú thích tương ứng",
+    "footnote_orphan": "Chú thích không có dấu trong thân bài — kiểm tra chỗ gắn",
+    "footnote_continuation_orphan": "Phần chú thích nối tiếp không gắn được vào chú thích nào",
+    "footnote_untranslated": "Chú thích chưa được dịch — giữ gốc, cần soát",
+    "box_text_dropped": "Chữ trong hộp kiến thức bị phân loại bỏ qua — cần dịch tại chỗ",
+    "box_text_missed": "Chữ trong hộp kiến thức không có đoạn dịch tương ứng",
+    "box_text_untranslated": "Chữ trong hộp kiến thức chưa được dịch — giữ gốc, cần soát",
+    "box_order": "Thứ tự tiêu đề/thân hộp kiến thức bị đảo — kiểm tra thứ tự đọc",
 }
 
 # Phien ban danh muc: doi so nay -> danh muc cu bi coi la cu (stale) va
@@ -1170,6 +1190,13 @@ class EditStore:
                 except Exception:
                     d[col] = default
             d["seg_key"] = f"{d['page']}:{d['seg_id']}"
+            # 1.6.9.5: thong tin cau truc (bang/hop) neu pha ghi luu
+            # trong meta thi dua ra cap doan de kiem noi trang dung.
+            for _mk in ("table_id", "row", "col", "is_header",
+                        "caption", "box_id", "box_heading",
+                        "continued", "widths", "page_height"):
+                if _mk in (d.get("meta") or {}) and _mk not in d:
+                    d[_mk] = d["meta"][_mk]
             d["reviewed"] = d["seg_key"] in reviewed
             d["note"] = notes.get(d["seg_key"], "")
             d["bookmarked"] = d["seg_key"] in marks
@@ -1247,6 +1274,33 @@ class EditStore:
                     d["reason_code"] = "no_translate"
                     d["flags"] = []
                     d["no_translate"] = True
+        # 1.6.9.5 lane A: trang tai lieu tham khao CHAC CHAN (tieu
+        # de ro + mat do trich dan cao, hoac trang noi tiep sau do)
+        # giu nguyen goc co chu dich: dem ro theo ly do
+        # references_kept, khong vang loi, khong gui Google o cac
+        # dot sau (trang thai no_translate). Trang chua chac = than
+        # sach, khong doi gi. Ban sua/duyet cua user thang; doan da
+        # dich that (trans khac goc) giu nguyen ban dich.
+        try:
+            from .edit_review import references_pages as _ref_pages
+            _refs = _ref_pages(out)
+            if _refs:
+                for d in out:
+                    if d.get("edited") or d.get("reviewed") or \
+                            d.get("status") == "no_translate" or \
+                            int(d.get("page") or 0) not in _refs:
+                        continue
+                    if norm_text(d.get("trans") or "") and \
+                            norm_text(d["trans"]) != \
+                            norm_text(d.get("orig") or ""):
+                        continue
+                    d["trans"] = d["orig"]
+                    d["status"] = "no_translate"
+                    d["reason_code"] = "references_kept"
+                    d["flags"] = []
+                    d["references_kept"] = True
+        except Exception:  # noqa: BLE001 - danh muc khong bao gio hong
+            pass
         # Nghi thieu cau (R3-3): chi gan co vang + vao danh sach soát.
         from .edit_review import missing_sentence as _missing
         for d in out:
@@ -1270,6 +1324,31 @@ class EditStore:
             for _iss in _collect1694(out):
                 _by_key.setdefault(_iss.get("seg_key") or "",
                                    []).append(_iss["kind"])
+            for d in out:
+                _kinds = _by_key.get(d.get("seg_key") or "") or []
+                if not _kinds or d.get("edited") or \
+                        d.get("status") == "no_translate":
+                    continue
+                for _k in _kinds:
+                    if _k not in (d.get("flags") or []):
+                        d["flags"] = list(d.get("flags") or []) + [_k]
+                if d.get("status") == "translated":
+                    d["status"] = "yellow"
+                    d["reason_code"] = _kinds[0]
+        except Exception:  # noqa: BLE001 - danh muc khong bao gio hong
+            pass
+        # 1.6.9.5 lane B: bang noi trang / chu thich noi trang /
+        # hop kien thuc. Cung cach gan co vang + ly do nhu 1.6.9.4,
+        # 0 Google/Lens, khong tu sua ban dich; cho da vang san
+        # khong bao trung (core1695_b tu bo qua), ban sua/duyet
+        # cua user thang.
+        try:
+            from .core1695_b import collect_issues as _collect1695b
+            _by_key = {}
+            for _iss in _collect1695b(out):
+                if _iss.get("seg_key"):
+                    _by_key.setdefault(_iss["seg_key"],
+                                       []).append(_iss["kind"])
             for d in out:
                 _kinds = _by_key.get(d.get("seg_key") or "") or []
                 if not _kinds or d.get("edited") or \

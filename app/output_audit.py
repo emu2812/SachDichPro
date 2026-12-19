@@ -1098,14 +1098,117 @@ def _page_fingerprint(page, deep_images=True):
     return h.hexdigest()
 
 
-def audit_layout_pdf(src_path, dst_path, patches_by_page=None, redrawn_by_page=None, skip_pages=None, untouched_pages=None):
+def _link_audit1695(src, dst, fix_links=False):
+    """1.6.9.5 lane A: kiem dich link noi bo + muc luc sau xuat.
+    Cung so trang -> anh xa dong nhat; dich sai/mat duoc sua AN
+    TOAN khi fix_links (chi tren file tam truoc khi giao): dich
+    dung lay tu ban goc theo anh xa, khong doan dich khac, khong
+    bia muc luc/link goc da hong. Khac so trang -> chi liet ke
+    dich hong ngoai khoang, khong sua (chua biet anh xa trang).
+    Tra (stats_dict, warnings_list); khong bao gio nem loi."""
+    stats = {"links_checked": 0, "links_fixed": 0,
+             "link_issues": [], "link_summary_vi": ""}
+    warns = []
+    try:
+        from .core1695_a import check_doc_links
+
+        if len(src) != len(dst):
+            rep = check_doc_links(
+                dst, dst, {i: i for i in range(1, len(dst) + 1)})
+        else:
+            mapping = {i: i for i in range(1, len(src) + 1)}
+            rep = check_doc_links(src, dst, mapping)
+            if fix_links and rep["issues"]:
+                fixed = 0
+                # Muc luc: giu cap + tieu de da dich cua ban xuat,
+                # chi dat lai trang dich theo ban goc khi dich goc
+                # hop le; muc thieu/thua khong bia, de liet ke.
+                try:
+                    s_toc, d_toc = src.get_toc() or [], \
+                        dst.get_toc() or []
+                    if len(s_toc) == len(d_toc) and d_toc:
+                        new_toc, changed = [], 0
+                        for (_sl, _st, sp), (dl, dt, dp) in zip(
+                                s_toc, d_toc):
+                            want = int(sp) if 1 <= int(sp) \
+                                <= len(dst) else int(dp)
+                            new_toc.append([int(dl), str(dt), want])
+                            changed += want != int(dp)
+                        if changed:
+                            dst.set_toc(new_toc)
+                            fixed += changed
+                except Exception:  # noqa: BLE001
+                    pass
+                # Link noi bo: ghep theo thu tu trong tung trang
+                # (cung cach check_links), sua dich sai, chen link
+                # mat khi khung trang goc/xuat khop nhau.
+                for pno in range(len(src)):
+                    try:
+                        s_links = [l for l in
+                                   src[pno].get_links() or []
+                                   if l.get("kind") in (1, 4)]
+                        d_links = [l for l in
+                                   dst[pno].get_links() or []
+                                   if l.get("kind") in (1, 4)]
+                        same_rect = src[pno].rect == dst[pno].rect
+                        for i, sl in enumerate(s_links):
+                            tgt = sl.get("page")
+                            if not isinstance(tgt, int) or not (
+                                    0 <= tgt < len(dst)):
+                                continue  # dich goc hong: liet ke
+                            if i < len(d_links):
+                                dl = d_links[i]
+                                if dl.get("page") != tgt and \
+                                        dl.get("xref"):
+                                    nl = {"kind": 1,
+                                          "xref": dl["xref"],
+                                          "from": dl["from"],
+                                          "page": tgt,
+                                          "to": sl.get("to") or
+                                          fitz.Point(0, 0)}
+                                    dst[pno].update_link(nl)
+                                    fixed += 1
+                            elif same_rect:
+                                dst[pno].insert_link({
+                                    "kind": 1, "from": sl["from"],
+                                    "page": tgt,
+                                    "to": sl.get("to") or
+                                    fitz.Point(0, 0)})
+                                fixed += 1
+                    except Exception:  # noqa: BLE001
+                        continue
+                if fixed:
+                    try:
+                        dst.saveIncr()
+                        stats["links_fixed"] = fixed
+                    except Exception:  # noqa: BLE001
+                        stats["links_fixed"] = 0
+                    rep = check_doc_links(src, dst, mapping)
+        stats["links_checked"] = rep.get("checked") or 0
+        stats["link_issues"] = rep.get("issues") or []
+        stats["link_summary_vi"] = rep.get("summary_vi") or ""
+        for it in stats["link_issues"]:
+            # outline_wrong_page da co E-TOC bao o tren, khong trung.
+            if it.get("kind") == "outline_wrong_page":
+                continue
+            warns.append({"code": "E-LINK",
+                          "page": it.get("from_page"),
+                          "detail": it.get("reason_vi") or
+                          it.get("kind") or ""})
+    except Exception:  # noqa: BLE001 - audit khong bao gio hong vi link
+        pass
+    return stats, warns
+
+
+def audit_layout_pdf(src_path, dst_path, patches_by_page=None, redrawn_by_page=None, skip_pages=None, untouched_pages=None, fix_links=False):
     from . import stage_timing as _st  # S10 chi do (long recheck ben trong)
     with _st.stage("final_check"):
         return _audit_layout_pdf_impl(src_path, dst_path, patches_by_page,
-                                      redrawn_by_page, skip_pages, untouched_pages)
+                                      redrawn_by_page, skip_pages, untouched_pages,
+                                      fix_links=fix_links)
 
 
-def _audit_layout_pdf_impl(src_path, dst_path, patches_by_page=None, redrawn_by_page=None, skip_pages=None, untouched_pages=None):
+def _audit_layout_pdf_impl(src_path, dst_path, patches_by_page=None, redrawn_by_page=None, skip_pages=None, untouched_pages=None, fix_links=False):
     """Kiem tra file dich (dst) so voi file goc (src).
     Khong raise - tra ve bao cao de nguoi goi quyet dinh (gate fail
     thi van luu file nhung bao ro, theo triet ly 'partial' cua VI)."""
@@ -1146,6 +1249,12 @@ def _audit_layout_pdf_impl(src_path, dst_path, patches_by_page=None, redrawn_by_
                                "detail": "cau truc muc luc (cap/trang) lech ban goc hoac tieu de rong"})
         except Exception:  # noqa: BLE001
             pass
+        # 1.6.9.5: dich link noi bo + muc luc (liet ke dich hong;
+        # fix_links chi bat o file tam truoc khi giao).
+        _lk_stats, _lk_warns = _link_audit1695(
+            src, dst, fix_links=fix_links)
+        stats.update(_lk_stats)
+        warnings.extend(_lk_warns)
         skip = set(skip_pages or ())  # 1.6.8.3 X4: trang da kiem o chot tung trang (pdf_translate._dnh_page_gate)
         untouched = set(untouched_pages or ())  # S6: trang ngoai khoang, chep nguyen ca cum
         stats["pages_skipped_checked"] = 0

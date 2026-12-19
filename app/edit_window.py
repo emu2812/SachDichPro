@@ -512,7 +512,7 @@ class EditWindow(tk.Toplevel):
             ("Danh sách ▾", (
                 ("Nhảy tới trang in / chương… (Ctrl+G)",
                  self.jump_dialog),
-                ("Bảng/công thức/Anh sót/phủ định/ngoặc-đơn vị…",
+                ("Bảng/công thức/cấu trúc/Anh sót/phủ định/link…",
                  self.core1691_dialog),
                 ("Thuốc/liều soát riêng…", self.drug_dose_dialog),
                 ("Danh sách vàng…", self.yellow_list_dialog),
@@ -2085,42 +2085,69 @@ class EditWindow(tk.Toplevel):
             on_pick=pick if any(pg for pg, _l in rows) else None)
 
     def core1691_dialog(self):
-        """1.6.9.1 + 1.6.9.4 lane A (cung mot muc menu, khong them
-        dieu khien): bang dung o / cong thuc-Hy Lap-chi so / chu
-        thich+so hinh + chu Anh sot / phu dinh-dieu kien-pham vi /
-        ngoac-don vi khop ca sach. Bam dup dong -> nhay doan sua."""
+        """1.6.9.1 + 1.6.9.4 + 1.6.9.5 (cung mot muc menu, khong
+        them dieu khien): bang dung o / cong thuc-Hy Lap-chi so /
+        chu thich+so hinh + chu Anh sot / phu dinh-dieu kien-pham
+        vi / ngoac-don vi + cau truc sach (loai trang, bang/chu
+        thich/hop noi trang, dich link/muc luc PDF sau xuat).
+        Bam dup dong -> nhay doan/trang sua."""
         from .core1691_a import summary_vi as _sum1691
         from .core1694_a import summary_vi as _sum1694
+        from .core1695_b import summary_vi as _sum1695b
 
         issues1691 = ER.core1691_issues(self.segments)
         issues1694 = ER.core1694_issues(self.segments)
-        issues = issues1691 + issues1694
-        if not issues:
-            return self._list_dialog(
-                "Bảng/công thức/Anh sót/phủ định/ngoặc-đơn vị",
-                ["Không phát hiện lỗi bảng đúng ô, công thức/ký hiệu "
-                 "Hy Lạp/chỉ số, chú thích và số hình, chữ Anh sót, "
-                 "lệch phủ định/điều kiện/phạm vi, hay lệch "
-                 "ngoặc/đơn vị trong danh mục hiện tại."])
-        lines = [_sum1691(issues1691), _sum1694(issues1694)]
+        issues1695 = ER.core1695_issues(self.segments)
+        issues = issues1691 + issues1694 + issues1695
+        types = ER.page_type_report(self.segments)
+        links = ER.check_export_links(self.src_path, self.prev_out)
+        link_issues = links.get("issues") or []
+        rows = []  # (dong chu, seg_key, trang)
+        rows.append((_sum1691(issues1691), "", None))
+        rows.append((_sum1694(issues1694), "", None))
+        rows.append((_sum1695b(issues1695), "", None))
+        if types.get("summary_vi"):
+            rows.append((types["summary_vi"], "", None))
+        for r in types.get("rows") or []:
+            if r.get("type") != "body":
+                rows.append((
+                    f"Trang {r['page']} · {r['type_vi']} — "
+                    f"{r['action_vi']} ({r['reason_vi']})",
+                    "", r["page"]))
+        if links.get("summary_vi"):
+            rows.append((links["summary_vi"], "", None))
         for it in issues:
-            lines.append(
+            rows.append((
                 f"Trang {it.get('page') or '?'} · "
                 + str(it.get("reason_vi") or it.get("kind") or "")
-                + (f" — {it['detail']}" if it.get("detail") else ""))
+                + (f" — {it['detail']}" if it.get("detail") else ""),
+                it.get("seg_key") or "", it.get("page")))
+        for it in link_issues:
+            rows.append((
+                f"Trang {it.get('from_page') or '?'} · "
+                + str(it.get("reason_vi") or it.get("kind") or ""),
+                "", it.get("from_page")))
+        if not issues and not link_issues:
+            rows.append((
+                "Không phát hiện lỗi bảng đúng ô, công thức/ký hiệu "
+                "Hy Lạp/chỉ số, chú thích và số hình, chữ Anh sót, "
+                "lệch phủ định/điều kiện/phạm vi, lệch ngoặc/đơn vị, "
+                "bảng/chú thích/hộp nối trang, hay đích link/mục lục "
+                "hỏng trong danh mục hiện tại.", "", None))
 
         def pick(idx):
-            if 2 <= idx <= len(issues) + 1:
-                key = issues[idx - 2].get("seg_key") or ""
+            if 0 <= idx < len(rows):
+                _line, key, page = rows[idx]
                 if key:
                     self.filter_var.set("Tất cả đoạn")
                     self.refresh_list(keep_key=key)
-                elif issues[idx - 2].get("page"):
-                    self.preview_goto(int(issues[idx - 2]["page"]))
+                elif page:
+                    self.preview_goto(int(page))
         return self._list_dialog(
-            f"Bảng/công thức/Anh sót/phủ định/ngoặc-đơn vị — "
-            f"{len(issues)} chỗ cần soát (bấm đúp để nhảy tới đoạn)",
-            lines, on_pick=pick)
+            f"Bảng/công thức/cấu trúc/Anh sót/phủ định/link — "
+            f"{len(issues) + len(link_issues)} chỗ cần soát "
+            f"(bấm đúp để nhảy tới đoạn/trang)",
+            [line for line, _k, _p in rows], on_pick=pick)
 
     def personal_toc_dialog(self):
         toc = UE.personal_toc(self.store, self.book_id, self.segments)

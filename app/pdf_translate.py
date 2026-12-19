@@ -5498,6 +5498,49 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
     # FIX-F9 (ROOTCAUSE-2b item 7): lop tach manh that bai KHONG duoc giet ca cuon sach
     # trong im lang - ghi log + canh bao, giu nguyen cac khoi (fail-soft).
     preserved = classify_preserved_page(src_page.get_text("text"))
+    # 1.6.9.5 lane A: phan loai trang (bia/muc luc/chi muc/tai lieu
+    # tham khao/than sach) dem vao bao cao; CHI trang tham khao
+    # CHAC CHAN (tieu de ro + mat do trich dan cao, hoac trang noi
+    # tiep sau trang tham khao) moi giu goc them ngoai luat cu -
+    # bo qua Google, dem ro ly do, khong vang loi. Trang chua chac
+    # dich nhu cu; trang cu da giu goc khong bi mo lai.
+    _type1695 = None
+    try:
+        from .core1695_a import classify_pages as _classify1695
+
+        _lines1695 = [ln.strip() for ln in
+                      (src_page.get_text("text") or "").splitlines()
+                      if ln.strip()]
+        _cur1695 = {"page": pno + 1, "segments": [
+            {"orig": ln} for ln in _lines1695]}
+        _prev1695 = report.get("_page1695_prev")
+        _pair1695 = [_prev1695, _cur1695] if _prev1695 and \
+            _prev1695.get("page") == pno else [_cur1695]
+        try:
+            _total1695 = len(src_page.parent)
+        except Exception:  # noqa: BLE001
+            _total1695 = None
+        _row1695 = _classify1695(
+            _pair1695, total_pages=_total1695)["rows"][-1]
+        _type1695 = _row1695["type"]
+        report["_page1695_prev"] = _cur1695
+        _counts1695 = report.setdefault("page_types1695", {})
+        _counts1695[_type1695] = _counts1695.get(_type1695, 0) + 1
+        if _type1695 == "references" and not preserved:
+            preserved = "references"
+            report.setdefault("references_kept1695", []).append({
+                "page": pno + 1, "chars": _row1695["chars"],
+                "segments": _row1695["segments"],
+                "reason_vi": _row1695["reason_vi"]})
+            report["warnings"].append(
+                f"Trang {pno + 1}: tài liệu tham khảo chắc chắn "
+                f"({_row1695['reason_vi']}) - giữ nguyên gốc theo "
+                f"quy định, không tô vàng lỗi, không gửi Google "
+                f"({_row1695['chars']} ký tự)")
+    except Exception as _e1695:  # noqa: BLE001 - phan loai khong hong trang
+        log_event("WARNING", "E-LAY-01",
+                  f"Trang {pno + 1}: phan loai trang 1.6.9.5 loi: "
+                  f"{type(_e1695).__name__}: {_e1695}")
     try:
         if preserved and preserved != "references":
             blocks, _lk = split_list_page_blocks(src_page, blocks, preserved)
@@ -14914,10 +14957,20 @@ def translate_pdf_layout(src_path, dst_path, translator, opts, tesseract_cmd=Non
             _untouched_aud |= {int(p) - 1 for p in
                                (report.get("pages_skipped_duplicate") or [])}
             _untouched_aud -= _dirty
+        report.pop("_page1695_prev", None)  # chi de phan loai trang ke
+        # 1.6.9.5: kiem dich link/muc luc tren file tam; dich sai/mat
+        # sua an toan theo anh xa trang goc truoc khi giao, dich hong
+        # con lai liet ke canh bao (khong chan file ra).
         audit = audit_layout_pdf(src_path, tmp_path, report.get("inpainted_by_page"),
                                  report.get("pictures_redrawn_rects"), skip_pages=_skip_aud,
-                                 untouched_pages=_untouched_aud)
+                                 untouched_pages=_untouched_aud, fix_links=True)
         report["audit"] = audit
+        _lk1695 = (audit.get("stats") or {}).get("link_issues") or []
+        if _lk1695:
+            report["warnings"].append(
+                f"Kiểm link/mục lục sau xuất: còn {len(_lk1695)} đích "
+                f"cần soát ({(audit.get('stats') or {}).get('link_summary_vi', '')})"
+                " - xem danh sách soát trong trình sửa")
         if audit["errors"]:
             report["status"] = "loi_kiem_chung"
             report["warnings"].append(

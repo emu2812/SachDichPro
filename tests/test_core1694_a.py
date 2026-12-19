@@ -377,7 +377,7 @@ check("giao diện: 5 nhóm menu, số mục từng nhóm sau hợp nhất "
                         "Cấu trúc đoạn ▾", "Xuất & so ▾",
                         "Hiển thị ▾"]
       and _item_counts == [9, 12, 4, 4, 5]
-      and "Bảng/công thức/Anh sót/phủ định/ngoặc-đơn vị…"
+      and "Bảng/công thức/cấu trúc/Anh sót/phủ định/link…"
       in _src
       and "Thuốc/liều soát riêng…" in _src
       and "Bảng/công thức/chú thích hình…" not in _src,
