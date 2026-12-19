@@ -470,6 +470,28 @@ def record_block(pace_mode="normal", pages_done=None, pages_total=None, now=None
     return entry, line
 
 
+def block_history():
+    """Toan bo lich su chan (chi so lieu) de hoc nguong 1.6.9.3."""
+    try:
+        with open(_block_path(), encoding="utf-8") as fh:
+            hist = json.load(fh)
+        return hist if isinstance(hist, list) else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def budget_suggestion(settings=None):
+    """1.6.9.3: goi y ngan sach than trong tu lich su chan, hoac None.
+    Khong tu ap dung, khong bao gio goi y nang tran."""
+    try:
+        from .core1693 import suggest_budget
+
+        _en, sess, day, _rest = settings_of(settings)
+        return suggest_budget(block_history(), sess, day)
+    except Exception:  # noqa: BLE001 - goi y loi khong hong app
+        return None
+
+
 def last_block():
     try:
         with open(_block_path(), encoding="utf-8") as fh:

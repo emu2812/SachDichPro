@@ -1840,8 +1840,9 @@ class App(_BASE_TK):
                        command=self._figure_refs_dialog)
         fm.add_command(label="Kiểm tra bản xuất so với gốc…",
                        command=self._compare_export_dialog)
-        fm.add_command(label="Nhãn hình còn thiếu…",
-                       command=self._figure_labels_dialog)
+        # 1.6.9.3 don giao dien: bo muc menu "Nhan hinh con thieu..."
+        # trung hop thoai trong trinh sua (Danh sach) + bao cao chat
+        # luong; menu 14 -> 13 muc, khong mat duong nao.
         fm.add_separator()
         fm.add_command(label=self.t("menu_exit"), command=self.destroy)
         m.add_cascade(label=self.t("menu_file"), menu=fm)
@@ -5436,6 +5437,22 @@ class App(_BASE_TK):
         hint.grid(row=row, column=0, columnspan=4, sticky="we", padx=(18, 6), pady=(2, 6))
         _wrap_self(hint)
         return row + 1
+
+    def _apply_budget_suggestion(self):
+        """1.6.9.3: ap goi y ngan sach hoc tu so chan vao o nhap +
+        cai dat; user bam Luu cai dat nhu thuong de ghi ben."""
+        sug = getattr(self, "_budget_suggestion", None)
+        if not sug:
+            return
+        for attr, key in (("budget_session_entry", "session_chars"),
+                          ("budget_day_entry", "day_chars")):
+            ent = getattr(self, attr, None)
+            if ent is not None and sug.get(key):
+                ent.delete(0, "end")
+                ent.insert(0, str(int(sug[key])))
+        self.log("Đã điền ngân sách gợi ý từ sổ chặn: "
+                 "%s ký tự/phiên, %s ký tự/ngày. Bấm LƯU CÀI ĐẶT để giữ."
+                 % (sug.get("session_chars"), sug.get("day_chars")))
 
     def _save_settings_speed(self):
         """Gio sai / trung nhau -> GIU gia tri cu + noi ro (khong bao gio luu gio hong)."""
@@ -14684,33 +14701,49 @@ class App(_BASE_TK):
             page["ocr_conf"] = None
             page["no_ocr"] = True
         if page["orig"].strip():
-            # 1.6.8.4 dong lo day xuyen trang (huong 2): trang nay co lop chu
-            # va trang ke tiep cung co lop chu -> lay truoc CHUNG mot lo gom
-            # doan trang nay + van xuoi dai trang sau (doan >=200 ky tu, khoa
-            # bo nho dem khop chac chan khi dich trang sau). Trang scan khong
-            # OCR truoc (khong goi Lens som); nhan/o bang ngan giu theo trang.
+            # 1.6.8.4 dong lo day xuyen trang + 1.6.9.3 gom lo theo
+            # chuong: van xuoi dai (>=200 ky tu) cua cac trang lop chu
+            # ke tiep trong cung chuong lay truoc chung, toi da 4 trang /
+            # ~9.600 ky tu (2 lo day) de lo day hon, it luot hon; dung
+            # o trang scan, dau chuong moi, hoac khi user dung. Chi lay
+            # truoc: thu tu doan + kiem tra tung doan khong doi, dau ra
+            # giong het; doan da cache khong bao gio gui lai.
             try:
                 _next_pg = getattr(self, "_lookahead_next_pg", None)
                 if page.get("no_ocr") and _next_pg is not None and not self.job_stop.is_set():
-                    _next_text = pdf_page_text(path, _next_pg)
-                    _next_ocr, _ = decide_page_ocr(
-                        _next_text, opts,
-                        has_scan_image=pdf_page_has_scan_image(path, _next_pg),
-                        visible_char_count=pdf_page_visible_chars(path, _next_pg))
-                    if not _next_ocr and _next_text.strip():
-                        _next_orig = pdf_page_paragraphs(path, _next_pg) or _next_text
-                        _cur_paras = [x for x in re.split(r"\n\s*\n", page["orig"]) if x.strip()]
-                        _next_prose = [x for x in re.split(r"\n\s*\n", _next_orig)
-                                       if len(x.strip()) >= 200]
-                        if _cur_paras and _next_prose:
-                            _src_la = opts["src_lang"]
-                            if _src_la == "auto":
-                                _hint = getattr(self.translator, "last_src_lang", None)
-                                if isinstance(_hint, str) and _hint and _hint != "auto":
-                                    _src_la = _hint
-                            self.translator.prefetch_google(
-                                _cur_paras + _next_prose, _src_la, opts["dst_lang"],
-                                dict(opts.get("glossary", {})), opts["specialty"])
+                    _cur_paras = [x for x in re.split(r"\n\s*\n", page["orig"]) if x.strip()]
+                    _next_prose = []
+                    _ahead_chars = sum(len(x) for x in _cur_paras)
+                    for _apg in range(_next_pg, _next_pg + 4):
+                        if _ahead_chars >= 9600 or self.job_stop.is_set():
+                            break
+                        _atext = pdf_page_text(path, _apg)
+                        if not _atext.strip():
+                            break
+                        _aocr, _ = decide_page_ocr(
+                            _atext, opts,
+                            has_scan_image=pdf_page_has_scan_image(path, _apg),
+                            visible_char_count=pdf_page_visible_chars(path, _apg))
+                        if _aocr:
+                            break
+                        if _apg > _next_pg and re.match(
+                                r"\s*(chapter|chuong|chương)\s+\d+",
+                                _atext, re.I):
+                            break  # dau chuong moi: khong gom qua chuong
+                        _aorig = pdf_page_paragraphs(path, _apg) or _atext
+                        _apro = [x for x in re.split(r"\n\s*\n", _aorig)
+                                 if len(x.strip()) >= 200]
+                        _next_prose.extend(_apro)
+                        _ahead_chars += sum(len(x) for x in _apro)
+                    if _cur_paras and _next_prose:
+                        _src_la = opts["src_lang"]
+                        if _src_la == "auto":
+                            _hint = getattr(self.translator, "last_src_lang", None)
+                            if isinstance(_hint, str) and _hint and _hint != "auto":
+                                _src_la = _hint
+                        self.translator.prefetch_google(
+                            _cur_paras + _next_prose, _src_la, opts["dst_lang"],
+                            dict(opts.get("glossary", {})), opts["specialty"])
             except Exception:  # noqa: BLE001 - lay truoc chi la toi uu
                 pass
             self._translate_page_data(page, opts)
@@ -19945,6 +19978,22 @@ class App(_BASE_TK):
             _ent.grid(row=row, column=1, sticky="w", padx=6, pady=2)
             _ent.insert(0, str(_val))
             setattr(self, _attr, _ent)
+            row += 1
+        # 1.6.9.3: hoc nguong chan tu so so lieu -> goi y ngan sach
+        # than trong; chi doi khi user bam Ap dung (khong tu nang tran).
+        self._budget_suggestion = _vb_ui.budget_suggestion(self.settings)
+        if self._budget_suggestion:
+            _sug_lb = ttk.Label(
+                f, text=self._budget_suggestion["line"],
+                style="Muted.TLabel")
+            _sug_lb.grid(row=row, column=0, columnspan=3, sticky="we",
+                         padx=(18, 6), pady=(2, 6))
+            _wrap_self(_sug_lb)
+            self.btn_apply_budget_suggestion = ttk.Button(
+                f, text="Áp dụng gợi ý",
+                command=self._apply_budget_suggestion)
+            self.btn_apply_budget_suggestion.grid(
+                row=row, column=3, sticky="w", padx=6, pady=(2, 6))
             row += 1
         # duoi cong tac: Duong dan Tesseract (chi can khi du phong) + tai bo dich offline (chi khi user bam)
         ttk.Label(f, text=self.t("lbl_tess_path")).grid(row=row, column=0, sticky="w", padx=(18, 6), pady=4)

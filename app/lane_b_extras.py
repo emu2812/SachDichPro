@@ -419,6 +419,12 @@ def recall_file_settings(store, path):
 
 # ---------------------------------------------------------------- changelog
 CHANGELOG = {
+    "1.6.9.3": [
+        "Học ngưỡng chặn từ sổ số liệu và gợi ý ngân sách thận trọng (chỉ đổi khi bạn bấm Áp dụng gợi ý).",
+        "Đoạn Google trả lời hỏng được chia riêng theo câu gửi lại, không gửi lại cả trang.",
+        "Gom lô theo chương đầy hơn, ít lượt Google hơn; ảnh rất lớn gửi Lens thu nhỏ vừa rõ.",
+        "Google chậm bất thường thì nghỉ ngắn 90 giây rồi tự dịch tiếp; nhịp gửi giữ nguyên.",
+    ],
     "1.6.9.2": [
         "Office kiểm kỹ sau dịch: Word giữ đầu/chân trang, bảng, hình, phông và dấu tiếng Việt; Excel giữ nguyên công thức, số, ngày và tên sheet — chỗ lệch tô vàng và liệt kê Cần soát, không bao giờ chặn file ra.",
         "Ghi chú và bình luận trong Word/Excel/PowerPoint được dịch tại chỗ; chỗ chưa dịch được tô vàng và đếm rõ.",

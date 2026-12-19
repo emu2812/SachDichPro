@@ -251,7 +251,11 @@ def fetch(img, src_lang, timeout=LENS_TIMEOUT_S):
         )
     except Exception as e:  # noqa: BLE001 - thieu thu vien trong ban dong goi
         raise LensUnavailable("missing", str(e)) from e
-    gray = img.convert("L")
+    # 1.6.9.3: anh rat lon thu nho vua ro truoc khi gui (canh dai
+    # <= 3600 px); toa do tuong doi khong doi nen khung chu khop goc.
+    from .core1693 import prepare_lens_image
+
+    gray, _plan = prepare_lens_image(img)
 
     async def _go():
         api = LensAPI(
@@ -1526,7 +1530,16 @@ def _try_once(img, res, src, lang, settings, fetcher, picture, key):
                 pass
         from . import stage_timing as _st
         with _st.stage("lens"):
-            raw = (fetcher or fetch)(src, lang)
+            # 1.6.9.3: duong fetcher (kiem thu/ben ngoai) cung nhan anh
+            # da thu nho nhu duong that; _finish van dung kich thuoc goc.
+            if fetcher is not None:
+                from .core1693 import prepare_lens_image as _prep1693
+
+                _send_img, _plan1693 = _prep1693(src)
+                res["_lens_image_plan"] = _plan1693
+                raw = fetcher(_send_img, lang)
+            else:
+                raw = fetch(src, lang)
         if not isinstance(raw, dict):
             raise LensUnavailable("bad_reply", type(raw).__name__)
         if not picture and not res.get("_lens_layout") and not parse_lines(raw, src.size[0], src.size[1]) and (

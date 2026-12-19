@@ -2294,6 +2294,11 @@ class Translator:
         # FIXC5B §20: dem so lan Google THAT tra loi (ban dich khong rong) - GUI dung de biet 1 dot nang cap
         # co thuc su toi duoc Google hay chi bi chan/xac minh/cat ngay (khong tinh la "ket" khi Google khong tra loi).
         self.google_answers = 0
+        # 1.6.9.3: nhan Google cham + chia doan loi (core1693).
+        from .core1693 import SlowGoogleMonitor as _SlowMon1693
+        self._slow_google = _SlowMon1693()
+        self.stats1693 = {"slow_rests": 0, "split_retries": 0,
+                          "split_saved": 0}
         # FIXC5B §20: dang trong 1 LAN THU NANG CAP (do thu Google / dot nang cap GUI) -> chinh sach offline DA NHO
         # KHONG cat lan cho xac minh (cho user tick cua so Google that), giong _upgrading_offline.
         self._upgrade_attempt = False
@@ -3507,15 +3512,39 @@ class Translator:
         except (TypeError, ValueError):
             return 0.4
 
-    def _google_chunk(self, call, chunk, src, dst):
+    def _google_chunk(self, call, chunk, src, dst, _split_depth=0):
         """fix45 (port VI GoogleTranslator._retrying, GLITCH_ATTEMPTS=3): tra
         loi rong / khong doc duoc (InvalidResponseError) hoac truc trac la ->
         gui lai cung doan toi 3 lan (cho 1 s, 2 s); het -> loi
         ServiceUnavailableError -> provider ke tiep (khong bo doan nao).
-        Chan / xac minh / mat mang / doan bi tu choi KHONG lap lai o day."""
+        Chan / xac minh / mat mang / doan bi tu choi KHONG lap lai o day.
+        1.6.9.3: het lan thu ma van tra loi hong/rong va doan dai chia
+        duoc theo cau -> chia RIENG doan nay gui tung nua mot lan (khong
+        gui lai ca trang); chan/CAPTCHA/mat mang khong chia. Thoi gian
+        dap moi luot vao SlowGoogleMonitor: cham bat thuong 3 luot lien
+        tiep -> nghi ngan 90 s roi tu tiep (nhip gui khong doi)."""
 
         def _once():
+            _t0 = time.monotonic()
             out = call(chunk, src, dst)
+            # Chi nghi khi Google TRA LOI thanh cong ma cham; loi chan/
+            # CAPTCHA phai bao ngay, khong cho 90 giay.
+            if True:
+                try:
+                    _rest = self._slow_google.record(time.monotonic() - _t0)
+                except Exception:  # noqa: BLE001
+                    _rest = 0.0
+                if _rest:
+                    self.stats1693["slow_rests"] += 1
+                    self._note_error(self._slow_google.last_rest_line)
+                    log_event("INFO", "E-NET-01",
+                              self._slow_google.last_rest_line)
+                    # Nghi ngan TRUOC luot ke tiep: cho o day (user cat
+                    # ngang duoc qua online_policy nhu cac lan cho khac).
+                    try:
+                        self.online_policy.wait_change(_rest)
+                    except Exception:  # noqa: BLE001
+                        self._glitch_sleep(_rest)
             if not out or not str(out).strip():
                 raise InvalidResponseError("Google trả về rỗng")
             self.google_answers = int(getattr(self, "google_answers", 0) or 0) + 1  # FIXC5B §20
@@ -3525,7 +3554,29 @@ class Translator:
 
         # realfix B2: moi lan cho trong doan nay (mat mang) user cat ngang duoc.
         with abortable_waits(self.online_policy):
-            return google_retrying(_once, sleep=self._glitch_sleep)
+            try:
+                return google_retrying(_once, sleep=self._glitch_sleep)
+            except Exception as _err:
+                # Chi chia khi Google TRA LOI hong/rong (khong phai chan/
+                # CAPTCHA/mat mang/het quota) va chi chia mot tang.
+                if _split_depth or type(_err).__name__ not in (
+                        "InvalidResponseError", "ServiceUnavailableError"):
+                    raise
+                from .core1693 import split_failed_segment
+
+                _halves = split_failed_segment(chunk)
+                if not _halves:
+                    raise
+                self.stats1693["split_retries"] += 1
+                log_event("INFO", "E-TR-01",
+                          "Đoạn Google trả lời hỏng: chia riêng đoạn theo "
+                          "câu gửi lại từng nửa, không gửi lại cả trang",
+                          {"chars": len(chunk)})
+                _outs = [self._google_chunk(call, _h, src, dst,
+                                            _split_depth=1)
+                         for _h in _halves]
+                self.stats1693["split_saved"] += 1
+                return " ".join(o.strip() for o in _outs if o and o.strip())
 
     @staticmethod
     def _is_rate_limited(err):
@@ -4762,10 +4813,27 @@ class Translator:
                 # request ben trong khong khoa pace lan nua. Loi tra loi
                 # rong/khong doc duoc -> thu lai GLITCH_ATTEMPTS (VI _retrying).
                 def _once():
+                    _t0 = time.monotonic()
                     if self._use_browser():
                         out = self._google_translate_via_browser(joined, _src, dst)
                     else:
                         out = _google_translate(joined, _src, dst)
+                    if True:
+                        # 1.6.9.3: lo cung vao so nhan Google cham (chi
+                        # khi tra loi thanh cong; loi chan bao ngay).
+                        try:
+                            _rest = self._slow_google.record(
+                                time.monotonic() - _t0)
+                        except Exception:  # noqa: BLE001
+                            _rest = 0.0
+                        if _rest:
+                            self.stats1693["slow_rests"] += 1
+                            self._note_error(
+                                self._slow_google.last_rest_line)
+                            try:
+                                self.online_policy.wait_change(_rest)
+                            except Exception:  # noqa: BLE001
+                                self._glitch_sleep(_rest)
                     if not out or not str(out).strip():
                         raise InvalidResponseError("Google trả về rỗng")
                     self.google_answers = int(getattr(self, "google_answers", 0) or 0) + 1  # FIXC5B §20
