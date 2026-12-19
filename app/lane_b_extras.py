@@ -16,7 +16,7 @@ import time
 import zipfile
 
 CHARS_PER_PAGE_EST = 3500
-BATCH_CHARS_EST = 3700
+BATCH_CHARS_EST = 4400  # 1.6.8.8 lo day hon
 
 
 # ---------------------------------------------------------------- uoc luong
@@ -220,6 +220,10 @@ def preflight(path, max_pages=6):
 
 # ---------------------------------------------------------------- sao luu
 BACKUP_FILES = ("translate_cache.db", "user_edits.db")
+# 1.6.8.8 A1: sao luu ca dot dang do + cai dat/tu dien + nhan dien sach,
+# khoi phuc la tiep dung cho, khong mat tien do.
+BACKUP_STATE_FILES = ("settings.json", "paused_job.json", "range_done.json",
+                      "known_books.json", "history.json")
 
 
 def _sqlite_ok(path):
@@ -247,6 +251,16 @@ def backup_databases(base_dir, backup_dir=None, keep=7, today=None):
     for name in BACKUP_FILES:
         src = os.path.join(base_dir, name)
         if os.path.exists(src) and _sqlite_ok(src):
+            shutil.copy2(src, os.path.join(dest, name))
+            files.append(name)
+    for name in BACKUP_STATE_FILES:
+        src = os.path.join(base_dir, name)
+        if os.path.exists(src):
+            try:
+                with open(src, encoding="utf-8") as fh:
+                    json.load(fh)
+            except Exception:  # noqa: BLE001 - file hong khong sao luu
+                continue
             shutil.copy2(src, os.path.join(dest, name))
             files.append(name)
     manifest = {"date": today, "files": files, "format": 1,
@@ -288,17 +302,27 @@ def restore_backup(base_dir, backup_dir_path):
         src = os.path.join(backup_dir_path, name)
         if os.path.exists(src) and not _sqlite_ok(src):
             return []
+    for name in BACKUP_STATE_FILES:
+        src = os.path.join(backup_dir_path, name)
+        if os.path.exists(src):
+            try:
+                with open(src, encoding="utf-8") as fh:
+                    json.load(fh)
+            except Exception:  # noqa: BLE001
+                return []
     pre = os.path.join(base_dir, "backups",
                        "pre-restore-" + time.strftime("%Y%m%d%H%M%S"))
     os.makedirs(pre, exist_ok=True)
-    for name in BACKUP_FILES:
+    for name in BACKUP_FILES + BACKUP_STATE_FILES:
         src = os.path.join(backup_dir_path, name)
         if not os.path.exists(src):
             continue
         dst = os.path.join(base_dir, name)
         if os.path.exists(dst):
             shutil.copy2(dst, os.path.join(pre, name))
-        shutil.copy2(src, dst)
+        tmp = dst + ".restore-tmp"
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
         restored.append(name)
     return restored
 
@@ -395,6 +419,12 @@ def recall_file_settings(store, path):
 
 # ---------------------------------------------------------------- changelog
 CHANGELOG = {
+    "1.6.8.8": [
+        "Sửa bản dịch ngay cả khi sách dịch dở: soát chỗ vàng bằng bàn phím, nhãn giống hệt soát một lần, báo cáo chất lượng bấm nhảy tới chỗ sửa, trang cần soát trước, khoá chương, dải trạng thái từng trang, gộp/tách/sắp lại khối và đánh dấu không cần dịch.",
+        "Sao lưu/khôi phục, ưu tiên hàng đợi, dịch tiếp sách dở không dịch lại, ưu tiên/xuất một chương, lượng Google hôm nay và ngày dự kiến xong ngay trên màn hình chính.",
+        "Nút Dịch tiếp hôm nay, cảnh báo ổ đĩa, dọn bộ nhớ đệm an toàn, sao lưu trước cập nhật và quay lại bản cũ, lịch nhiều ngày, bảng trạng thái Google chặn và kiểm tra nhanh trước khi dịch.",
+        "Xuất file đã dịch tái dùng dòng chữ trong hình đã liệt kê, không đọc lại khi đã có bản lưu; nhịp gửi Google an toàn giữ nguyên.",
+    ],
     "1.6.8.7": [
         "Sửa tay trong trình sửa không còn bị mất hay thoái lui khi xuất lại; đoạn đã sửa hết vàng thật trong file xuất.",
         "Lưu hoặc bấm trang trong trình sửa không còn xoá trạng thái tối/phông/song ngữ; điều hướng Alt+mũi tên chạy tiếp bình thường.",

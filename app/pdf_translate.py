@@ -3303,11 +3303,14 @@ def _translate_one(translator, text, src, dst, glossary, specialty, report=None,
                     _seg_ctx.__enter__()
                 try:
                     translator.last_user_edit = False
+                    translator.last_no_translate = False
                     if hasattr(translator, "translate_paragraph"):
                         out = translator.translate_paragraph(text, src, dst, glossary, specialty)
                     else:
                         out = translator.translate_text(text, src, dst, glossary, specialty)
-                    _ue = bool(getattr(translator, "last_user_edit", False))
+                    _ue = bool(getattr(translator, "last_user_edit", False)
+                               or getattr(translator,
+                                          "last_no_translate", False))
                 finally:
                     if _seg_ctx is not None:
                         _seg_ctx.__exit__(None, None, None)
@@ -12973,7 +12976,8 @@ def _redraw_pdf_pictures(page, translator, opts, report, pno, state):
             out = _translate_one(
                 translator, t, src, dst, gl, sp, report,
                 f"Trang {pno + 1}: {seg}")
-            _ue = bool(getattr(translator, "last_user_edit", False))
+            _ue = bool(getattr(translator, "last_user_edit", False)
+                       or getattr(translator, "last_no_translate", False))
             capture.append({
                 "page": pno + 1, "seg_id": seg, "bbox": None,
                 "orig": str(t or ""), "trans": str(out or ""),
@@ -13029,7 +13033,7 @@ def _redraw_pdf_pictures(page, translator, opts, report, pno, state):
             _src_doc = state.get("_src_doc")
             _range_sel = state.get("_range_sel")
             _look = 0
-            while (_src_doc is not None and _chars < 3700 and _look < 8
+            while (_src_doc is not None and _chars < 4400 and _look < 8  # 1.6.8.8
                    and pno + 1 + _look < len(_src_doc)):
                 _np = pno + 1 + _look
                 _look += 1
@@ -15065,6 +15069,11 @@ def _translate_pdf_layout_inner(
     _pbc_put_on = not report.get("_ws_on") \
         and os.environ.get("SACHDICH_NO_PAGE_CACHE") != "1"
     _pbc_get_on = _pbc_put_on and bool(opts.get("_cache_only"))
+    try:
+        from . import page_build_cache as _pbc_sig_mod
+        _tm_sig_now = _pbc_sig_mod.tm_sig(translator)
+    except Exception:  # noqa: BLE001
+        _tm_sig_now = None
 
     def _pbc_delta_valid(_delta, _pno):
         try:
@@ -15116,7 +15125,9 @@ def _translate_pdf_layout_inner(
                     return False  # ban sua da xoa/hoan tac
                 elif str(_rec.get("status") or "") in (
                         "kept", "kept_not_fit", "restored_original",
-                        "preserved_page"):
+                        "preserved_page") and not (
+                        _tm_sig_now is not None
+                        and _delta.get("_tm_sig") == _tm_sig_now):
                     # Doan giu goc luc dung trang: nay da co ban dich
                     # luu thi dung lai de khong giu tieng Anh mai.
                     _co = getattr(translator, "cache_only", None)
@@ -15202,6 +15213,11 @@ def _translate_pdf_layout_inner(
                         _pbc.apply_delta(report, _delta)
                         report["pages_reused"] = int(
                             report.get("pages_reused") or 0) + 1
+                        try:
+                            from . import stage_timing as _st_av
+                            _st_av.add("cache_avoided", 0, calls=1)
+                        except Exception:
+                            pass
                         if progress:
                             progress(pno + 1, len(doc))
                         continue
@@ -15221,6 +15237,7 @@ def _translate_pdf_layout_inner(
             _m3.close()
             if pno in _m3_pages:
                 _m3.enter_context(_m3_scope())
+        _build_t0 = time.monotonic()
         src_page = doc[pno]
         # Copy trang goc thanh trang that (khong phai XObject) de redaction
         # va chen chu hoat dong duoc.
@@ -15433,7 +15450,9 @@ def _translate_pdf_layout_inner(
             try:
                 if isinstance(_pic_state, dict):
                     _pic_state["_progress"] = (progress, pno, len(doc)) if progress else None
-                _redraw_pdf_pictures(out[pno], translator, opts, report, pno, _pic_state)
+                from . import stage_timing as _st_pic
+                with _st_pic.stage("picture"):
+                    _redraw_pdf_pictures(out[pno], translator, opts, report, pno, _pic_state)
             except Exception as _e_px:  # noqa: BLE001
                 if type(_e_px).__name__ in ("LayoutExportCancelled", "LensWaitStopped"):
                     raise  # 1.6.8.3 N4a/K1: Dung / huy tu cb tien do hoac khi cho Lens -> noi len (khong nuot)
@@ -15525,7 +15544,8 @@ def _translate_pdf_layout_inner(
                         _bytes = _one.tobytes(garbage=1, deflate=False)
                     finally:
                         _one.close()
-                    _pbc2.put(_pbc_key, _bytes, _delta2, _fp2(out[pno]))
+                    _pbc2.put(_pbc_key, _bytes, _delta2, _fp2(out[pno]),
+                              state_sig=_tm_sig_now)
             except Exception as _e_pbc2:  # noqa: BLE001
                 _silent(report, "page_build_cache_put", _e_pbc2, pno)
         # MEM (G11) + 1.6.8.7: spill sau SPILL_EVERY trang DUNG THAT
@@ -15538,6 +15558,11 @@ def _translate_pdf_layout_inner(
             _built_since_spill = 0
         if _needs_ocr:  # MEM2 (G11): trang scan -> nha anh da giai ma trong store MuPDF
             _release_native_caches()
+        try:
+            from . import stage_timing as _st_b
+            _st_b.add("build", time.monotonic() - _build_t0)
+        except Exception:
+            pass
         if progress:
             progress(pno + 1, len(doc))
     try:  # G-8: tom tat co chu (nho nhat / trung vi ban dich so voi trung vi ban goc, so dong thu duoi 50%)

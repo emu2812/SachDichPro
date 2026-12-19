@@ -181,8 +181,8 @@ check("G2 ky tu trung binh/luot dat muc lo day (>2500)",
 print(f"G2 so do: cu {req_old} luot (max {bytes_old} byte) -> "
       f"moi-trang {req_page_new} luot -> moi-xuyen-trang {req_new} luot, "
       f"trung binh {avg} ky tu/luot, max {bytes_new} byte")
-check("G2 tran mac dinh trong code la 4500 byte / 160 doan",
-      GoogleBatcher.BATCH_QUERY_BYTES == 4500 and GoogleBatcher.BATCH_SEGMENTS == 160)
+check("G2 tran mac dinh trong code la 4800 byte / 160 doan (1.6.8.8)",
+      GoogleBatcher.BATCH_QUERY_BYTES == 4800 and GoogleBatcher.BATCH_SEGMENTS == 160)
 
 # Lech dong van bi chia doi + anh xa dung (lo day khong nuot loi)
 segs_bad = [f"Sentence {i} has dose {i * 7} mg." for i in range(40)]

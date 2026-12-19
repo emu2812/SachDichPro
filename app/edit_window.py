@@ -15,10 +15,15 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from . import edit_preview as EP
+from . import edit_review as ER
 from . import user_edits as UE
 
 FILTERS = [
     ("yellow", "Chỗ vàng"),
+    ("real_yellow", "Vàng thân bài (soát thật)"),
+    ("label_yellow", "Vàng nhãn ngắn"),
+    ("missing_sentence", "Nghi thiếu câu"),
+    ("no_translate", "Không cần dịch"),
     ("focus", "Tập trung (vàng + kề)"),
     ("kept_original", "Giữ nguyên gốc"),
     ("near_match", "Gần khớp"),
@@ -43,6 +48,17 @@ def segment_matches(seg, filt, query="", page_from=None, page_to=None):
     st = seg.get("status") or ""
     if filt == "yellow" and st not in YELLOW_STATUSES:
         return False
+    if filt == "real_yellow" and not (
+            st in YELLOW_STATUSES and not ER.is_label_segment(seg)):
+        return False
+    if filt == "label_yellow" and not (
+            st in YELLOW_STATUSES and ER.is_label_segment(seg)):
+        return False
+    if filt == "missing_sentence" and "missing_sentence" not in \
+            (seg.get("flags") or []):
+        return False
+    if filt == "no_translate" and st != "no_translate":
+        return False
     if filt == "picture_text" and seg.get("role") != "picture_text" \
             and st != "picture_text":
         return False
@@ -55,7 +71,9 @@ def segment_matches(seg, filt, query="", page_from=None, page_to=None):
     if filt == "bookmarked" and not seg.get("bookmarked"):
         return False
     if filt not in ("all", "yellow", "focus", "picture_text", "edited",
-                    "unreviewed", "labels", "bookmarked") and st != filt:
+                    "unreviewed", "labels", "bookmarked", "real_yellow",
+                    "label_yellow", "missing_sentence",
+                    "no_translate") and st != filt:
         return False
     if query:
         q = query.lower()
@@ -94,7 +112,9 @@ def group_label_rows(segments):
 
 
 class EditWindow(tk.Toplevel):
-    def __init__(self, app, src_path, prev_out=None, initial_filter="yellow"):
+    def __init__(self, app, src_path, prev_out=None,
+                 initial_filter="yellow", partial_pages=None,
+                 initial_page=None, initial_seg_key=None):
         super().__init__(app)
         self.app = app
         self.src_path = src_path
@@ -103,6 +123,13 @@ class EditWindow(tk.Toplevel):
         self.book_id = app.translator.set_book_context(src_path)
         self.segments = []
         self.shown = []
+        # P1: sua phan da dich khi dang dich/tam dung/bi chan.
+        self.partial_pages = sorted({int(p) for p in
+                                     (partial_pages or []) if int(p) >= 1}) \
+            or None
+        self.initial_page = initial_page
+        self.initial_seg_key = initial_seg_key
+        self._catalog_loading = True
         self.current = None
         self._dirty = False
         self._ui_queue = queue.Queue()
@@ -156,7 +183,22 @@ class EditWindow(tk.Toplevel):
         self.bind("<Alt-Down>", lambda _e: self.step_shown(1))
         self.bind("<Alt-Up>", lambda _e: self.step_shown(-1))
         self.bind("<F1>", lambda _e: self.show_help())
+        # C1 soát mot tay: Alt+J/K vang tiep/truoc, Alt+L da soát +
+        # tiep, Alt+; luu + tiep, Alt+' hoan tac. Phim don j/k/l khi
+        # khong dang go trong o chu (tranh nuot chu tieng Viet).
+        self.bind("<Alt-j>", lambda _e: self.next_yellow())
+        self.bind("<Alt-k>", lambda _e: self.prev_yellow())
+        self.bind("<Alt-l>", lambda _e: self.reviewed_and_next())
+        self.bind("<Alt-semicolon>", lambda _e: self.save_and_next())
+        self.bind("<Alt-apostrophe>", lambda _e: self.undo_current())
+        self.bind("<KeyPress-j>", self._one_hand_key)
+        self.bind("<KeyPress-k>", self._one_hand_key)
+        self.bind("<KeyPress-l>", self._one_hand_key)
         self.protocol("WM_DELETE_WINDOW", self._close)
+        # B4: trang xem truoc dau tien hien ngay, danh muc dung o nen.
+        if self._preview_pdf:
+            self.after(10, lambda: self.preview_goto(
+                int(self.initial_page or 1)))
         self.after(50, self.load_catalog)
         self.after(80, self._poll_ui)
 
@@ -202,9 +244,28 @@ class EditWindow(tk.Toplevel):
         self.count_lbl = ttk.Label(top, text="")
         self.count_lbl.pack(side="right")
 
+        # (1) Thanh trang thai tung trang: xanh da dich, vang con
+        # vang, xam chua dich; bam o trang nao nhay/mo sua trang do.
+        strip_row = ttk.Frame(self)
+        strip_row.pack(fill="x", padx=8, pady=(0, 2))
+        ttk.Label(strip_row, text="Trang:").pack(side="left", padx=(0, 4))
+        self.page_strip = tk.Canvas(strip_row, height=16,
+                                    highlightthickness=0)
+        strip_sb = ttk.Scrollbar(strip_row, orient="horizontal",
+                                 command=self.page_strip.xview)
+        self.page_strip.configure(xscrollcommand=strip_sb.set)
+        self.page_strip.pack(side="left", fill="x", expand=True)
+        strip_sb.pack(side="right", fill="y")
+        self.page_strip.bind("<Button-1>", self._page_strip_click)
+        self._strip_cell = 6
+        self._strip_pages = []
+        self.strip_lbl = ttk.Label(strip_row, text="")
+        self.strip_lbl.pack(side="right", padx=(6, 0))
+
         body = ttk.PanedWindow(self, orient="horizontal")
         self._body = body
         body.pack(fill="both", expand=True, padx=8, pady=4)
+        self._body_frame = body
         left = ttk.Frame(body)
         self.tree = ttk.Treeview(
             left, columns=("page", "status", "text"), show="headings",
@@ -212,9 +273,10 @@ class EditWindow(tk.Toplevel):
         self.tree.heading("page", text="Trang")
         self.tree.heading("status", text="Trạng thái")
         self.tree.heading("text", text="Đoạn")
-        self.tree.column("page", width=52, stretch=False)
-        self.tree.column("status", width=110, stretch=False)
-        self.tree.column("text", width=260)
+        # A4: cot Trang 52px o 125% cat thanh "Tran"; rong hon + min.
+        self.tree.column("page", width=68, minwidth=68, stretch=False)
+        self.tree.column("status", width=124, minwidth=110, stretch=False)
+        self.tree.column("text", width=260, minwidth=160)
         sb = ttk.Scrollbar(left, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side="left", fill="both", expand=True)
@@ -300,12 +362,12 @@ class EditWindow(tk.Toplevel):
                                   justify="left")
         self.crop_lbl.pack(fill="x", pady=(0, 4))
         ttk.Label(right, text="Bản gốc:").pack(anchor="w")
-        self.orig_text = tk.Text(right, height=8, width=44, wrap="word",
+        self.orig_text = tk.Text(right, height=6, width=44, wrap="word",
                                  state="disabled")
         self.orig_text.pack(fill="both", expand=True)
         ttk.Label(right, text="Bản dịch (sửa tại đây):").pack(
             anchor="w", pady=(6, 0))
-        self.trans_text = tk.Text(right, height=9, width=44, wrap="word", undo=True)
+        self.trans_text = tk.Text(right, height=7, width=44, wrap="word", undo=True)
         self.trans_text.pack(fill="both", expand=True)
         self.trans_text.bind("<<Modified>>", self._on_modified)
         self.note_lbl = ttk.Label(right, text="", wraplength=440,
@@ -358,22 +420,32 @@ class EditWindow(tk.Toplevel):
                   add="+")
         btns = ttk.Frame(self)
         btns.pack(side="bottom", fill="x", padx=8, pady=(4, 4))
-        self.btn_save = ttk.Button(btns, text="Lưu sửa (Ctrl+S)",
+        # A4: 2 hang nut hanh dong - 1 hang tran mep o 1280/125%.
+        _brow1 = ttk.Frame(btns)
+        _brow1.pack(fill="x")
+        _brow2 = ttk.Frame(btns)
+        _brow2.pack(fill="x", pady=(3, 0))
+        self.btn_save = ttk.Button(_brow1, text="Lưu sửa (Ctrl+S)",
                                    command=self.save_current)
         self.btn_save.pack(side="left")
-        ttk.Button(btns, text="Hoàn tác sửa",
+        ttk.Button(_brow1, text="Hoàn tác sửa",
                    command=self.undo_current).pack(side="left", padx=(6, 0))
-        ttk.Button(btns, text="Đánh dấu đã soát",
-                   command=self.mark_reviewed).pack(side="left", padx=(6, 0))
-        ttk.Button(btns, text="Chỗ vàng tiếp (F3)",
+        ttk.Button(_brow1, text="Đã soát, tiếp (Alt+L)",
+                   command=self.reviewed_and_next).pack(
+                       side="left", padx=(6, 0))
+        ttk.Button(_brow1, text="Chỗ vàng tiếp (F3)",
                    command=self.next_yellow).pack(side="left", padx=(6, 0))
-        ttk.Button(btns, text="Thêm vào từ điển cuốn",
-                   command=self.add_glossary).pack(side="left", padx=(6, 0))
-        ttk.Button(btns, text="Lịch sử sửa",
+        ttk.Button(_brow2, text="Thêm vào từ điển cuốn",
+                   command=self.add_glossary).pack(side="left")
+        ttk.Button(_brow2, text="Lịch sử sửa",
                    command=self.show_history).pack(side="left", padx=(6, 0))
-        ttk.Button(btns, text="Sửa chưa gắn được",
-                   command=self.show_unattached).pack(side="left", padx=(6, 0))
-        self.btn_export = ttk.Button(btns, text="Xuất lại bản đã sửa",
+        ttk.Button(_brow2, text="Sửa chưa gắn được",
+                   command=self.show_unattached).pack(side="left",
+                                                     padx=(6, 0))
+        ttk.Button(_brow2, text="Không cần dịch",
+                   command=self.toggle_no_translate).pack(
+                       side="left", padx=(6, 0))
+        self.btn_export = ttk.Button(_brow2, text="Xuất lại bản đã sửa",
                                      command=self.reexport)
         self.btn_export.pack(side="right")
         tools = ttk.Frame(self)
@@ -393,16 +465,31 @@ class EditWindow(tk.Toplevel):
                 ("Chế độ tối", self.toggle_dark),
                 ("A−", lambda: self.font_scale(0.9)),
                 ("A+", lambda: self.font_scale(1.1)),
-                ("Trợ giúp (F1)", self.show_help))
+                ("Trợ giúp (F1)", self.show_help),
+                ("Trang soát trước", self.review_first_dialog),
+                ("Soát chương", self.chapters_dialog),
+                ("Nhãn giống", self.label_groups_dialog),
+                ("Gộp đoạn sau", self.merge_with_next),
+                ("Tách đoạn", self.split_dialog),
+                ("Đảo khối sau", self.reorder_with_next),
+                ("Hoàn tác gộp/tách", self.undo_segment_op))
         # 1.6.8.7: 14 nut cong cu chia 2 hang - ban cu 1 hang tran mep
         # phai o cua so 1520/1536/1280 (nut Tro giup/A+ bi cut, 125%).
-        _half = (len(_tool_defs) + 1) // 2
-        for _row_defs in (_tool_defs[:_half], _tool_defs[_half:]):
+        _per = 7
+        for _i in range(0, len(_tool_defs), _per):
+            _row_defs = _tool_defs[_i:_i + _per]
             _trow = ttk.Frame(tools)
             _trow.pack(fill="x", pady=(0, 2))
             for label, cmd in _row_defs:
                 ttk.Button(_trow, text=label, command=cmd).pack(
                     side="left", padx=(0, 4))
+        # Cua so thap: hang nut duoi duoc cap truoc, than giua co lai
+        # (khong de nut cong cu bi day ra ngoai day cua so).
+        try:
+            self._body_frame.pack_forget()
+            self._body_frame.pack(fill="both", expand=True, padx=8, pady=4)
+        except Exception:
+            pass
 
     def set_status(self, text):
         self.status_lbl.configure(text=text)
@@ -471,10 +558,44 @@ class EditWindow(tk.Toplevel):
                                 self.set_status(
                                     f"Đang dựng danh mục trang {d}/{t} "
                                     "(cache-only, 0 lượt Google/Lens)…"))
-                        UE.catalog_from_pdf(
-                            self.store, self.book_id, self.src_path,
-                            self.app.translator, opts, progress=_prog,
-                            prev_out=self.prev_out)
+                        if self.partial_pages:
+                            # P1: chi trang da dich xong cua phan xuat.
+                            UE.catalog_from_pdf(
+                                self.store, self.book_id, self.src_path,
+                                self.app.translator, opts, progress=_prog,
+                                prev_out=self.prev_out,
+                                pages=self.partial_pages)
+                        else:
+                            # B4: 24 trang dau truoc de sua duoc ngay,
+                            # phan con lai dung tiep o nen theo cum.
+                            import fitz as _fitz
+                            with _fitz.open(self.src_path) as _d:
+                                _total = len(_d)
+                            _first = list(range(1, min(24, _total) + 1))
+                            UE.catalog_from_pdf(
+                                self.store, self.book_id, self.src_path,
+                                self.app.translator, opts,
+                                prev_out=self.prev_out, pages=_first)
+                            self._ui_queue.put(lambda: self._catalog_done(
+                                self.store.list_segments(self.book_id),
+                                partial_catalog=_total > 24))
+                            for _a in range(25, _total + 1, 40):
+                                UE.catalog_from_pdf(
+                                    self.store, self.book_id,
+                                    self.src_path, self.app.translator,
+                                    opts, progress=_prog,
+                                    prev_out=self.prev_out,
+                                    pages=list(range(
+                                        _a, min(_total, _a + 39) + 1)))
+                                self._ui_queue.put(
+                                    lambda: self._catalog_done(
+                                        self.store.list_segments(
+                                            self.book_id),
+                                        partial_catalog=True))
+                            segs = self.store.list_segments(self.book_id)
+                            self._ui_queue.put(
+                                lambda: self._catalog_done(segs))
+                            return
                     elif ext in (".docx", ".xlsx", ".pptx"):
                         UE.catalog_from_office(
                             self.store, self.book_id, self.src_path,
@@ -487,6 +608,19 @@ class EditWindow(tk.Toplevel):
                             self.store, self.book_id, self.src_path,
                             self.app.translator, opts)
                     segs = self.store.list_segments(self.book_id)
+                # A3: doi chieu chu thich vang file xuat, khong de
+                # trang nao bao thieu vang trong danh muc.
+                if self.prev_out and str(self.prev_out).lower() \
+                        .endswith(".pdf"):
+                    try:
+                        self.store.reconcile_annotations(
+                            self.book_id, self.prev_out)
+                        segs = self.store.list_segments(self.book_id)
+                    except Exception:
+                        pass
+                if self.partial_pages:
+                    _done = set(self.partial_pages)
+                    segs = [x for x in segs if int(x["page"]) in _done]
                 self._ui_queue.put(lambda: self._catalog_done(segs))
             except Exception as e:  # noqa: BLE001
                 self._ui_queue.put(lambda e=e: self.set_status(
@@ -494,14 +628,31 @@ class EditWindow(tk.Toplevel):
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _catalog_done(self, segs):
-        self.segments = segs
-        stats = UE.reviewed_stats(segs)
+    def _catalog_done(self, segs, partial_catalog=False):
+        # B4: cum nen sau khong duoc rut ngan danh muc dang hien.
+        if len(segs) >= len(self.segments) or not self.segments:
+            self.segments = segs
+        self._catalog_loading = partial_catalog
+        stats = UE.reviewed_stats(self.segments)
+        _partial_note = ""
+        if self.partial_pages:
+            _partial_note = (
+                f" Đang sửa phần đã dịch (trang "
+                f"{self.partial_pages[0]}–{self.partial_pages[-1]}); "
+                "bản sửa lưu vào cuốn, dịch tiếp không mất và đoạn đã "
+                "sửa không gửi Google.")
         self.set_status(
-            f"Danh mục {stats['total']} đoạn · {stats['yellow']} chỗ vàng · "
+            f"Danh mục {stats['total']} đoạn · "
+            f"{stats['real_yellow']} vàng thân bài · "
+            f"{stats['label_yellow']} vàng nhãn ngắn · "
+            f"{stats['no_translate']} không cần dịch · "
             f"đã soát {stats['reviewed']}/{stats['total']} "
-            f"({stats['percent']}%). Sửa xong lưu là hết vàng; "
-            "xuất lại không gọi Google/Lens.")
+            f"({stats['percent']}%)."
+            + (" Đang dựng tiếp phần còn lại ở nền…" if partial_catalog
+               else " Sửa xong lưu là hết vàng; xuất lại không gọi "
+                    "Google/Lens.")
+            + _partial_note)
+        self._draw_page_strip()
         # Nho vi tri doc/sua + bo loc + che do toi/co chu lan truoc
         state = self.store.editor_state(self.book_id, "position", {}) or {}
         if state.get("filter"):
@@ -514,7 +665,10 @@ class EditWindow(tk.Toplevel):
         if scale and abs(float(scale) - 1.0) > 0.01:
             self._font_scale = float(scale)
             self._apply_font_scale()
-        self.refresh_list(keep_key=state.get("seg_key"))
+        self.refresh_list(keep_key=self.initial_seg_key
+                          or state.get("seg_key"))
+        if self.initial_page and not self.current:
+            self.goto_page(int(self.initial_page))
         if self._preview_pdf:
             page = int(self.current["page"]) if self.current else \
                 int(state.get("page") or 1)
@@ -569,7 +723,8 @@ class EditWindow(tk.Toplevel):
         status_vi = {"yellow": "Vàng", "kept_original": "Giữ gốc",
                      "near_match": "Gần khớp", "not_fit": "Không vừa",
                      "number_mismatch": "Lệch số", "edited": "Đã sửa",
-                     "translated": "Đã dịch", "picture_text": "Chữ hình"}
+                     "translated": "Đã dịch", "picture_text": "Chữ hình",
+                     "no_translate": "Không cần dịch"}
         for i, (seg, count) in enumerate(self._display_rows):
             preview = " ".join((seg["orig"] or "").split())[:90]
             if count > 1:
@@ -583,7 +738,10 @@ class EditWindow(tk.Toplevel):
                                      preview))
         stats = UE.reviewed_stats(self.segments)
         self.count_lbl.configure(
-            text=f"{len(self.shown)} đoạn · đã soát {stats['percent']}%")
+            text=f"{len(self.shown)} đoạn · vàng thân bài "
+                 f"{stats['real_yellow']} · nhãn {stats['label_yellow']} "
+                 f"· đã soát {stats['percent']}%")
+        self._draw_page_strip()
         if self._display_rows:
             idx = 0
             if keep_key:
@@ -990,6 +1148,11 @@ class EditWindow(tk.Toplevel):
         return "break"
 
     def _save_segment(self, seg, edited, scope, add_glossary=False):
+        if self.store.page_locked(self.book_id, seg.get("page")):
+            self.set_status(
+                "Chương chứa trang này đã khoá soát xong — mở khoá ở "
+                "“Soát chương” trước khi sửa tiếp.")
+            return None
         n_same = sum(1 for s in self.segments if s["orig"] == seg["orig"])
         opts = self.app._current_options()
         edit_id = self.store.save_edit(
@@ -1736,6 +1899,355 @@ class EditWindow(tk.Toplevel):
                         rowheight=round(size * 1.9))
         self.set_status(f"Cỡ chữ giao diện trình sửa: {size}pt.")
 
+    # -- thanh trang thai trang / nhay trang -------------------------------
+    def _draw_page_strip(self):
+        if not hasattr(self, "page_strip"):
+            return
+        try:
+            total = self._preview_total or (
+                max((int(s["page"]) for s in self.segments), default=0))
+            rows = ER.page_status(
+                self.segments, total_pages=total or None,
+                done_pages=set(self.partial_pages)
+                if self.partial_pages else None)
+            self._strip_pages = rows
+            cv = self.page_strip
+            cv.delete("all")
+            cell = 6
+            self._strip_cell = cell
+            colors = {"done": "#3d9970", "yellow": "#e8b400",
+                      "todo": "#b9bec6", "empty": "#e3e6ea"}
+            for i, r in enumerate(rows):
+                x0 = i * cell
+                outline = "#d40000" if r["page"] == self._preview_page else ""
+                cv.create_rectangle(
+                    x0, 1, x0 + cell - 1, 15,
+                    fill=colors.get(r["state"], "#b9bec6"),
+                    outline=outline, width=1 if outline else 0)
+            cv.configure(scrollregion=(0, 0, max(1, len(rows) * cell), 16))
+            n_done = sum(1 for r in rows if r["state"] == "done")
+            n_yel = sum(1 for r in rows if r["state"] == "yellow")
+            n_todo = sum(1 for r in rows if r["state"] == "todo")
+            self.strip_lbl.configure(
+                text=f"đã dịch {n_done} · còn vàng {n_yel} · "
+                     f"chưa dịch {n_todo} trang")
+        except tk.TclError:
+            pass
+
+    def _page_strip_click(self, event):
+        x = self.page_strip.canvasx(event.x)
+        idx = int(x // max(1, self._strip_cell))
+        if 0 <= idx < len(self._strip_pages):
+            self.goto_page(self._strip_pages[idx]["page"])
+
+    def goto_page(self, page):
+        """Nhay toi trang: xem truoc dung trang + chon doan vang dau
+        tien cua trang (khong co vang thi doan dau trang)."""
+        page = int(page)
+        segs = [s for s in self.segments if int(s["page"]) == page]
+        target = next((s for s in segs
+                       if s.get("status") in YELLOW_STATUSES),
+                      segs[0] if segs else None)
+        if target is not None:
+            self.filter_var.set("Tất cả đoạn")
+            self.page_from_var.set(str(page))
+            self.page_to_var.set(str(page))
+            self.refresh_list(keep_key=target["seg_key"])
+        if self._preview_pdf:
+            self.preview_goto(page, seg=target)
+        self.set_status(f"Trang {page}" + (
+            f": {sum(1 for s in segs if s.get('status') in YELLOW_STATUSES)}"
+            " chỗ vàng." if segs else ": chưa có đoạn trong danh mục "
+            "(chưa dịch hoặc đang dựng nền)."))
+
+    def goto_segment(self, seg_key):
+        seg = next((s for s in self.segments
+                    if s["seg_key"] == seg_key), None)
+        if seg is None:
+            return False
+        self.filter_var.set("Tất cả đoạn")
+        self.page_from_var.set("")
+        self.page_to_var.set("")
+        self.refresh_list(keep_key=seg_key)
+        if self._preview_pdf:
+            self.preview_goto(int(seg["page"]), seg=seg)
+        return True
+
+    # -- soát mot tay --------------------------------------------------------
+    def _one_hand_key(self, event):
+        focus = self.focus_get()
+        if isinstance(focus, (tk.Text, tk.Entry, ttk.Entry,
+                              ttk.Combobox)):
+            return None  # dang go chu: phim thuoc ve o chu
+        if event.keysym == "j":
+            self.next_yellow()
+        elif event.keysym == "k":
+            self.prev_yellow()
+        elif event.keysym == "l":
+            self.reviewed_and_next()
+        return "break"
+
+    def save_and_next(self):
+        if self.current:
+            self.save_current()
+        self.next_yellow()
+
+    # -- khong can dich ------------------------------------------------------
+    def toggle_no_translate(self):
+        if not self.current:
+            return
+        seg = self.current
+        if seg.get("status") == "no_translate" or \
+                self.store.is_no_translate(self.book_id, seg["orig"]):
+            self.store.unmark_no_translate(self.book_id, seg["orig"])
+            msg = "Đã bỏ đánh dấu không cần dịch — đoạn trở lại bình thường."
+        else:
+            self.store.mark_no_translate(self.book_id, seg["orig"])
+            n = sum(1 for s in self.segments if s["orig"] == seg["orig"])
+            msg = (f"Đã đánh dấu không cần dịch, áp cho {n} chỗ giống "
+                   "hệt toàn sách: giữ nguyên, không tô vàng, không "
+                   "gửi Google.")
+        self._reload_segments()
+        self.set_status(msg)
+        self.refresh_list(keep_key=seg["seg_key"])
+
+    # -- gop / tach / dao khoi ----------------------------------------------
+    def _next_shown_seg(self):
+        if not self.current:
+            return None
+        keys = [r[0]["seg_key"] for r in self._display_rows]
+        if self.current["seg_key"] in keys:
+            i = keys.index(self.current["seg_key"])
+            if i + 1 < len(self._display_rows):
+                return self._display_rows[i + 1][0]
+        page_segs = [s for s in self.segments
+                     if int(s["page"]) == int(self.current["page"])]
+        for i, s in enumerate(page_segs):
+            if s["seg_key"] == self.current["seg_key"] and \
+                    i + 1 < len(page_segs):
+                return page_segs[i + 1]
+        return None
+
+    def merge_with_next(self):
+        nxt = self._next_shown_seg()
+        if not self.current or nxt is None:
+            self.set_status("Không có đoạn sau trên cùng trang để gộp.")
+            return
+        if not messagebox.askyesno(
+                "Gộp đoạn",
+                "Gộp đoạn đang chọn với đoạn ngay sau thành một đoạn?\n"
+                "Bản dịch gộp nối hai bản dịch hiện có; hoàn tác được "
+                "bằng “Hoàn tác gộp/tách”.", parent=self):
+            return
+        try:
+            self.store.merge_segments(
+                self.book_id,
+                [self.current["seg_key"], nxt["seg_key"]])
+        except ValueError as e:
+            self.set_status(str(e))
+            return
+        keep = self.current["seg_key"]
+        self._reload_segments()
+        self.set_status("Đã gộp hai đoạn — xuất lại ra đúng bản gộp, "
+                        "không gửi Google.")
+        self.refresh_list(keep_key=keep)
+
+    def split_dialog(self):
+        if not self.current:
+            return
+        seg = self.current
+        win = tk.Toplevel(self)
+        win.title(f"Tách đoạn — trang {seg['page']}")
+        win.transient(self)
+        win.geometry("640x560")
+        ttk.Label(win, wraplength=610, justify="left",
+                  text="Chia bản gốc và bản dịch thành 2 phần. Xuất "
+                       "lại đặt hai phần vào đúng khung đoạn; hoàn "
+                       "tác được.").pack(fill="x", padx=10, pady=(10, 4))
+        boxes = []
+        orig_words = seg["orig"].split()
+        trans_words = str(seg["trans"] or "").split()
+        for label, words in (("Phần 1", orig_words), ("Phần 2", orig_words)):
+            ttk.Label(win, text=f"Bản gốc {label.lower()}:").pack(
+                anchor="w", padx=10)
+            box = tk.Text(win, height=4, wrap="word")
+            half = len(words) // 2
+            box.insert("1.0", " ".join(
+                words[:half] if label == "Phần 1" else words[half:]))
+            box.pack(fill="both", expand=True, padx=10)
+            boxes.append(box)
+        tboxes = []
+        for label in ("Phần 1", "Phần 2"):
+            ttk.Label(win, text=f"Bản dịch {label.lower()}:").pack(
+                anchor="w", padx=10, pady=(6, 0))
+            box = tk.Text(win, height=4, wrap="word")
+            half = len(trans_words) // 2
+            box.insert("1.0", " ".join(
+                trans_words[:half] if label == "Phần 1"
+                else trans_words[half:]))
+            box.pack(fill="both", expand=True, padx=10)
+            tboxes.append(box)
+
+        def do_split():
+            parts = [(boxes[i].get("1.0", "end-1c").strip(),
+                      tboxes[i].get("1.0", "end-1c").strip())
+                     for i in range(2)]
+            try:
+                self.store.split_segment(self.book_id, seg["seg_key"],
+                                         parts)
+            except ValueError as e:
+                self.set_status(str(e))
+                return
+            win.destroy()
+            self._reload_segments()
+            self.set_status("Đã tách đoạn thành 2 phần — xuất lại "
+                            "đúng thứ tự, không gửi Google.")
+            self.refresh_list(keep_key=seg["seg_key"])
+
+        bar = ttk.Frame(win)
+        bar.pack(fill="x", padx=10, pady=10)
+        ttk.Button(bar, text="Tách đoạn", command=do_split).pack(
+            side="left")
+        ttk.Button(bar, text="Huỷ", command=win.destroy).pack(
+            side="left", padx=(6, 0))
+
+    def reorder_with_next(self):
+        nxt = self._next_shown_seg()
+        if not self.current or nxt is None:
+            self.set_status("Không có khối sau trên cùng trang để đảo.")
+            return
+        try:
+            self.store.reorder_segments(
+                self.book_id, self.current["seg_key"], nxt["seg_key"])
+        except ValueError as e:
+            self.set_status(str(e))
+            return
+        keep = self.current["seg_key"]
+        self._reload_segments()
+        self.set_status("Đã đảo thứ tự hai khối — bản dịch đổi chỗ "
+                        "theo, xuất lại đúng thứ tự mới.")
+        self.refresh_list(keep_key=keep)
+
+    def undo_segment_op(self):
+        if self.store.undo_segment_op(self.book_id):
+            self._reload_segments()
+            self.set_status("Đã hoàn tác thao tác gộp/tách/đảo gần nhất.")
+            self.refresh_list()
+        else:
+            self.set_status("Chưa có thao tác gộp/tách/đảo nào để "
+                            "hoàn tác.")
+
+    # -- trang can soát truoc / chuong / nhan --------------------------------
+    def review_first_dialog(self):
+        rows = ER.review_first_pages(
+            self.segments, done_pages=set(self.partial_pages)
+            if self.partial_pages else None)
+        lines = []
+        for r in rows:
+            parts = []
+            if r["real_yellow"]:
+                parts.append(f"{r['real_yellow']} vàng thân bài")
+            if r["english"]:
+                parts.append(f"{r['english']} còn nguyên gốc")
+            if r["num_mismatch"]:
+                parts.append(f"{r['num_mismatch']} lệch số")
+            if r["missing"]:
+                parts.append(f"{r['missing']} nghi thiếu câu")
+            if r["label_yellow"]:
+                parts.append(f"{r['label_yellow']} nhãn vàng")
+            lines.append(f"Trang {r['page']}: " + " · ".join(parts))
+        if not lines:
+            lines = ["Không còn trang nào cần soát trước."]
+
+        def pick(idx):
+            if idx < len(rows):
+                self.goto_page(rows[idx]["page"])
+        self._list_dialog("Trang soát trước (bấm để sửa trang đó)",
+                          lines, on_pick=pick)
+
+    def chapters_dialog(self):
+        total = self._preview_total or max(
+            (int(s["page"]) for s in self.segments), default=1)
+        toc = []
+        try:
+            import fitz
+            with fitz.open(self.src_path) as doc:
+                toc = doc.get_toc()
+                total = len(doc)
+        except Exception:
+            pass
+        chapters = ER.chapters_from_toc(toc, total)
+        locks = self.store.chapter_locks(self.book_id)
+        stats = ER.chapter_stats(self.segments, chapters,
+                                 locked={k: True for k in locks})
+        win = tk.Toplevel(self)
+        win.title("Soát chương")
+        win.transient(self)
+        win.geometry("820x480")
+        lb = tk.Listbox(win, width=110, height=20)
+        lb.pack(fill="both", expand=True, padx=8, pady=8)
+        for c in stats:
+            lb.insert("end",
+                      f"{'🔒 ' if c['locked'] else ''}{c['title']} — "
+                      f"trang {c['page_from']}–{c['page_to']} · "
+                      f"đã soát {c['reviewed']}/{c['total']} "
+                      f"({c['percent']}%) · còn {c['yellow']} vàng"
+                      + (" · đã soát xong" if c["finished"] else ""))
+
+        def pick(_e=None):
+            sel = lb.curselection()
+            if not sel:
+                return
+            c = stats[sel[0]]
+            self.page_from_var.set(str(c["page_from"]))
+            self.page_to_var.set(str(c["page_to"]))
+            self.filter_var.set("Chỗ vàng")
+            self.refresh_list()
+            self.goto_page(c["page_from"])
+            win.destroy()
+
+        def toggle_lock():
+            sel = lb.curselection()
+            if not sel:
+                return
+            c = stats[sel[0]]
+            self.store.set_chapter_lock(
+                self.book_id, c["title"], c["page_from"], c["page_to"],
+                locked=not c["locked"])
+            self.set_status(
+                ("Đã mở khoá chương " if c["locked"] else
+                 "Đã khoá chương soát xong ") + c["title"]
+                + (" — sửa lại được." if c["locked"] else
+                   " — bản sửa trong chương được bảo vệ, không sửa "
+                   "nhầm được."))
+            win.destroy()
+            self.chapters_dialog()
+
+        lb.bind("<Double-Button-1>", pick)
+        bar = ttk.Frame(win)
+        bar.pack(fill="x", padx=8, pady=(0, 8))
+        ttk.Button(bar, text="Soát chương đã chọn",
+                   command=pick).pack(side="left")
+        ttk.Button(bar, text="Khoá / mở khoá chương",
+                   command=toggle_lock).pack(side="left", padx=(6, 0))
+
+    def label_groups_dialog(self):
+        groups = [g for g in ER.label_groups(self.segments)
+                  if g["count"] > 1 or g["yellow"]]
+        lines = [f"{g['orig']} — {g['count']} chỗ (trang "
+                 f"{', '.join(map(str, g['pages'][:8]))}) · "
+                 f"{g['yellow']} vàng · hiện: {g['trans']}"
+                 for g in groups] or ["Không có nhãn ngắn lặp lại."]
+
+        def pick(idx):
+            if idx < len(groups) and groups[idx]["seg_keys"]:
+                self.goto_segment(groups[idx]["seg_keys"][0])
+                self.set_status(
+                    "Sửa nhãn này rồi lưu “Mọi chỗ giống hệt” để áp "
+                    f"cho cả {groups[idx]['count']} chỗ.")
+        self._list_dialog("Nhãn ngắn giống nhau — soát một lần, áp mọi chỗ",
+                          lines, on_pick=pick)
+
     def show_help(self):
         self._list_dialog("Trợ giúp trình sửa bản dịch (tiếng Việt)", [
             "Ctrl+S — lưu sửa đoạn đang chọn (hết vàng ngay).",
@@ -1743,6 +2255,13 @@ class EditWindow(tk.Toplevel):
             "Ctrl+Enter — đánh dấu đã soát rồi sang chỗ vàng tiếp.",
             "Alt+↓ / Alt+↑ — đoạn tiếp / trước trong danh sách.",
             "F1 — trợ giúp này. Esc — huỷ hộp sửa trên trang.",
+            "Soát một tay: Alt+J/K chỗ vàng tiếp/trước, Alt+L đã "
+            "soát rồi tiếp, Alt+; lưu rồi tiếp, Alt+' hoàn tác "
+            "(j/k/l khi không đang gõ chữ).",
+            "Thanh trang trên cùng: xanh đã dịch, vàng còn vàng, "
+            "xám chưa dịch — bấm ô trang để nhảy tới sửa trang đó.",
+            "Không cần dịch: tên riêng/công thức/mã giữ nguyên, "
+            "không vàng, áp mọi chỗ giống hệt, bỏ đánh dấu được.",
             "Bấm vào đoạn trên trang xem trước để sửa ngay tại chỗ "
             "(trang xoay cũng bấm đúng đoạn).",
             "Mọi chỗ giống hệt — sửa một chỗ áp mọi chỗ trùng hệt; "

@@ -92,6 +92,22 @@ def make_key(src_page, pno, opts, translator, state_sig=None):
         return None
 
 
+
+def tm_sig(translator):
+    """Dau noi dung bo nho dich: [so dong, rowid lon nhat, tong do dai
+    ban dich]. Khong doi -> khong co ban dich moi nao tu luc dung trang,
+    doan giu goc (nhan khong vua/nhat quan) dung lai cung ket qua, khong
+    can dung lai trang moi lan xuat (do Roitt p81/p86: 2 trang dung lai
+    mai, ~22 s/lan xuat 16 trang). Loi -> None (kiem tung doan nhu cu)."""
+    try:
+        conn = translator.tm.conn
+        row = conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(rowid),0), "
+            "COALESCE(SUM(LENGTH(trans)),0) FROM tm").fetchone()
+        return [int(row[0]), int(row[1]), int(row[2])]
+    except Exception:  # noqa: BLE001
+        return None
+
 def snapshot(report):
     """Chup bao cao truoc trang (bo khoa tam). Chi sao nong khung
     chua (list/dict/set/Counter): deepcopy toan bo bao cao moi trang
@@ -263,7 +279,7 @@ def get(key):
         return None
 
 
-def put(key, pdf_bytes, delta, fingerprint):
+def put(key, pdf_bytes, delta, fingerprint, state_sig=None):
     if not key or not pdf_bytes or delta is None:
         return False
     try:
@@ -273,6 +289,8 @@ def put(key, pdf_bytes, delta, fingerprint):
             fh.write(pdf_bytes)
         os.replace(os.path.join(d, key + ".pdf.tmp"),
                    os.path.join(d, key + ".pdf"))
+        if state_sig is not None:
+            delta = dict(delta, _tm_sig=state_sig)
         with open(os.path.join(d, key + ".json.tmp"), "w",
                   encoding="utf-8") as fh:
             json.dump({"delta": delta, "fp": fingerprint}, fh,

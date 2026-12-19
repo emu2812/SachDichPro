@@ -137,6 +137,8 @@ REASON_VI = {
     "src_damaged": "Trang PDF gốc hỏng một phần — có thể thiếu chữ",
     "annot": "Chỗ vàng trong file đã xuất (chưa gắn được vào đoạn lớp chữ)",
     "fit_risk": "Bản dịch dài hơn khung nhiều — có thể không vừa khung",
+    "missing_sentence": "Bản dịch ngắn bất thường so với gốc dài — nghi thiếu câu, đối chiếu bản gốc",
+    "no_translate": "Đã đánh dấu không cần dịch (giữ nguyên, không tô vàng)",
 }
 
 # Phien ban danh muc: doi so nay -> danh muc cu bi coi la cu (stale) va
@@ -257,6 +259,16 @@ class EditStore:
             CREATE TABLE IF NOT EXISTS editor_state(
               book_id TEXT, key TEXT, value TEXT, ts REAL,
               PRIMARY KEY(book_id, key));
+            CREATE TABLE IF NOT EXISTS no_translate(
+              book_id TEXT, orig_norm TEXT, orig_text TEXT, ts REAL,
+              PRIMARY KEY(book_id, orig_norm));
+            CREATE TABLE IF NOT EXISTS chapter_locks(
+              book_id TEXT, chapter_key TEXT, title TEXT,
+              page_from INTEGER, page_to INTEGER, locked INTEGER, ts REAL,
+              PRIMARY KEY(book_id, chapter_key));
+            CREATE TABLE IF NOT EXISTS segment_ops(
+              op_id TEXT PRIMARY KEY, book_id TEXT, kind TEXT, page INTEGER,
+              payload TEXT, edit_ids TEXT, active INTEGER DEFAULT 1, ts REAL);
             CREATE TABLE IF NOT EXISTS shared_glossary(
               specialty TEXT, term TEXT, trans TEXT, ts REAL,
               PRIMARY KEY(specialty, term));
@@ -305,6 +317,10 @@ class EditStore:
         """Luu ban sua. scope: occurrence / identical / book.
         Ban cu cung khoa bi tat (active=0) + ghi lich su, khong mat."""
         orig_text = str(orig_text or "")
+        if page is not None and self.page_locked(book_id, page):
+            raise ValueError(
+                "Chương chứa trang này đã khoá soát xong — mở khoá "
+                "chương trước khi sửa tiếp.")
         edit_id = uuid.uuid4().hex
         now = time.time()
         with self._lock:
@@ -342,7 +358,162 @@ class EditStore:
                  "save", json.dumps({"scope": scope, "page": page, "seg_id": seg_id}),
                  now))
             conn.commit()
+        self._mark_dirty_pages(book_id, self._pages_for_edit(
+            book_id, scope, orig_text, page))
         return edit_id
+
+    # -- trang can xuat lai (ke ca sau hoan tac) ---------------------------
+    def _pages_for_edit(self, book_id, scope, orig_text, page):
+        """Trang bi anh huong boi 1 ban sua (occurrence/identical/mau
+        dau trang) theo danh muc hien co."""
+        if scope == "occurrence" and page:
+            return [int(page)]
+        pages = set()
+        if page:
+            pages.add(int(page))
+        norm = norm_text(orig_text)
+        with self._lock:
+            rows = self._ensure().execute(
+                "SELECT page, orig, role FROM job_segments "
+                "WHERE book_id=?", (book_id,)).fetchall()
+        for seg in ({"page": r[0], "orig": r[1], "role": r[2]}
+                    for r in rows):
+            if scope == "header_pattern":
+                if seg.get("role") == "header_footer" and \
+                        hf_pattern_key(seg["orig"]) == \
+                        hf_pattern_key(orig_text):
+                    pages.add(int(seg["page"]))
+            elif seg["orig"] == orig_text or \
+                    norm_text(seg["orig"]) == norm:
+                pages.add(int(seg["page"]))
+        return sorted(pages)
+
+    def dirty_pages(self, book_id):
+        """Trang da sua/hoan tac tu lan xuat cuoi: xuat lai phai dung
+        lai cac trang nay du ban sua da bi hoan tac (A2: truoc day
+        undo lam trang roi khoi edited_pages nen file xuat lai giu
+        nguyen ban sua cu)."""
+        return sorted({int(p) for p in
+                       (self.editor_state(book_id, "dirty_pages", [])
+                        or []) if int(p) >= 1})
+
+    def _mark_dirty_pages(self, book_id, pages):
+        pages = [int(p) for p in (pages or []) if int(p) >= 1]
+        if not pages:
+            return
+        cur = set(self.dirty_pages(book_id)) | set(pages)
+        self.set_editor_state(book_id, "dirty_pages", sorted(cur))
+
+    def clear_dirty_pages(self, book_id, pages=None):
+        if pages is None:
+            self.set_editor_state(book_id, "dirty_pages", [])
+            return
+        drop = {int(p) for p in pages}
+        self.set_editor_state(
+            book_id, "dirty_pages",
+            [p for p in self.dirty_pages(book_id) if p not in drop])
+
+    def reexport_pages(self, book_id):
+        """Trang xuat lai can dung: dang co sua + da hoan tac chua xuat."""
+        return sorted(set(self.edited_pages(book_id))
+                      | set(self.dirty_pages(book_id)))
+
+    # -- khong can dich (ten rieng/cong thuc/ma) ----------------------------
+    def mark_no_translate(self, book_id, orig_text):
+        """Danh dau doan khong can dich: ap moi cho giong het toan
+        sach, khong gui Google, xuat giu nguyen khong vang, dem rieng.
+        Giao dien lane dich: list_no_translate()/is_no_translate()/
+        no_translate_norms() o day + Translator.no_translate_texts()."""
+        orig_text = str(orig_text or "")
+        if not orig_text.strip():
+            return False
+        with self._lock:
+            conn = self._ensure()
+            conn.execute(
+                "INSERT INTO no_translate VALUES (?,?,?,?) "
+                "ON CONFLICT(book_id,orig_norm) DO UPDATE SET "
+                "orig_text=excluded.orig_text, ts=excluded.ts",
+                (book_id, norm_text(orig_text), orig_text, time.time()))
+            conn.commit()
+        self._mark_dirty_pages(
+            book_id, self._pages_for_edit(book_id, "identical",
+                                          orig_text, None))
+        return True
+
+    def unmark_no_translate(self, book_id, orig_text):
+        with self._lock:
+            conn = self._ensure()
+            cur = conn.execute(
+                "DELETE FROM no_translate WHERE book_id=? AND "
+                "(orig_norm=? OR orig_text=?)",
+                (book_id, norm_text(orig_text), str(orig_text or "")))
+            conn.commit()
+            gone = cur.rowcount > 0
+        if gone:
+            self._mark_dirty_pages(
+                book_id, self._pages_for_edit(book_id, "identical",
+                                              orig_text, None))
+        return gone
+
+    def list_no_translate(self, book_id):
+        """Danh sach chu goc khong can dich cua cuon (lane dich loai
+        khoi danh sach gui Google)."""
+        with self._lock:
+            rows = self._ensure().execute(
+                "SELECT orig_text FROM no_translate WHERE book_id=? "
+                "ORDER BY orig_text", (book_id,)).fetchall()
+        return [r[0] for r in rows]
+
+    def no_translate_norms(self, book_id):
+        with self._lock:
+            rows = self._ensure().execute(
+                "SELECT orig_norm FROM no_translate WHERE book_id=?",
+                (book_id,)).fetchall()
+        return {r[0] for r in rows}
+
+    def is_no_translate(self, book_id, orig_text):
+        if not book_id or not str(orig_text or "").strip():
+            return False
+        with self._lock:
+            row = self._ensure().execute(
+                "SELECT 1 FROM no_translate WHERE book_id=? AND "
+                "orig_norm=?", (book_id, norm_text(orig_text))).fetchone()
+        return row is not None
+
+    def no_translate_count(self, segments):
+        return sum(1 for s in segments or []
+                   if s.get("status") == "no_translate")
+
+    # -- khoa chuong da soát xong -------------------------------------------
+    def set_chapter_lock(self, book_id, title, page_from, page_to,
+                         locked=True):
+        key = f"{int(page_from)}-{int(page_to)}"
+        with self._lock:
+            conn = self._ensure()
+            conn.execute(
+                "INSERT INTO chapter_locks VALUES (?,?,?,?,?,?,?) "
+                "ON CONFLICT(book_id,chapter_key) DO UPDATE SET "
+                "title=excluded.title, locked=excluded.locked, "
+                "ts=excluded.ts",
+                (book_id, key, str(title or ""), int(page_from),
+                 int(page_to), 1 if locked else 0, time.time()))
+            conn.commit()
+        return key
+
+    def chapter_locks(self, book_id):
+        with self._lock:
+            rows = self._ensure().execute(
+                "SELECT * FROM chapter_locks WHERE book_id=? AND "
+                "locked=1", (book_id,)).fetchall()
+        return {r["chapter_key"]: dict(r) for r in rows}
+
+    def page_locked(self, book_id, page):
+        try:
+            page = int(page)
+        except (TypeError, ValueError):
+            return False
+        return any(int(r["page_from"]) <= page <= int(r["page_to"])
+                   for r in self.chapter_locks(book_id).values())
 
     def lookup(self, book_id, orig_text, dst="vi", page=None, seg_id=None):
         """Ban sua thang moi thu. Uu tien: occurrence dung cho > identical/book
@@ -466,6 +637,19 @@ class EditStore:
         r["norm_match"] = r["orig_text"] != orig_text
         return r
 
+    def has_edit_for_text(self, book_id, orig_text):
+        """Co ban sua active nao cho dung chu goc nay khong (ke ca
+        occurrence): dung de loai khoi danh sach gui Google khi chua
+        biet trang/doan (prefetch), tranh gui lai doan da sua."""
+        if not book_id or not str(orig_text or "").strip():
+            return False
+        with self._lock:
+            row = self._ensure().execute(
+                "SELECT 1 FROM edits WHERE book_id=? AND active=1 AND "
+                "(orig_text=? OR orig_norm=?) LIMIT 1",
+                (book_id, str(orig_text), norm_text(orig_text))).fetchone()
+        return row is not None
+
     def list_edits(self, book_id, active_only=True):
         q = "SELECT * FROM edits WHERE book_id=?"
         if active_only:
@@ -508,7 +692,13 @@ class EditStore:
                 (edit_id, row["book_id"], row["orig_text"], row["edited_trans"],
                  row["prev_trans"], "delete", "", time.time()))
             conn.commit()
-            return True
+            book_id, scope = row["book_id"], row["scope"]
+            orig_text, page = row["orig_text"], row["page"]
+        # A2: hoan tac/xoa sua van phai dung lai trang khi xuat lai,
+        # ke ca trang khong con ban sua active nao.
+        self._mark_dirty_pages(book_id, self._pages_for_edit(
+            book_id, scope, orig_text, page))
+        return True
 
     def history(self, book_id, orig_text=None, limit=200):
         q = "SELECT * FROM edit_history WHERE book_id=?"
@@ -904,7 +1094,267 @@ class EditStore:
                 best["reason_code"] = ""
                 best["flags"] = []
                 attached.add(e["edit_id"])
+        # Khong can dich: giu nguyen, khong vang, dem rieng (thang ca
+        # co vang cu; ban sua tay van thang neu user da sua).
+        no_tr = self.no_translate_norms(book_id)
+        if no_tr:
+            for d in out:
+                if not d.get("edited") and norm_text(d["orig"]) in no_tr:
+                    d["trans"] = d["orig"]
+                    d["status"] = "no_translate"
+                    d["reason_code"] = "no_translate"
+                    d["flags"] = []
+                    d["no_translate"] = True
+        # Nghi thieu cau (R3-3): chi gan co vang + vao danh sach soát.
+        from .edit_review import missing_sentence as _missing
+        for d in out:
+            if d.get("edited") or d.get("status") == "no_translate":
+                continue
+            if _missing(d["orig"], d["trans"]) and \
+                    "missing_sentence" not in (d.get("flags") or []):
+                d["flags"] = list(d.get("flags") or []) + \
+                    ["missing_sentence"]
+                if d.get("status") == "translated":
+                    d["status"] = "yellow"
+                    d["reason_code"] = "missing_sentence"
+        out = self._apply_segment_ops(book_id, out)
         return out
+
+    # -- gop / tach / doi thu tu khoi --------------------------------------
+    def _segment_ops(self, book_id):
+        with self._lock:
+            rows = self._ensure().execute(
+                "SELECT * FROM segment_ops WHERE book_id=? AND active=1 "
+                "ORDER BY ts", (book_id,)).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["payload"] = json.loads(d["payload"] or "{}")
+            except Exception:
+                d["payload"] = {}
+            try:
+                d["edit_ids"] = json.loads(d["edit_ids"] or "[]")
+            except Exception:
+                d["edit_ids"] = []
+            out.append(d)
+        return out
+
+    def _apply_segment_ops(self, book_id, segments):
+        """Ap thao tac gop/tach/doi thu tu len danh muc hien thi.
+        Ban dich xuat file di qua ban sua occurrence kem theo (xem
+        merge/split/reorder) nen thu tu/noi dung moi ra dung file."""
+        ops = self._segment_ops(book_id)
+        if not ops:
+            return segments
+        segs = list(segments)
+        for op in ops:
+            pay = op["payload"]
+            if op["kind"] == "merge":
+                keys = pay.get("seg_keys") or []
+                members = [x for x in segs if x["seg_key"] in keys]
+                if len(members) < 2:
+                    continue
+                members.sort(key=lambda x: keys.index(x["seg_key"]))
+                head = dict(members[0])
+                head["orig"] = pay.get("orig") or " ".join(
+                    x["orig"] for x in members)
+                head["trans"] = pay.get("trans") or head["trans"]
+                head["status"] = "edited"
+                head["edited"] = True
+                head["flags"] = []
+                head["reason_code"] = ""
+                boxes = [x["bbox"] for x in members if x.get("bbox")]
+                if boxes:
+                    head["bbox"] = [min(b[0] for b in boxes),
+                                    min(b[1] for b in boxes),
+                                    max(b[2] for b in boxes),
+                                    max(b[3] for b in boxes)]
+                head.setdefault("meta", {})["merged_from"] = keys
+                pos = min(segs.index(x) for x in members)
+                segs = [x for x in segs if x["seg_key"] not in keys]
+                segs.insert(pos, head)
+            elif op["kind"] == "split":
+                key = pay.get("seg_key")
+                idx = next((i for i, x in enumerate(segs)
+                            if x["seg_key"] == key), None)
+                if idx is None:
+                    continue
+                base = segs[idx]
+                parts = []
+                for j, part in enumerate(pay.get("parts") or []):
+                    row = dict(base)
+                    row["seg_id"] = f"{base['seg_id']}-part{j + 1}"
+                    row["seg_key"] = f"{base['page']}:{row['seg_id']}"
+                    row["orig"] = part.get("orig") or ""
+                    row["trans"] = part.get("trans") or ""
+                    row["status"] = "edited"
+                    row["edited"] = True
+                    row["flags"] = []
+                    row["reason_code"] = ""
+                    parts.append(row)
+                if parts:
+                    segs = segs[:idx] + parts + segs[idx + 1:]
+            elif op["kind"] == "reorder":
+                ka, kb = pay.get("seg_key_a"), pay.get("seg_key_b")
+                ia = next((i for i, x in enumerate(segs)
+                           if x["seg_key"] == ka), None)
+                ib = next((i for i, x in enumerate(segs)
+                           if x["seg_key"] == kb), None)
+                if ia is not None and ib is not None:
+                    segs[ia], segs[ib] = segs[ib], segs[ia]
+        return segs
+
+    def _save_segment_op(self, book_id, kind, page, payload, edit_ids):
+        op_id = uuid.uuid4().hex
+        with self._lock:
+            conn = self._ensure()
+            conn.execute(
+                "INSERT INTO segment_ops VALUES (?,?,?,?,?,?,1,?)",
+                (op_id, book_id, kind, int(page or 1),
+                 json.dumps(payload, ensure_ascii=False),
+                 json.dumps(edit_ids), time.time()))
+            conn.commit()
+        self._mark_dirty_pages(book_id, [page])
+        return op_id
+
+    def merge_segments(self, book_id, seg_keys, merged_trans=None):
+        """Gop cac doan bi tach sai (cung trang) thanh 1 doan. Ban
+        dich gop luu thanh sua occurrence o doan dau (khung hop),
+        cac doan con lai sua thanh rong de file khong lap chu.
+        Hoan tac bang undo_segment_op."""
+        segs = {x["seg_key"]: x for x in self.list_segments(book_id)}
+        members = [segs[k] for k in seg_keys if k in segs]
+        if len(members) < 2:
+            raise ValueError("Cần chọn ít nhất 2 đoạn để gộp.")
+        if len({int(x["page"]) for x in members}) != 1:
+            raise ValueError("Chỉ gộp được các đoạn trên cùng một trang.")
+        page = int(members[0]["page"])
+        if self.page_locked(book_id, page):
+            raise ValueError("Chương chứa trang này đã khoá soát xong.")
+        orig = " ".join(" ".join(x["orig"].split()) for x in members)
+        trans = merged_trans if merged_trans is not None else " ".join(
+            " ".join(str(x["trans"] or "").split()) for x in members
+            if str(x["trans"] or "").strip())
+        boxes = [x["bbox"] for x in members if x.get("bbox")]
+        bbox = [min(b[0] for b in boxes), min(b[1] for b in boxes),
+                max(b[2] for b in boxes), max(b[3] for b in boxes)] \
+            if boxes else None
+        edit_ids = [self.save_edit(
+            book_id, members[0]["orig"], trans, scope="occurrence",
+            prev_trans=members[0]["trans"], page=page,
+            seg_id=members[0]["seg_id"], role=members[0].get("role") or "",
+            bbox=bbox)]
+        for x in members[1:]:
+            edit_ids.append(self.save_edit(
+                book_id, x["orig"], "", scope="occurrence",
+                prev_trans=x["trans"], page=page, seg_id=x["seg_id"],
+                role=x.get("role") or "", bbox=x.get("bbox")))
+        return self._save_segment_op(
+            book_id, "merge", page,
+            {"seg_keys": list(seg_keys), "orig": orig, "trans": trans},
+            edit_ids)
+
+    def split_segment(self, book_id, seg_key, parts):
+        """Tach 1 doan thanh nhieu phan [(orig, trans), ...]. File
+        xuat nhan ban dich gop cac phan vao dung khung doan goc."""
+        segs = {x["seg_key"]: x for x in self.list_segments(book_id)}
+        seg = segs.get(seg_key)
+        if seg is None or len(parts or []) < 2:
+            raise ValueError("Cần một đoạn và ít nhất 2 phần để tách.")
+        page = int(seg["page"])
+        if self.page_locked(book_id, page):
+            raise ValueError("Chương chứa trang này đã khoá soát xong.")
+        clean = [{"orig": str(o or ""), "trans": str(t or "")}
+                 for o, t in parts]
+        joined = "\n".join(p["trans"] for p in clean if p["trans"])
+        edit_ids = [self.save_edit(
+            book_id, seg["orig"], joined, scope="occurrence",
+            prev_trans=seg["trans"], page=page, seg_id=seg["seg_id"],
+            role=seg.get("role") or "", bbox=seg.get("bbox"))]
+        return self._save_segment_op(
+            book_id, "split", page,
+            {"seg_key": seg_key, "parts": clean}, edit_ids)
+
+    def reorder_segments(self, book_id, seg_key_a, seg_key_b):
+        """Doi thu tu 2 khoi (cot dao): ban dich cua khoi nay dat vao
+        khung khoi kia bang sua occurrence, danh muc doi cho nhau.
+        Khong gui Google; hoan tac bang undo_segment_op."""
+        segs = {x["seg_key"]: x for x in self.list_segments(book_id)}
+        a, b = segs.get(seg_key_a), segs.get(seg_key_b)
+        if a is None or b is None or a is b:
+            raise ValueError("Cần 2 đoạn khác nhau để đổi thứ tự.")
+        if int(a["page"]) != int(b["page"]):
+            raise ValueError("Chỉ đổi thứ tự các khối trên cùng một trang.")
+        page = int(a["page"])
+        if self.page_locked(book_id, page):
+            raise ValueError("Chương chứa trang này đã khoá soát xong.")
+        edit_ids = [
+            self.save_edit(book_id, a["orig"], b["trans"],
+                           scope="occurrence", prev_trans=a["trans"],
+                           page=page, seg_id=a["seg_id"],
+                           role=a.get("role") or "", bbox=a.get("bbox")),
+            self.save_edit(book_id, b["orig"], a["trans"],
+                           scope="occurrence", prev_trans=b["trans"],
+                           page=page, seg_id=b["seg_id"],
+                           role=b.get("role") or "", bbox=b.get("bbox")),
+        ]
+        return self._save_segment_op(
+            book_id, "reorder", page,
+            {"seg_key_a": seg_key_a, "seg_key_b": seg_key_b}, edit_ids)
+
+    def undo_segment_op(self, book_id, op_id=None):
+        """Hoan tac thao tac gop/tach/doi thu tu gan nhat (hoac theo
+        ma): tat thao tac + tat cac ban sua kem theo, trang vao danh
+        sach dung lai khi xuat."""
+        ops = self._segment_ops(book_id)
+        if op_id:
+            ops = [o for o in ops if o["op_id"] == op_id]
+        if not ops:
+            return False
+        op = ops[-1]
+        with self._lock:
+            conn = self._ensure()
+            conn.execute(
+                "UPDATE segment_ops SET active=0 WHERE op_id=?",
+                (op["op_id"],))
+            conn.commit()
+        for edit_id in op["edit_ids"]:
+            self.delete_edit(edit_id)
+        self._mark_dirty_pages(book_id, [op["page"]])
+        return True
+
+    def reconcile_annotations(self, book_id, prev_out):
+        """Doi chieu danh muc dang luu voi chu thich vang file xuat:
+        trang nao bao thieu vang thi bo sung doan du phong ngay.
+        Tra stats (annots/matched/fallback/pages_fixed)."""
+        if not prev_out or not os.path.exists(prev_out):
+            return {"annots": 0, "matched": 0, "fallback": 0,
+                    "pages_fixed": 0}
+        rows = self.list_segments(book_id)
+        # list_segments da ap sua tay/no_translate/ops: chi ghi lai
+        # cac dong du phong moi + co vang bo sung, khong ghi de trang
+        # thai da sua thanh vang.
+        plain = []
+        for r in rows:
+            plain.append({
+                "page": int(r["page"]), "seg_id": r["seg_id"],
+                "role": r.get("role") or "body", "bbox": r.get("bbox"),
+                "orig": r["orig"], "trans": r["trans"],
+                "status": r.get("status") or "translated",
+                "reason_code": r.get("reason_code") or "",
+                "flags": list(r.get("flags") or []),
+                "meta": dict(r.get("meta") or {})})
+        merged, stats = reconcile_annotation_rows(
+            plain, annotation_yellows(prev_out), prev_out)
+        if stats["fallback"] or stats["pages_fixed"]:
+            # Chi upsert dong thay doi/du phong de khong pha danh muc.
+            before = {(r["page"], r["seg_id"]): r for r in plain}
+            changed = [r for r in merged
+                       if before.get((r["page"], r["seg_id"])) != r]
+            if changed:
+                self.upsert_segments(book_id, changed)
+        return stats
 
     def unattached_edits(self, book_id):
         """Ban sua khong con khop doan nao trong danh muc (phan doan doi).
@@ -1084,6 +1534,8 @@ def _cache_only_trans2(translator, text, src, dst, glossary, specialty,
         return text, "kept_original", "kept", ["kept"]
     if user_edit:
         return out, "edited", "", []
+    if getattr(translator, "last_no_translate", False):
+        return text, "no_translate", "no_translate", []
     status = classify_segment(text, out)
     flags = []
     if delta["near_cache_count"] > 0:
@@ -1110,12 +1562,20 @@ def _cache_only_trans2(translator, text, src, dst, glossary, specialty,
     elif out and _lone_flag(translator, text, src, dst) \
             and "lone" not in flags and "term" not in flags:
         flags.append("lone")
+    from .edit_review import missing_sentence as _missing
+    if status == "translated" and _missing(text, out):
+        flags = flags + ["missing_sentence"]
     status = status_for_flags(flags, base=status)
+    if "missing_sentence" in flags and status == "translated":
+        status = "yellow"
     reason = ""
     for f in flags:
         if FLAG_STATUS.get(f) == status or status == "yellow":
             reason = f
             break
+    if status == "yellow" and "missing_sentence" in flags and \
+            reason in ("", "review"):
+        reason = "missing_sentence"
     return out, status, reason, flags
 
 
@@ -1213,6 +1673,104 @@ def annotation_yellows(prev_out, pages=None):
                 except Exception:
                     continue
     return out
+
+
+def reconcile_annotation_rows(rows, annots, prev_out=None):
+    """A3 goc loi: nhieu chu thich vang chong cung 1 doan danh muc bi
+    gop thanh 1 co -> trang bao thieu vang (Roitt trang 2: 34 chu
+    thich, danh muc 2 vang). Moi chu thich phai co 1 doan vang rieng:
+    ghep tham lam theo do chong khung, moi doan chi nhan 1 chu thich;
+    chu thich thua thanh doan du phong rieng (chu lay tu file xuat).
+    Sua tay/khong-can-dich khong bi vang lai. Tra (rows, stats)."""
+    rows = [dict(r) for r in rows or []]
+    by_page = {}
+    for r in rows:
+        by_page.setdefault(int(r["page"]), []).append(r)
+    annot_by_page = {}
+    for a in annots or []:
+        annot_by_page.setdefault(int(a["page"]), []).append(a)
+    prev_doc = None
+    if prev_out and os.path.exists(prev_out):
+        try:
+            import fitz
+            prev_doc = fitz.open(prev_out)
+        except Exception:
+            prev_doc = None
+    stats = {"annots": 0, "matched": 0, "fallback": 0, "pages_fixed": 0}
+    try:
+        for page_no, page_annots in annot_by_page.items():
+            page_rows = by_page.get(page_no, [])
+            used = set()
+            fixed = False
+            for ai, annot in enumerate(page_annots):
+                stats["annots"] += 1
+                best, best_ov = None, 0.0
+                for r in page_rows:
+                    if id(r) in used:
+                        continue
+                    ov = _bbox_overlap(annot["bbox"], r.get("bbox"))
+                    if ov > best_ov:
+                        best, best_ov = r, ov
+                if best is not None and best_ov >= 0.3:
+                    used.add(id(best))
+                    stats["matched"] += 1
+                    if best.get("status") not in ("edited",
+                                                  "no_translate"):
+                        flags = list(best.get("flags") or [])
+                        if annot["why"] not in flags:
+                            flags.append(annot["why"])
+                        best["flags"] = flags
+                        best["status"] = status_for_flags(
+                            flags, base=best.get("status") or "yellow")
+                        if best["status"] == "translated":
+                            best["status"] = "yellow"
+                        if not best.get("reason_code"):
+                            best["reason_code"] = annot["why"]
+                        meta = dict(best.get("meta") or {})
+                        meta["annot_note"] = annot.get("note") or ""
+                        best["meta"] = meta
+                        fixed = True
+                    continue
+                text = annot.get("text") or ""
+                if not text and prev_doc is not None and \
+                        page_no - 1 < len(prev_doc):
+                    try:
+                        import fitz
+                        text = " ".join(prev_doc[page_no - 1].get_textbox(
+                            fitz.Rect(annot["bbox"])).split())
+                    except Exception:
+                        text = ""
+                text = text or "(chỗ vàng trong file đã xuất)"
+                row = {
+                    "page": page_no,
+                    "seg_id": f"p{page_no:04d}-annot{ai:03d}",
+                    "role": "picture_text"
+                    if annot["why"] in ("pic_kept", "pic_doubt",
+                                        "figure") else "body",
+                    "bbox": annot["bbox"], "orig": text, "trans": text,
+                    "status": status_for_flags([annot["why"]],
+                                               base="yellow"),
+                    "reason_code": annot["why"],
+                    "flags": [annot["why"]],
+                    "meta": {"annot_fallback": True,
+                             "annot_note": annot.get("note") or "",
+                             "label": is_short_label(text)}}
+                if row["status"] == "translated":
+                    row["status"] = "yellow"
+                rows.append(row)
+                page_rows.append(row)
+                used.add(id(row))
+                stats["fallback"] += 1
+                fixed = True
+            if fixed:
+                stats["pages_fixed"] += 1
+    finally:
+        if prev_doc is not None:
+            try:
+                prev_doc.close()
+            except Exception:
+                pass
+    return rows, stats
 
 
 def _bbox_overlap(a, b):
@@ -1408,47 +1966,10 @@ def catalog_from_pdf(store, book_id, path, translator=None, opts=None,
                                            cache=pic_cache)
             except Exception:
                 pass  # chu hinh loi khong lam hong danh muc than bai
-            # Chu thich vang file xuat: gan co vao doan chong khung nhat;
-            # khong gan duoc -> doan du phong de trang khong mat vang.
-            for ai, annot in enumerate(annot_by_page.get(page_no, [])):
-                best, best_ov = None, 0.0
-                for r in page_rows:
-                    ov = _bbox_overlap(annot["bbox"], r.get("bbox"))
-                    if ov > best_ov:
-                        best, best_ov = r, ov
-                if best is not None and best_ov >= 0.3:
-                    if best["status"] != "edited" and \
-                            annot["why"] not in best["flags"]:
-                        best["flags"] = best["flags"] + [annot["why"]]
-                        best["status"] = status_for_flags(
-                            best["flags"], base=best["status"])
-                        if not best["reason_code"]:
-                            best["reason_code"] = annot["why"]
-                        best["meta"]["annot_note"] = annot["note"]
-                else:
-                    text = annot["text"]
-                    if not text and prev_doc is not None and \
-                            page_no - 1 < len(prev_doc):
-                        try:
-                            text = " ".join(prev_doc[page_no - 1].get_textbox(
-                                fitz.Rect(annot["bbox"])).split())
-                        except Exception:
-                            text = ""
-                    text = text or "(chỗ vàng trong file đã xuất)"
-                    page_rows.append({
-                        "page": page_no,
-                        "seg_id": f"p{page_no:04d}-annot{ai:03d}",
-                        "role": "picture_text"
-                        if annot["why"] in ("pic_kept", "pic_doubt",
-                                            "figure") else "body",
-                        "bbox": annot["bbox"], "orig": text, "trans": text,
-                        "status": status_for_flags([annot["why"]],
-                                                   base="yellow"),
-                        "reason_code": annot["why"],
-                        "flags": [annot["why"]],
-                        "meta": {"annot_fallback": True,
-                                 "annot_note": annot["note"],
-                                 "label": is_short_label(text)}})
+            # A3: moi chu thich vang = 1 doan vang rieng trong danh
+            # muc (khong gop nhieu chu thich vao 1 doan lam bao thieu).
+            page_rows, _astats = reconcile_annotation_rows(
+                page_rows, annot_by_page.get(page_no, []), prev_out)
             rows += page_rows
             if progress:
                 progress(done_i + 1, len(want))
@@ -1543,6 +2064,13 @@ def persist_write_ledger(store, book_id, report, src_path="", opts=None,
             "status": _status,
             "reason_code": flags[0] if flags else "", "flags": flags,
             "meta": {"write_ledger": True, "label": True}})
+    if rows and prev_out:
+        # A3: so pha ghi cung phai du vang nhu chu thich file xuat.
+        try:
+            rows, _astats = reconcile_annotation_rows(
+                rows, annotation_yellows(prev_out), prev_out)
+        except Exception:
+            pass
     if rows:
         _ledger_pages = sorted({int(r["page"]) for r in rows})
         # 1.6.8.7 MAJOR-2: so pha ghi KHONG duoc lam mo coi ban sua tay.
@@ -1888,8 +2416,31 @@ def _patch_wrap_height(font, text, width, size, lineheight=1.1):
     return lines * size * lineheight
 
 
+def _subset_font_buffer(fontfile, text):
+    """Cat font chi giu glyph ban sua dung (fontTools): nhung ~10-30 KB
+    thay vi font day du ~0,5 MB moi lan va (B3). Loi -> None (nhung
+    font day du nhu cu)."""
+    try:
+        import io
+        from fontTools import subset as _subset
+        from fontTools.ttLib import TTFont
+        font = TTFont(fontfile)
+        opts = _subset.Options()
+        opts.layout_features = ["*"]
+        opts.name_IDs = ["*"]
+        opts.notdef_outline = True
+        sub = _subset.Subsetter(options=opts)
+        sub.populate(text="".join(sorted(set(str(text or "")))))
+        sub.subset(font)
+        buf = io.BytesIO()
+        font.save(buf)
+        return buf.getvalue()
+    except Exception:
+        return None
+
+
 def _patch_edited_pdf(src_path, prev_out, dst_path, translator, opts,
-                      edited):
+                      edited, extra_targets=None):
     """Va tai cho dung doan da sua tren file DA GIAO (1.6.8.7
     MAJOR-2/3/5). Goc loi: dung lai ca trang tu file goc phan doan
     khac danh muc (khoi gop nhieu gach -> tung gach) nen ban sua mat,
@@ -1898,10 +2449,12 @@ def _patch_edited_pdf(src_path, prev_out, dst_path, translator, opts,
     tay chi doi dung 1 doan: xoa chu cu trong khung doan do tren ban
     da giao, bo chu thich vang SachDich chong khung, viet ban sua
     vao dung khung, luu tang dan. Trang/doan khac nguyen ven theo
-    byte, danh muc khong bi so pha ghi ghi de. Khong chac (chu trong
-    hinh, khong khung, trang xoay, ban sua dai khong vua khung o co
-    >=50% co goc, kiem chu sau va that bai) -> tra None, nguoi goi
-    dung lai trang nhu cu. Tra report dict hoac None."""
+    byte, danh muc khong bi so pha ghi ghi de. 1.6.8.8 B1: chu trong
+    hinh (phu nen trang + viet de dung dong), trang xoay (viet theo
+    goc xoay trang) va ban sua dai (mo khung vao khoang trong ke +
+    thu co toi 35%) cung va tai cho. Khong chac (khong khung, dai
+    hon ca khung mo rong o co 35%, kiem chu sau va that bai) -> tra
+    None, nguoi goi dung lai trang nhu cu. Tra report dict hoac None."""
     import fitz
     try:
         store = translator.edit_store()
@@ -1913,12 +2466,17 @@ def _patch_edited_pdf(src_path, prev_out, dst_path, translator, opts,
     edited_set = set(edited)
     targets = [s for s in segs if s.get("edited")
                and int(s.get("page") or 0) in edited_set]
+    # A2: doan vua hoan tac va lai ban dich may cu tai cho (khong dung
+    # lai ca trang/ca cuon): extra_targets la doan danh muc voi trans
+    # = ban dich truoc khi sua.
+    for _t in extra_targets or []:
+        if int(_t.get("page") or 0) in edited_set and _t.get("bbox"):
+            targets.append(dict(_t, edited=True, _restore=True))
     if not targets:
         return None
     if {int(s["page"]) for s in targets} != edited_set:
         return None  # trang co sua nhung khong gan duoc doan -> dung lai
-    if any(s.get("role") == "picture_text" or not s.get("bbox")
-           for s in targets):
+    if any(not s.get("bbox") for s in targets):
         return None
     # Gop trung (identical nhieu dong danh muc cung khung/van sua).
     seen, uniq = set(), []
@@ -1929,10 +2487,25 @@ def _patch_edited_pdf(src_path, prev_out, dst_path, translator, opts,
             seen.add(key)
             uniq.append(s)
     targets = uniq
+    # B3: subset font theo kieu chu + ky tu that cua cac ban sua.
+    _subset_buffers = {}
+    try:
+        _by_style = {}
+        for _s in targets:
+            _by_style.setdefault(_s.get("role") == "picture_text",
+                                 []).append(_s["trans"])
+    except Exception:
+        _by_style = {}
     tmp_dst = dst_path + ".patch.tmp.pdf"
+    _dbg = os.environ.get("SACHDICH_PATCH_DEBUG") == "1"
+    def _log(*a):
+        if _dbg:
+            print("[patch]", *a, flush=True)
     _patch_done = False
     try:
+        _log('copy start')
         shutil.copyfile(prev_out, tmp_dst)
+        _log('copy done')
         doc = fitz.open(tmp_dst)
         try:
             if doc.needs_pass or len(doc) < max(edited):
@@ -1940,13 +2513,20 @@ def _patch_edited_pdf(src_path, prev_out, dst_path, translator, opts,
             dst_lang = str((opts or {}).get("dst_lang") or "vi")
             patched = 0
             removed_annots = 0
+            _fonts_done = set()
+            _derotated = {}
             for seg in targets:
+                _log('seg', seg.get('page'), seg.get('role'))
                 page = doc[int(seg["page"]) - 1]
                 if page.rotation:
-                    return None
+                    # B1 trang xoay: go xoay tam thoi de va theo toa
+                    # do goc nhu trang thuong, xoay lai truoc khi luu.
+                    _derotated[int(seg["page"])] = int(page.rotation)
+                    page.set_rotation(0)
                 rect = fitz.Rect(seg["bbox"])
-                if rect.is_empty or rect.width < 8 or rect.height < 6:
+                if rect.is_empty or rect.width < 4 or rect.height < 4:
                     return None
+                is_pic = seg.get("role") == "picture_text"
                 # Khung chu DA VE trong file giao co the rong hon khung
                 # goc (xuong dong lai): hop voi khoi chu chong khung
                 # danh muc >=30% dien tich nho hon, nhung khong nuot
@@ -1972,6 +2552,8 @@ def _patch_edited_pdf(src_path, prev_out, dst_path, translator, opts,
                         draw_rect |= lb
                         spans.extend(line.get("spans", []))
                 for other in segs:
+                    if is_pic:
+                        break  # dong chu hinh: khung dong la chuan
                     if other is seg or int(other.get("page") or 0) != \
                             int(seg["page"]) or not other.get("bbox") \
                             or other.get("edited"):
@@ -1982,8 +2564,10 @@ def _patch_edited_pdf(src_path, prev_out, dst_path, translator, opts,
                     if center in draw_rect and center not in rect:
                         return None  # hop khung nuot doan ke -> dung lai
                 # Co/font/mau chu da ve trong khung (theo so ky tu).
-                size, serif, bold, italic, color = 10.0, True, False, \
-                    False, (0, 0, 0)
+                size, serif, bold, italic, color = (
+                    max(5.0, min(11.0, rect.height * 0.8)), False,
+                    False, False, (0, 0, 0)) if is_pic else (
+                    10.0, True, False, False, (0, 0, 0))
                 if spans:
                     by_size = {}
                     chars = serif_c = bold_c = italic_c = 0
@@ -2032,26 +2616,58 @@ def _patch_edited_pdf(src_path, prev_out, dst_path, translator, opts,
                     return None
                 if fontname is None:
                     fontname = "hebo" if bold else "helv"
-                # Co chu vua khung: thu nho toi da 50% co goc, dai hon
-                # thi dung lai trang de pha ghi xep lai ca cot.
+                # Co chu vua khung (B1 ban sua dai): thu nho toi 35%
+                # co goc; van chua vua thi mo khung xuong/len vao
+                # khoang trong ke (khong cham tam doan khac, khong
+                # vuot mep trang) roi thu lai. Het cach moi dung lai.
                 try:
                     measure = fitz.Font(fontfile=fontfile) if fontfile \
                         else fitz.Font(fontname="helv")
                 except Exception:
                     measure = fitz.Font(fontname="helv")
+                floor = max(3.5, size * 0.35)
                 use_size = float(size)
-                while use_size > max(4.0, size * 0.5) and \
-                        _patch_wrap_height(
-                            measure, seg["trans"], draw_rect.width,
-                            use_size) > draw_rect.height:
+                while use_size > floor and _patch_wrap_height(
+                        measure, seg["trans"], draw_rect.width,
+                        use_size) > draw_rect.height:
                     use_size -= 0.5
-                if _patch_wrap_height(measure, seg["trans"],
-                                      draw_rect.width,
-                                      use_size) > draw_rect.height + 2:
-                    return None
+                if seg["trans"] and _patch_wrap_height(
+                        measure, seg["trans"], draw_rect.width,
+                        use_size) > draw_rect.height + 2:
+                    need_h = _patch_wrap_height(
+                        measure, seg["trans"], draw_rect.width, use_size)
+                    grow = need_h - draw_rect.height + 2
+                    limit_down = float(page.mediabox.height) - 18
+                    limit_up = 18.0
+                    for other in segs:
+                        if other is seg or int(
+                                other.get("page") or 0) != \
+                                int(seg["page"]) or not other.get("bbox") \
+                                or other.get("edited"):
+                            continue
+                        ob = fitz.Rect(other["bbox"])
+                        if ob.x1 <= draw_rect.x0 or ob.x0 >= draw_rect.x1:
+                            continue
+                        if ob.y0 >= draw_rect.y1:
+                            limit_down = min(limit_down, ob.y0 - 2)
+                        if ob.y1 <= draw_rect.y0:
+                            limit_up = max(limit_up, ob.y1 + 2)
+                    down = min(grow, max(0.0, limit_down - draw_rect.y1))
+                    draw_rect.y1 += down
+                    grow -= down
+                    if grow > 0:
+                        up = min(grow, max(0.0, draw_rect.y0 - limit_up))
+                        draw_rect.y0 -= up
+                        grow -= up
+                    if _patch_wrap_height(
+                            measure, seg["trans"], draw_rect.width,
+                            use_size) > draw_rect.height + 2:
+                        return None
                 # Bo chu thich vang SachDich chong khung doan da sua:
                 # luu sua = het vang trong FILE, khong chi danh muc.
-                for annot in list(page.annots() or []):
+                for annot in list(page.annots() or []) \
+                        if seg.get("edited") and not seg.get("_restore") \
+                        else []:
                     info = annot.info or {}
                     if "SachDich" not in str(info.get("title") or "") + \
                             str(info.get("content") or ""):
@@ -2065,7 +2681,10 @@ def _patch_edited_pdf(src_path, prev_out, dst_path, translator, opts,
                             0.5 * max(1.0, ar.get_area())):
                         page.delete_annot(annot)
                         removed_annots += 1
-                page.add_redact_annot(draw_rect, fill=False)
+                _log('redact', seg.get('page'))
+                page.add_redact_annot(
+                    draw_rect, fill=(1, 1, 1) if is_pic else False)
+                _log('apply_redactions', seg.get('page'))
                 try:
                     page.apply_redactions(
                         images=fitz.PDF_REDACT_IMAGE_NONE,
@@ -2073,15 +2692,51 @@ def _patch_edited_pdf(src_path, prev_out, dst_path, translator, opts,
                         text=fitz.PDF_REDACT_TEXT_REMOVE)
                 except Exception:
                     page.apply_redactions()
-                rc = page.insert_textbox(
-                    draw_rect, seg["trans"], fontsize=use_size,
-                    fontname=fontname, fontfile=fontfile, color=color,
-                    align=0,
-                    lineheight=1.1 if dst_lang.startswith("vi") else None)
-                if rc < 0:
+                _log('premeasure', seg.get('page'), len(str(seg.get('trans') or '')))
+                if not str(seg["trans"] or "").strip():
+                    patched += 1
+                    continue  # gop doan: doan con xoa chu, khong lap
+                if is_pic:
+                    # Nen trang che chu goc trong hinh truoc khi viet.
+                    page.draw_rect(draw_rect, color=(1, 1, 1),
+                                   fill=(1, 1, 1), overlay=True)
+                # B3: insert_font rieng lam MuPDF treo tren trang
+                # that (do Roitt p2/p88) -> giu duong baseline
+                # insert_textbox(fontfile=...) tung doan; phinh file
+                # xu ly bang nen lai dinh ky o duoi.
+                # MuPDF insert_textbox treo voi khung rat hep + chu
+                # dai (do Roitt p88 khung 33pt): khong chac vua thi
+                # dung lai trang, khong va.
+                if _patch_wrap_height(measure, seg["trans"],
+                                      draw_rect.width,
+                                      use_size) > draw_rect.height:
                     return None
+                _log('insert_textbox', seg.get('page'), draw_rect, use_size)
+                if draw_rect.width < 45 and \
+                        len(str(seg["trans"] or "")) > 12:
+                    # Khung hep (nhan nho): viet 1 dong co chu vua
+                    # khung thay insert_textbox (MuPDF treo o day).
+                    _txt = " ".join(str(seg["trans"]).split())
+                    _sz = use_size
+                    _w = measure.text_length(_txt, fontsize=_sz)
+                    if _w > draw_rect.width:
+                        _sz = max(3.0, _sz * draw_rect.width / _w)
+                    page.insert_text(
+                        (draw_rect.x0, draw_rect.y1 - 1), _txt,
+                        fontsize=_sz, fontname=fontname,
+                        fontfile=fontfile, color=color, rotate=0)
+                    rc = 0
+                else:
+                    rc = page.insert_textbox(
+                        draw_rect, seg["trans"], fontsize=use_size,
+                        fontname=fontname, fontfile=fontfile, color=color,
+                        align=0, rotate=0,
+                        lineheight=1.1 if dst_lang.startswith("vi") else None)
+                    if rc < 0:
+                        return None
                 # Kiem chu sau va: ban sua phai trich xuat duoc trong
                 # dung khung (bo dau cach/xuong dong khi so).
+                _log('verify', seg.get('page'), rc)
                 got = page.get_textbox(
                     draw_rect + (-2, -2, 2, 2))
                 fold = lambda t: re.sub(r"[^\w]", "", str(t or ""),
@@ -2089,8 +2744,14 @@ def _patch_edited_pdf(src_path, prev_out, dst_path, translator, opts,
                 if fold(seg["trans"]) not in fold(got):
                     return None
                 patched += 1
+            for _pg, _rot in _derotated.items():
+                doc[_pg - 1].set_rotation(_rot)
+            # B3: font da subset truoc khi nhung (xem _subset_buffers);
+            # KHONG subset_fonts() ca cuon 578 trang (rat cham).
+            _log('saveIncr start')
             try:
                 doc.saveIncr()
+                _log('saveIncr done')
             except Exception:
                 tmp2 = dst_path + ".patch2.tmp.pdf"
                 doc.save(tmp2, garbage=1, deflate=False)
@@ -2103,6 +2764,23 @@ def _patch_edited_pdf(src_path, prev_out, dst_path, translator, opts,
                 doc.close()
             except Exception:
                 pass
+        # B3 nen lai khi phinh vuot nguong: luu sach garbage+deflate
+        # chi khi tiet kiem ro (>1,5 MB va >3% file), khong thi giu
+        # ban tang dan nhanh.
+        try:
+            _growth = os.path.getsize(tmp_dst) - os.path.getsize(prev_out)
+            if _growth > 1500000 and _growth > 0.03 * \
+                    os.path.getsize(prev_out):
+                _compact = dst_path + ".compact.tmp.pdf"
+                with fitz.open(tmp_dst) as _cd:
+                    _cd.save(_compact, garbage=3, deflate=True,
+                             deflate_images=True, deflate_fonts=True)
+                if os.path.getsize(_compact) < os.path.getsize(tmp_dst):
+                    os.replace(_compact, tmp_dst)
+                else:
+                    os.remove(_compact)
+        except Exception:
+            pass
         os.replace(tmp_dst, dst_path)
         _patch_done = True
     except Exception:
@@ -2124,44 +2802,106 @@ def _patch_edited_pdf(src_path, prev_out, dst_path, translator, opts,
 
 def rebuild_pdf_edited(src_path, prev_out, dst_path, translator, opts,
                        edited_pages, tesseract_cmd=None, progress=None):
-    """PDF: chi trang co sua dung lai (cache-only, ban sua thang), trang
-    khac chep nguyen tu file da giao truoc. Khong co file truoc -> xuat
-    cache-only ca file. Tra report dict."""
+    """PDF: chi trang co sua/hoan tac dung lai (cache-only, ban sua
+    thang), trang khac chep nguyen tu file da giao truoc. Khong co
+    file truoc -> xuat cache-only ca file. Tra report dict.
+
+    A2: trang vua hoan tac (khong con ban sua active) van phai dung
+    lai tu ban dich da luu, khong giu ban sua cu trong file; trang
+    con sua thi va tai cho nhanh, hai loai tron nhau van dung."""
     opts = dict(opts or {})
     edited = sorted({int(p) for p in (edited_pages or []) if int(p) >= 1})
-    # Va tai cho truoc (1.6.8.7): chi dung doan da sua tren file da
-    # giao, 0 luot goi, khong dung lai trang/ca cuon. Khong chac thi
-    # _patch_edited_pdf tra None va dung lai trang nhu cu o duoi.
-    if prev_out and os.path.exists(prev_out) and edited and \
-            not opts.get("_no_patch_edited"):
-        rep = _patch_edited_pdf(src_path, prev_out, dst_path, translator,
-                                opts, edited)
-        if rep is not None:
-            if progress:
-                progress(len(edited), len(edited))
-            return rep
+    store = None
+    book_id = None
+    try:
+        store = translator.edit_store()
+        book_id = getattr(translator, "book_id", None) or \
+            book_id_for_file(src_path)
+        if not edited:
+            edited = store.reexport_pages(book_id)
+    except Exception:
+        store = None
     from .pdf_translate import translate_pdf_layout
     from . import page_range as PR
     if not prev_out or not os.path.exists(prev_out) or not edited:
         with translator.cache_only():
             rep = translate_pdf_layout(src_path, dst_path, translator,
-                                       dict(opts, overwrite=True), tesseract_cmd,
-                                       progress)
+                                       dict(opts, overwrite=True),
+                                       tesseract_cmd, progress)
         rep = dict(rep or {})
         rep["edited_pages"] = edited
         rep["rebuild_mode"] = "full_cache_only"
+        if store is not None and book_id:
+            store.clear_dirty_pages(book_id, edited)
         return rep
+    # Phan loai trang: con doan da sua -> va; chi hoan tac -> dung lai.
+    patch_pages, rebuild_pages = list(edited), []
+    restore_targets = []
+    if store is not None and book_id:
+        try:
+            _segs = store.list_segments(book_id)
+            have = {int(x["page"]) for x in _segs if x.get("edited")}
+            # Trang chi hoan tac: va lai ban dich may trong danh muc
+            # tai cho neu doan co khung (nhanh nhu va sua), khong
+            # dung lai trang. Khong khung -> dung lai nhu cu.
+            # Chi dung doan vua hoan tac (lich su delete gan nhat),
+            # khong va lai moi doan vang tren trang (mat chu thich).
+            _undone = {}
+            for _h in store.history(book_id, limit=50):
+                if _h.get("action") == "delete":
+                    _undone.setdefault(_h["orig_text"], _h)
+            for _p in edited:
+                if _p in have:
+                    continue
+                _cands = [x for x in _segs
+                          if int(x["page"]) == _p and x.get("bbox")
+                          and x["orig"] in _undone]
+                if _cands:
+                    restore_targets.extend(_cands)
+                    have.add(_p)
+            patch_pages = [p for p in edited if p in have]
+            rebuild_pages = [p for p in edited if p not in have]
+        except Exception:
+            patch_pages, rebuild_pages = list(edited), []
+    base_path = prev_out
+    tmp_patch = None
+    patch_rep = None
+    if patch_pages and not opts.get("_no_patch_edited"):
+        tmp_patch = dst_path + ".patchbase.tmp.pdf" if rebuild_pages \
+            else dst_path
+        patch_rep = _patch_edited_pdf(
+            src_path, prev_out, tmp_patch, translator, opts, patch_pages,
+            extra_targets=restore_targets)
+        if patch_rep is not None:
+            base_path = tmp_patch
+            if not rebuild_pages:
+                if progress:
+                    progress(len(edited), len(edited))
+                patch_rep["edited_pages"] = edited
+                if store is not None and book_id:
+                    store.clear_dirty_pages(book_id, edited)
+                return patch_rep
+        else:
+            # Va khong chac: dung lai ca trang sua + trang hoan tac.
+            rebuild_pages = sorted(set(rebuild_pages) | set(patch_pages))
+            patch_pages = []
+            base_path = prev_out
+            tmp_patch = None
+    elif patch_pages:
+        rebuild_pages = sorted(set(rebuild_pages) | set(patch_pages))
+        patch_pages = []
     import fitz
-    spec = PR.to_spec({p - 1 for p in edited})
+    spec = PR.to_spec({p - 1 for p in rebuild_pages})
     tmp_new = dst_path + ".edited-pages.tmp.pdf"
     try:
         with translator.cache_only():
             rep = translate_pdf_layout(
                 src_path, tmp_new, translator,
-                dict(opts, overwrite=True, page_range=spec), tesseract_cmd, progress)
-        with fitz.open(prev_out) as base, fitz.open(tmp_new) as new:
+                dict(opts, overwrite=True, page_range=spec),
+                tesseract_cmd, progress)
+        with fitz.open(base_path) as base, fitz.open(tmp_new) as new:
             toc = base.get_toc()
-            for p in edited:
+            for p in rebuild_pages:
                 if p - 1 < len(base) and p - 1 < len(new):
                     base.delete_page(p - 1)
                     base.insert_pdf(new, from_page=p - 1, to_page=p - 1,
@@ -2172,21 +2912,28 @@ def rebuild_pdf_edited(src_path, prev_out, dst_path, translator, opts,
                 except Exception:
                     pass
             tmp_out = dst_path + ".tmp.pdf"
-            # Sach day: garbage=3+deflate ca cuon ton phut (do Roitt
-            # 578 trang: save la phan lon 556 s). Luu nhe nhu pha ghi.
             from .error_codes import light_save_options
             base.save(tmp_out, **light_save_options(
-                len(base), os.path.getsize(prev_out)))
+                len(base), os.path.getsize(base_path)))
         os.replace(tmp_out, dst_path)
     finally:
-        try:
-            os.remove(tmp_new)
-        except OSError:
-            pass
+        for _tmp in (tmp_new, tmp_patch):
+            if _tmp and _tmp != dst_path:
+                try:
+                    os.remove(_tmp)
+                except OSError:
+                    pass
     rep = dict(rep or {})
     rep["edited_pages"] = edited
     rep["rebuild_mode"] = "edited_pages_only"
+    rep["patch_pages"] = patch_pages
+    rep["rebuilt_pages"] = rebuild_pages
+    if patch_rep:
+        rep["patch_mode"] = patch_rep.get("patch_mode")
+        rep["patched_segments"] = patch_rep.get("patched_segments")
     rep["output_path"] = dst_path
+    if store is not None and book_id:
+        store.clear_dirty_pages(book_id, edited)
     return rep
 
 
@@ -2287,12 +3034,15 @@ def render_edited_page_pdf(src_path, prev_out, dst_path, translator, opts,
 # -- cong cu trinh sua (ham thuan, kiem duoc khong can giao dien) ---------
 
 def reviewed_stats(segments):
+    from .edit_review import yellow_split
     total = len(segments or [])
     done = sum(1 for s in segments or []
                if s.get("reviewed") or s.get("edited"))
-    yellow = sum(1 for s in segments or []
-                 if s.get("status") in YELLOW_STATUSES)
-    return {"total": total, "reviewed": done, "yellow": yellow,
+    split = yellow_split(segments)
+    return {"total": total, "reviewed": done, "yellow": split["total"],
+            "real_yellow": split["real"], "label_yellow": split["label"],
+            "no_translate": sum(1 for s in segments or []
+                                if s.get("status") == "no_translate"),
             "percent": round(100.0 * done / total, 1) if total else 100.0}
 
 
@@ -2348,6 +3098,8 @@ def bulk_replace_apply(store, book_id, segments, find, replace,
     edit_ids = []
     for hit in preview["hits"]:
         seg = by_key[hit["seg_key"]]
+        if store.page_locked(book_id, seg.get("page")):
+            continue  # chuong da khoa: khong sua hang loat vao do
         new_trans = str(seg.get("trans") or "").replace(
             str(find), str(replace))
         edit_ids.append(store.save_edit(

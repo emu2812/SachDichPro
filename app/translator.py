@@ -2410,6 +2410,7 @@ class Translator:
         self._book_id = None
         self._seg_tls = _threading_mod.local()
         self.last_user_edit = False
+        self.last_no_translate = False
         self.user_edit_count = 0
 
     # -- lop sua cua nguoi dung -------------------------------------------
@@ -2454,6 +2455,32 @@ class Translator:
             yield
         finally:
             self._seg_tls.page, self._seg_tls.seg_id = old
+
+    def no_translate_texts(self):
+        """[1.6.8.8 lane A -> lane B] Danh sach chu goc user danh dau
+        KHONG CAN DICH cua cuon dang mo (ten rieng/cong thuc/ma).
+        Pha dich loai cac doan nay khoi danh sach gui Google;
+        is_no_translate(para) kiem tung doan (chuan hoa khoang trang/
+        dau cau nhu ban sua). Nguon: EditStore.list_no_translate /
+        is_no_translate / no_translate_norms trong app/user_edits.py."""
+        if not self._book_id:
+            return []
+        try:
+            return self.edit_store().list_no_translate(self._book_id)
+        except Exception as _sd_e:
+            _sd_note("translator.no_translate_texts", _sd_e)
+            return []
+
+    def is_no_translate(self, para):
+        """Doan nay co bi danh dau khong can dich khong (moi cho
+        giong het toan sach)."""
+        if not self._book_id or not str(para or "").strip():
+            return False
+        try:
+            return self.edit_store().is_no_translate(self._book_id, para)
+        except Exception as _sd_e:
+            _sd_note("translator.is_no_translate", _sd_e)
+            return False
 
     def user_edit_lookup(self, para, dst):
         """Ban sua cua user cho doan nay (dict) hoac None. Khong danh dau
@@ -4460,6 +4487,12 @@ class Translator:
             try:
                 if self.user_edit_lookup(para, dst) is not None:
                     continue  # doan da sua tay: khong bao gio gui Google
+                if self._book_id and self.edit_store().has_edit_for_text(
+                        self._book_id, para):
+                    continue  # sua occurrence: prefetch chua biet trang
+                    # van khong gui lai doan da sua
+                if self.is_no_translate(para):
+                    continue  # khong can dich: khong gui Google
                 if self._tm_lookup_any(para, _psrc, dst, specialty, glossary, _mg, _provider):
                     continue
                 if self._flag_memo_has(para, _psrc, dst, specialty, glossary, _mg, _provider):
@@ -4492,7 +4525,7 @@ class Translator:
         return [p for p, _t, _s in self._needed_items(paras, src, dst, glossary, specialty)]
 
     # -- S2-b: cua so doan thieu xuyen trang/hinh/muc luc ------------------
-    _MISS_WINDOW_FLUSH_CHARS = 3700  # ~1 lo day (1.6.8.4: ~3.700 ky tu/luot)
+    _MISS_WINDOW_FLUSH_CHARS = 4400  # ~1 lo day 4.800 byte (1.6.8.8: gom day hon, it luot hon)
 
     def _window_key(self, para, src, dst, specialty):
         return (para, src, dst, specialty)
@@ -4577,7 +4610,7 @@ class Translator:
     def prefetch_google(self, paras, src, dst, glossary=None, specialty="general"):
         """fix45 - port VI-Translate translate_many (pdf2zh/translator.py):
         gui CA TRANG len Google trong it request nhat (gop dong bang dong
-        trong, <=4500 byte URL da encode, <=160 doan/lo (1.6.8.4 dong lo day), gian cach theo nhip -
+        trong, <=4800 byte URL da encode, <=160 doan/lo (1.6.8.8 dong lo day hon), gian cach theo nhip -
         RequestPace), thay vi 1 request/dong. IP nha user bi Google 429 ->
         it request hon 10-50 lan = it CAPTCHA/chan hon han.
 
@@ -4922,8 +4955,9 @@ class Translator:
 
     def _translate_paragraph_out(self, para, src, dst, glossary=None, specialty="general"):
         out = self._translate_paragraph_core(para, src, dst, glossary, specialty)
-        if getattr(self, "last_user_edit", False):
-            return out  # ban sua tay: nguyen van, hau xu ly khong doi chu
+        if getattr(self, "last_user_edit", False) or \
+                getattr(self, "last_no_translate", False):
+            return out  # sua tay/khong-can-dich: nguyen van
         _src = _effective_src(para, src, dst)  # FIX-GREAL C2
         if _src == "auto" and isinstance(out, str):
             # cung cach translate_raw doan (doan / goi y ngon ngu cua trang)
@@ -5107,6 +5141,7 @@ class Translator:
         self.last_was_offline = False
         self.last_needs_review = False
         self.last_user_edit = False
+        self.last_no_translate = False
         # Ban sua tay cua user thang tat ca (tu dien tieu de, TM, gan khop,
         # Google) va khong vang: luu sua = het vang ngay. Tra tren van ban
         # goc that, truoc bao ve placeholder; ban sua tra nguyen van.
@@ -5117,6 +5152,13 @@ class Translator:
             self.stats["user_edit_hit"] = self.stats.get("user_edit_hit", 0) + 1
             self.stats["cache_hit"] += 1
             return _ue.get("edited_trans") or ""
+        if self.is_no_translate(para):
+            # Giu nguyen co chu dich, khong vang, khong gui Google.
+            self.last_no_translate = True
+            self.stats["no_translate"] = \
+                self.stats.get("no_translate", 0) + 1
+            self.stats["cache_hit"] += 1
+            return para
         # realfix G (P-F3): check_numbers so so theo quy uoc dau thap phan cua
         # dung cap ngon ngu nay (7.0 -> 7,0 tieng Viet la DUNG).
         self._num_langs = (src, dst)
@@ -6120,6 +6162,12 @@ class Translator:
                 self.last_user_edit = True
                 self.user_edit_count = getattr(self, "user_edit_count", 0) + 1
                 results.append(_ue.get("edited_trans") or "")
+                if progress:
+                    progress(i + 1, len(paragraphs))
+                continue
+            if self.is_no_translate(para):
+                self.last_no_translate = True
+                results.append(para)
                 if progress:
                     progress(i + 1, len(paragraphs))
                 continue

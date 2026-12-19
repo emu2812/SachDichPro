@@ -155,18 +155,21 @@ def state_path(base_dir):
 
 
 def read_state(base_dir):
-    """-> (state | None, loi) ; loi = None | 'missing' | 'corrupt'."""
+    """-> (state | None, loi) ; loi = None | 'missing' | 'corrupt'.
+    1.6.8.8 A5: file chinh hong (mat dien giua luc ghi) -> doc ban .bak
+    cua lan ghi truoc, tiep dung cho thay vi mat dot."""
     p = state_path(base_dir)
-    if not os.path.exists(p):
+    if not os.path.exists(p) and not os.path.exists(p + ".bak"):
         return None, "missing"
-    try:
-        with open(p, encoding="utf-8") as fh:
-            st = json.load(fh)
-    except (OSError, ValueError):
-        return None, "corrupt"
-    if not isinstance(st, dict) or not isinstance(st.get("files"), list):
-        return None, "corrupt"
-    return st, None
+    for cand in (p, p + ".bak"):
+        try:
+            with open(cand, encoding="utf-8") as fh:
+                st = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if isinstance(st, dict) and isinstance(st.get("files"), list):
+            return st, None
+    return None, "corrupt"
 
 
 def write_state(base_dir, st):
@@ -176,6 +179,14 @@ def write_state(base_dir, st):
     try:
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(st, fh, ensure_ascii=False, default=str)
+            fh.flush()
+            os.fsync(fh.fileno())  # A5: mat dien ngay sau ghi van con file
+        if os.path.exists(p):
+            try:
+                import shutil
+                shutil.copy2(p, p + ".bak")
+            except OSError:
+                pass
         os.replace(tmp, p)
         return True
     except Exception:  # noqa: BLE001

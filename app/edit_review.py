@@ -1,0 +1,231 @@
+"""Ham thuan cho soát ban dich (1.6.8.8 lane A): trang thai tung trang,
+trang can soát truoc, soát theo chuong, nhan ngan giong nhau, nghi
+thieu cau. Khong giao dien, khong mang, khong doan chu: chi dem/nhom/
+gan co tu danh muc da co."""
+from __future__ import annotations
+
+import re
+import unicodedata
+
+YELLOW_STATUSES = {"yellow", "kept_original", "near_match", "not_fit",
+                   "number_mismatch"}
+
+
+def _fold(text):
+    t = unicodedata.normalize("NFD", str(text or ""))
+    t = "".join(c for c in t if unicodedata.category(c) != "Mn")
+    return t.replace("đ", "d").replace("Đ", "D").lower()
+
+
+def is_label_segment(seg):
+    return bool(seg.get("is_label")) or seg.get("role") == "picture_text" \
+        and len(str(seg.get("orig") or "").split()) <= 5
+
+
+def yellow_split(segments):
+    """Tach vang that (than bai) khoi vang nhan ngan: dem rieng de user
+    biet con bao nhieu cho can doc ky, bao nhieu chi la nhan lap."""
+    real = label = 0
+    for s in segments or []:
+        if s.get("status") in YELLOW_STATUSES:
+            if is_label_segment(s):
+                label += 1
+            else:
+                real += 1
+    return {"real": real, "label": label, "total": real + label}
+
+
+def label_groups(segments):
+    """Nhom nhan ngan giong het (cung chu goc chuan hoa): soát 1 lan,
+    ap moi cho. Tra [{orig, count, pages, seg_keys, yellow, trans}]
+    sap theo so cho giam dan."""
+    groups = {}
+    for s in segments or []:
+        if not is_label_segment(s):
+            continue
+        key = " ".join(str(s.get("orig") or "").split()).casefold()
+        if not key:
+            continue
+        g = groups.setdefault(key, {
+            "orig": s.get("orig") or "", "count": 0, "pages": [],
+            "seg_keys": [], "yellow": 0, "trans": s.get("trans") or "",
+            "status": s.get("status") or ""})
+        g["count"] += 1
+        if int(s.get("page") or 0) not in g["pages"]:
+            g["pages"].append(int(s.get("page") or 0))
+        g["seg_keys"].append(s.get("seg_key") or "")
+        if s.get("status") in YELLOW_STATUSES:
+            g["yellow"] += 1
+    return sorted(groups.values(), key=lambda g: (-g["count"], g["orig"]))
+
+
+def missing_sentence(orig, trans):
+    """Nghi thieu cau: goc dai nhieu cau ma ban dich ngan bat thuong.
+    Chi gan co soát, khong sua/doan. Tra True/False.
+
+    Dieu kien chat de it bao sai: goc >= 200 ky tu va >= 3 cau ket
+    thuc; ban dich (khac goc, khong rong) ngan hon 45% so ky tu goc
+    hoac it hon goc >= 2 cau. Nhan/tieu de ngan khong bao gio bi gan."""
+    o = " ".join(str(orig or "").split())
+    t = " ".join(str(trans or "").split())
+    if len(o) < 200 or not t or t == o:
+        return False
+    o_sent = len(re.findall(r"[.!?](?:\s|$)", o))
+    if o_sent < 3:
+        return False
+    t_sent = len(re.findall(r"[.!?](?:\s|$)", t))
+    return len(t) < 0.45 * len(o) or t_sent <= o_sent - 2
+
+
+def english_left(seg):
+    """Doan con tieng Anh ro rang: giu goc hoac ban dich trung goc va
+    goc co >= 4 tu chu cai Latinh khong dau tieng Viet."""
+    o = " ".join(str(seg.get("orig") or "").split())
+    t = " ".join(str(seg.get("trans") or "").split())
+    if not o or (t and t != o):
+        return False
+    words = re.findall(r"[A-Za-z]{3,}", o)
+    return len(words) >= 4
+
+
+def page_status(segments, total_pages=None, done_pages=None):
+    """Trang thai tung trang: [{page, state, yellow, real_yellow,
+    label_yellow, english, num_mismatch, missing, edited, reviewed,
+    total, no_translate}]. state: done (da dich, khong vang) /
+    yellow (con vang) / todo (chua dich: chua co doan hoac toan giu
+    goc) / empty. done_pages: tap trang da dich xong cua dot dang
+    chay (trang ngoai tap = todo du danh muc co doan cu)."""
+    by_page = {}
+    for s in segments or []:
+        by_page.setdefault(int(s.get("page") or 0), []).append(s)
+    pages = set(by_page)
+    if total_pages:
+        pages |= set(range(1, int(total_pages) + 1))
+    done = None if done_pages is None else {int(p) for p in done_pages}
+    out = []
+    for page in sorted(p for p in pages if p >= 1):
+        segs = by_page.get(page, [])
+        split = yellow_split(segs)
+        english = sum(1 for s in segs if english_left(s))
+        num = sum(1 for s in segs
+                  if s.get("status") == "number_mismatch")
+        missing = sum(1 for s in segs
+                      if "missing_sentence" in (s.get("flags") or [])
+                      or missing_sentence(s.get("orig"), s.get("trans")))
+        edited = sum(1 for s in segs if s.get("edited"))
+        reviewed = sum(1 for s in segs
+                       if s.get("reviewed") or s.get("edited"))
+        no_tr = sum(1 for s in segs if s.get("status") == "no_translate")
+        if done is not None and page not in done:
+            state = "todo"
+        elif not segs:
+            state = "todo" if done is not None else "empty"
+        elif split["total"]:
+            state = "yellow"
+        elif all(s.get("status") in ("kept_original", "no_translate")
+                 for s in segs) and english:
+            state = "todo"
+        else:
+            state = "done"
+        out.append({"page": page, "state": state,
+                    "yellow": split["total"],
+                    "real_yellow": split["real"],
+                    "label_yellow": split["label"],
+                    "english": english, "num_mismatch": num,
+                    "missing": missing, "edited": edited,
+                    "reviewed": reviewed, "total": len(segs),
+                    "no_translate": no_tr})
+    return out
+
+
+def review_first_pages(segments, total_pages=None, done_pages=None,
+                       limit=None):
+    """Trang can soát truoc: nhieu vang that / con tieng Anh / lech so
+    / nghi thieu cau len dau. Diem: vang that x3 + tieng Anh x4 +
+    lech so x5 + thieu cau x5 + vang nhan x1. Chi trang co diem > 0."""
+    rows = []
+    for r in page_status(segments, total_pages, done_pages):
+        score = (r["real_yellow"] * 3 + r["english"] * 4
+                 + r["num_mismatch"] * 5 + r["missing"] * 5
+                 + r["label_yellow"])
+        if score > 0:
+            rows.append(dict(r, score=score))
+    rows.sort(key=lambda r: (-r["score"], r["page"]))
+    return rows[:limit] if limit else rows
+
+
+def chapters_from_toc(toc, total_pages):
+    """[(tieu de, trang dau, trang cuoi)] tu muc luc PDF (lvl,title,pg).
+    Khong co muc luc -> chia khoi 50 trang de soát theo phan."""
+    total = max(1, int(total_pages or 1))
+    tops = [(str(t), int(pg)) for lvl, t, pg in (toc or [])
+            if int(lvl or 1) <= 2 and 1 <= int(pg or 0) <= total]
+    tops.sort(key=lambda x: x[1])
+    # bo trung trang dau (giu muc dau tien)
+    seen, uniq = set(), []
+    for title, pg in tops:
+        if pg not in seen:
+            seen.add(pg)
+            uniq.append((title, pg))
+    if not uniq:
+        return [(f"Phần {i // 50 + 1}", i + 1, min(total, i + 50))
+                for i in range(0, total, 50)]
+    out = []
+    if uniq[0][1] > 1:
+        out.append(("Đầu sách", 1, uniq[0][1] - 1))
+    for i, (title, pg) in enumerate(uniq):
+        end = uniq[i + 1][1] - 1 if i + 1 < len(uniq) else total
+        out.append((title, pg, max(pg, end)))
+    return out
+
+
+def chapter_stats(segments, chapters, locked=None):
+    """So lieu soát tung chuong + trang thai khoa."""
+    locked = locked or {}
+    status = {r["page"]: r for r in page_status(segments)}
+    out = []
+    for title, a, b in chapters or []:
+        rows = [status[p] for p in range(a, b + 1) if p in status]
+        total = sum(r["total"] for r in rows)
+        reviewed = sum(r["reviewed"] for r in rows)
+        yellow = sum(r["yellow"] for r in rows)
+        key = f"{a}-{b}"
+        out.append({
+            "title": title, "page_from": a, "page_to": b, "key": key,
+            "total": total, "reviewed": reviewed, "yellow": yellow,
+            "real_yellow": sum(r["real_yellow"] for r in rows),
+            "english": sum(r["english"] for r in rows),
+            "percent": round(100.0 * reviewed / total, 1) if total else 100.0,
+            "locked": bool(locked.get(key)),
+            "finished": bool(total) and reviewed >= total and not yellow,
+        })
+    return out
+
+
+def quality_rows(segments, total_pages=None, done_pages=None, limit=60):
+    """Dong bao cao chat luong bam duoc: moi dong gan trang + seg_key
+    doan vang dau tien cua trang de nhay thang vao trinh sua."""
+    first_yellow = {}
+    for s in segments or []:
+        if s.get("status") in YELLOW_STATUSES:
+            first_yellow.setdefault(int(s.get("page") or 0),
+                                    s.get("seg_key") or "")
+    rows = []
+    for r in review_first_pages(segments, total_pages, done_pages,
+                                limit=limit):
+        parts = []
+        if r["real_yellow"]:
+            parts.append(f"{r['real_yellow']} chỗ vàng thân bài")
+        if r["label_yellow"]:
+            parts.append(f"{r['label_yellow']} nhãn ngắn vàng")
+        if r["english"]:
+            parts.append(f"{r['english']} đoạn còn nguyên gốc")
+        if r["num_mismatch"]:
+            parts.append(f"{r['num_mismatch']} lệch số/liều")
+        if r["missing"]:
+            parts.append(f"{r['missing']} nghi thiếu câu")
+        rows.append({"page": r["page"],
+                     "seg_key": first_yellow.get(r["page"], ""),
+                     "score": r["score"],
+                     "text": f"Trang {r['page']}: " + " · ".join(parts)})
+    return rows

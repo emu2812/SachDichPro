@@ -1030,7 +1030,7 @@ def _audit_page_impl(sp, dp, pno, patches_by_page=None, stats=None, prot_rects=N
                       full_dst=full_dst)
     return errors, warnings
 
-def _page_fingerprint(page):
+def _page_fingerprint(page, deep_images=True):
     """Van tay trang chep nguyen/tai dung (S6 + 1.6.8.7 MAJOR-5).
 
     Ban cu trich span + net ve + GIAI MA PIXEL tung anh: do Roitt
@@ -1056,13 +1056,25 @@ def _page_fingerprint(page):
         h.update(b"F?")
     try:
         for img in _effective_images(page):
-            for r in page.get_image_rects(img[0]):
-                h.update(("I%.1f,%.1f,%.1f,%.1f|" % (r.x0, r.y0, r.x1, r.y1)).encode())
-            try:
-                h.update(hashlib.sha256(
-                    page.parent.xref_stream_raw(img[0]) or b"").digest())
-            except Exception:  # noqa: BLE001
-                h.update(b"P?")
+            if deep_images:
+                for r in page.get_image_rects(img[0]):
+                    h.update(("I%.1f,%.1f,%.1f,%.1f|" % (r.x0, r.y0, r.x1, r.y1)).encode())
+            # shallow: get_image_rects phan tich lai luong noi dung tung
+            # anh (~9,5 s/578 trang, do 1.6.8.8); vi tri anh nam trong
+            # luong noi dung da bam o tren.
+            if deep_images:
+                try:
+                    h.update(hashlib.sha256(
+                        page.parent.xref_stream_raw(img[0]) or b"").digest())
+                except Exception:  # noqa: BLE001
+                    h.update(b"P?")
+            else:
+                # Trang ngoai khoang chep nguyen ca cum: luong noi dung
+                # (da bam o tren) + khung/kich thuoc anh du bat lech lap
+                # rap; bam byte anh tho 562 trang x2 la phan lon kiem
+                # cuoi 21,5 s khi xuat 16/578 trang (do 1.6.8.8).
+                h.update(("M%s|" % "|".join(
+                    str(x) for x in img[2:6])).encode())
     except Exception:  # noqa: BLE001
         h.update(b"I?")
     try:
@@ -1148,7 +1160,7 @@ def _audit_layout_pdf_impl(src_path, dst_path, patches_by_page=None, redrawn_by_
                 # (day la cho ton 82,2s Chapel: 368 trang khong dung toi).
                 # Lech (sua len/hong sau lap) -> audit day du trang do.
                 try:
-                    same = _page_fingerprint(src[pno]) == _page_fingerprint(dst[pno])
+                    same = _page_fingerprint(src[pno], deep_images=False) == _page_fingerprint(dst[pno], deep_images=False)
                 except Exception:  # noqa: BLE001
                     same = False
                 if same:

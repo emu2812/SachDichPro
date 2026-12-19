@@ -111,6 +111,80 @@ _MEMO_MAX = 256
 _WARN = {"fb": {}, "diff": [0, 0, 0], "rule": [0, 0], "pics": 0, "pending": 0, "lens_pics": 0, "missed": [0, 0]}
 _FLAG_KEYS = ("crosscheck", "flag_lens", "ink_gap", "flag_noguess", "tone_ctx", "tone_medical", "tone_suggest")
 
+# B2 (1.6.8.8): dong chu trong hinh da liet ke luu DIA theo bam anh +
+# ngon ngu + che do doc. Xuat-tu-ban-da-dich (cache-only) o tien trinh
+# moi tai dung, 0 luot Tesseract/Lens khi da co ban luu; truoc day memo
+# chi trong tien trinh nen xuat lai doc lai toan bo chu hinh.
+_DISK_STATS = {"hits": 0, "misses": 0, "puts": 0}
+_DISK_MAX_FILES = 4000
+
+
+def disk_cache_stats():
+    return dict(_DISK_STATS)
+
+
+def _disk_dir():
+    from . import config as _cfg
+    return _cfg.os.path.join(_cfg.BASE_DIR, "pic_lines_cache")
+
+
+def _disk_path(mkey):
+    import hashlib
+    import os
+    name = hashlib.sha1(repr(mkey).encode("utf-8")).hexdigest()
+    return os.path.join(_disk_dir(), name + ".json")
+
+
+def _jsonable(v):
+    if v is None or isinstance(v, (bool, int, float, str)):
+        return v
+    if isinstance(v, dict):
+        return {str(k): _jsonable(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_jsonable(x) for x in v]
+    return str(v)
+
+
+def _disk_get(mkey):
+    import copy
+    import json
+    try:
+        with open(_disk_path(mkey), encoding="utf-8") as f:
+            out = json.load(f)
+        if isinstance(out, list):
+            _DISK_STATS["hits"] += 1
+            return copy.deepcopy(out)
+    except Exception:  # noqa: BLE001 - hong/thieu thi doc nhu cu
+        pass
+    _DISK_STATS["misses"] += 1
+    return None
+
+
+def _disk_put(mkey, out):
+    import json
+    import os
+    try:
+        d = _disk_dir()
+        os.makedirs(d, exist_ok=True)
+        path = _disk_path(mkey)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(_jsonable(out), f, ensure_ascii=False)
+        os.replace(tmp, path)
+        _DISK_STATS["puts"] += 1
+        names = os.listdir(d)
+        if len(names) > _DISK_MAX_FILES:
+            names.sort(key=lambda n: os.path.getmtime(
+                os.path.join(d, n)))
+            for n in names[:len(names) - _DISK_MAX_FILES]:
+                try:
+                    os.remove(os.path.join(d, n))
+                except OSError:
+                    pass
+    except Exception:  # noqa: BLE001 - luu loi khong hong ket qua doc
+        pass
+
+
 
 def _pic_tess_lang(src):
     """Ngon ngu Tesseract cho chu trong anh: luon co eng+vie (nhu truoc PICLENS - file tieng Anh co the co hinh tieng
@@ -394,6 +468,12 @@ def ocr_lines_checked(rgb, src="auto", settings=None):
             bool(ok_lens or (_cache_only and _mode == "lens_only")), _mode)
     if mkey in _MEMO:
         return copy.deepcopy(_MEMO[mkey])
+    _disk = _disk_get(mkey)
+    if _disk is not None:
+        if len(_MEMO) >= _MEMO_MAX:
+            _MEMO.pop(next(iter(_MEMO)))
+        _MEMO[mkey] = copy.deepcopy(_disk)
+        return _disk
     if _cache_only and _mode == "lens_only":
         out = _lens_only_lines(rgb, src, st, dig)
         if out is None:
@@ -402,6 +482,7 @@ def ocr_lines_checked(rgb, src="auto", settings=None):
             if len(_MEMO) >= _MEMO_MAX:
                 _MEMO.pop(next(iter(_MEMO)))
             _MEMO[mkey] = copy.deepcopy(out)
+            _disk_put(mkey, out)
         return out
     if ok_lens and _mode == "lens_only":
         out = _lens_only_lines(rgb, src, st, dig)
@@ -411,6 +492,7 @@ def ocr_lines_checked(rgb, src="auto", settings=None):
             if len(_MEMO) >= _MEMO_MAX:
                 _MEMO.pop(next(iter(_MEMO)))
             _MEMO[mkey] = copy.deepcopy(out)
+            _disk_put(mkey, out)
             return out
         # out None = user doi che do trong luc cho Lens -> doc theo che do MOI (duong duoi)
         try:
@@ -597,6 +679,7 @@ def ocr_lines_checked(rgb, src="auto", settings=None):
     if len(_MEMO) >= _MEMO_MAX:
         _MEMO.pop(next(iter(_MEMO)))
     _MEMO[mkey] = copy.deepcopy(out)
+    _disk_put(mkey, out)
     return out
 
 

@@ -147,14 +147,17 @@ class GoogleBatcher:
     # A batch is measured as it travels, percent-encoded: a Vietnamese letter
     # takes up to nine bytes of the URL, an English one a single byte.
     # SachDich 1.6.8.4 (huong 2, GOOGLE_BLOCK_RESEARCH): dong lo DAY hon -
-    # muc tieu 4.500 byte da encode (duoi tran 5.000 cua dich vu, chừa cho
-    # tham so sl/tl/q= va tranh bi cat lang) va tran doan 50 -> 160: tran
+    # muc tieu 4.500 byte da encode, tran doan 50 -> 160. 1.6.8.8 lane B:
+    # 4.500 -> 4.800 byte (tran dich vu 5.000; tham so sl/tl/q= ~30 byte,
+    # con chua ~170 byte - khong cham tran, khong bi cat lang) de it luot
+    # hon ~6% cung tong ky tu. Nhip 5 s/luot va ngan sach ngay KHONG doi:
+    # Google chan theo TONG khoi luong, lo day hon khong gui nhieu hon/ngay.
     # 50 doan cu la nut that khi doan ngan (nhan hinh/o bang ~50 ky tu ->
     # lo chi ~2.500 ky tu, log that trung binh 900-1.100 ky tu/luot).
     # Van xuoi dai van bi tran byte chan truoc. Anh xa doan giu nguyen:
     # 1 dong tra ve / 1 doan + kiem chu so tung dong + chia doi khi lech
     # (BatchMismatchError) nhu cu, nen lo day hon khong doi dau ra.
-    BATCH_QUERY_BYTES = 4500
+    BATCH_QUERY_BYTES = 4800
     BATCH_SEGMENTS = 160
     # Google translates each line on its own and keeps the line breaks, so a
     # blank line keeps segments apart without any marker it could translate.

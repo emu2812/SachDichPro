@@ -16,7 +16,8 @@ import threading
 import time
 from contextlib import contextmanager
 
-STAGES = ("lens", "pace_wait", "google", "write", "recheck", "final_check")
+STAGES = ("lens", "pace_wait", "google", "write", "build",
+          "picture", "recheck", "final_check", "cache_avoided")
 _LABELS = {
     "lens": "Lens",
     "pace_wait": "cho nhip",
@@ -24,6 +25,9 @@ _LABELS = {
     "write": "ghi file",
     "recheck": "kiem tra lai",
     "final_check": "kiem cuoi",
+    "build": "dung trang",
+    "picture": "chu trong hinh",
+    "cache_avoided": "luot tranh duoc nho cache",
 }
 
 _lock = threading.Lock()
