@@ -45,7 +45,7 @@ def _cache_dir():
 def wrapper_path(img_path) -> str:
     """Duong file PDF boc (theo duong dan + co + mtime cua anh: anh doi -> boc moi)."""
     st = os.stat(img_path)
-    key = f"{os.path.normcase(os.path.abspath(img_path))}|{st.st_size}|{int(st.st_mtime)}"
+    key = f"{os.path.normcase(os.path.abspath(img_path))}|{st.st_size}|{int(st.st_mtime)}|split1691=1"
     h = hashlib.sha1(key.encode("utf-8", "replace")).hexdigest()[:20]
     return os.path.join(_cache_dir(), h + ".pdf")
 
@@ -83,6 +83,25 @@ def _frames(path):
             except Exception:  # noqa: BLE001
                 orient = 1
             if n == 1 and fmt == "JPEG" and fr.mode in ("RGB", "L") and orient == 1:
+                # 1.6.9.1: anh chup 2 trang sach -> tach 2 trang truoc
+                # Lens (chi khi chac chan co ranh gay); duong nhanh JPEG
+                # nguyen byte chi dung khi KHONG tach.
+                _halves = None
+                try:
+                    from .core1691_b import split_two_page as _split2
+
+                    _l, _r, _rep2 = _split2(fr)
+                    if _l is not None and _r is not None:
+                        _halves = (_l, _r)
+                except Exception:  # noqa: BLE001 - khong chac -> 1 trang nhu cu
+                    _halves = None
+                if _halves:
+                    for _half in _halves:
+                        _buf = io.BytesIO()
+                        _half.save(_buf, "PNG")
+                        out.append((_buf.getvalue(), _half.size,
+                                    dpi or max(72.0, _half.size[0] / A4_WIDTH_IN)))
+                    continue
                 with open(path, "rb") as fh:
                     data = fh.read()
             else:
@@ -94,6 +113,20 @@ def _frames(path):
                     fr = bg
                 elif fr.mode not in ("RGB", "L", "1"):
                     fr = fr.convert("RGB")
+                # 1.6.9.1: tach anh 2 trang (moi khung, chac chan moi tach)
+                try:
+                    from .core1691_b import split_two_page as _split2
+
+                    _l, _r, _rep2 = _split2(fr)
+                except Exception:  # noqa: BLE001
+                    _l = _r = None
+                if _l is not None and _r is not None:
+                    for _half in (_l, _r):
+                        _buf = io.BytesIO()
+                        _half.save(_buf, "PNG")
+                        _hdpi = dpi or max(72.0, _half.size[0] / A4_WIDTH_IN)
+                        out.append((_buf.getvalue(), _half.size, _hdpi))
+                    continue
                 buf = io.BytesIO()
                 fr.save(buf, "PNG")
                 data = buf.getvalue()
@@ -162,10 +195,26 @@ def render_same_format(pdf_dst, img_path, out=None):
             pass
     doc = fitz.open(pdf_dst)
     try:
-        page = doc[0]
-        mat = fitz.Matrix(w / page.rect.width, h / page.rect.height)
-        pix = page.get_pixmap(matrix=mat, alpha=False)
-        img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        if len(doc) == 2:
+            # 1.6.9.1: anh goc 2 trang da tach dich rieng -> ghep lai
+            # 2 nua canh nhau dung kich thuoc anh goc.
+            img = Image.new("RGB", (w, h), (255, 255, 255))
+            for _i in range(2):
+                _pg = doc[_i]
+                _hw = w // 2 if _i == 0 else w - w // 2
+                _mat = fitz.Matrix(_hw / _pg.rect.width,
+                                   h / _pg.rect.height)
+                _pix = _pg.get_pixmap(matrix=_mat, alpha=False)
+                _half = Image.frombytes("RGB", (_pix.width, _pix.height),
+                                        _pix.samples)
+                if _half.size != (_hw, h):
+                    _half = _half.resize((_hw, h), Image.LANCZOS)
+                img.paste(_half, (0 if _i == 0 else w // 2, 0))
+        else:
+            page = doc[0]
+            mat = fitz.Matrix(w / page.rect.width, h / page.rect.height)
+            pix = page.get_pixmap(matrix=mat, alpha=False)
+            img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
     finally:
         doc.close()
     if img.size != (w, h):
@@ -251,6 +300,19 @@ def translate_image_layout(src_path, dst_path, translator, opts, tesseract_cmd=N
         _stem, _ext = os.path.splitext(src_path)
         dst_path = _uniq(f"{_stem}-vi{_ext}", reserve=False)
     wrap = wrap_image(src_path)
+    _split1691 = False
+    try:
+        import fitz as _fitz1691
+
+        with _fitz1691.open(wrap) as _wd:
+            _split1691 = len(_wd) == 2
+        if _split1691:
+            from PIL import Image as _PIL1691
+
+            with _PIL1691.open(src_path) as _sim:
+                _split1691 = int(getattr(_sim, "n_frames", 1) or 1) == 1
+    except Exception:  # noqa: BLE001
+        _split1691 = False
     _io = dict(opts, _image_job=True)  # PDF trong: khong tu ghi viec nang cap (ghi o _record_job)
     if dst_path is None:
         dst_path = layout_output_path(src_path, opts.get("dst_lang", "vi"), opts.get("dual", False))
@@ -258,6 +320,14 @@ def translate_image_layout(src_path, dst_path, translator, opts, tesseract_cmd=N
         if os.path.exists(dst_path) and not opts.get("overwrite"):
             return {"status": "skipped", "output_path": dst_path, "src": os.path.basename(src_path),
                     "image_source": src_path, "warnings": [], "translated_blocks": 0}
+    def _note_split(_rep):
+        if _split1691:
+            _rep["image_split_two_page"] = True
+            _rep.setdefault("warnings", []).append(
+                "Ảnh chứa hai trang sách đã được tách thành hai trang "
+                "để đọc và dịch riêng (ảnh gốc giữ nguyên).")
+        return _rep
+
     want_img = os.path.splitext(dst_path)[1].lower() != ".pdf"
     _o3_0 = int(getattr(translator, "offline3_count", 0) or 0)
     if not want_img:
@@ -265,6 +335,7 @@ def translate_image_layout(src_path, dst_path, translator, opts, tesseract_cmd=N
             rep = translate_pdf_layout(wrap, dst_path, translator, _io, tesseract_cmd, progress)
         rep["src"] = os.path.basename(src_path)
         rep["image_source"] = src_path
+        _note_split(rep)
         rep["_mode_offline_only"] = int(getattr(translator, "offline3_count", 0) or 0) > _o3_0
         if rep.get("status") != "skipped":
             _record_job(src_path, rep.get("output_path") or dst_path, opts, rep, translator)
@@ -277,6 +348,7 @@ def translate_image_layout(src_path, dst_path, translator, opts, tesseract_cmd=N
         rep = translate_pdf_layout(wrap, inner, translator, dict(_io, overwrite=True), tesseract_cmd, progress)
     rep["src"] = os.path.basename(src_path)
     rep["image_source"] = src_path
+    _note_split(rep)
     rep["_mode_offline_only"] = int(getattr(translator, "offline3_count", 0) or 0) > _o3_0
     if rep.get("status") == "skipped":
         return rep

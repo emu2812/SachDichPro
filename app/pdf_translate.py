@@ -12132,6 +12132,8 @@ def _new_report(src_path, n_pages):
         "failure_reasons": Counter(),
         "preserved_pages": [],
         "scan_pages": [],
+        "pages_skipped_blank": [],
+        "pages_skipped_duplicate": [],
         "audit": None,
         "offline_blocks": 0,
         "offline_block_list": [],
@@ -14905,6 +14907,13 @@ def translate_pdf_layout(src_path, dst_path, translator, opts, tesseract_cmd=Non
             _dirty |= {int(p) for p in (report.get("_flag_marks") or {})}
             _skip_aud = (_skip_aud or set()) - _dirty
             _untouched_aud = {int(p) - 1 for p in (report.get("pages_out_of_range") or ())} - _dirty
+            # 1.6.9.1: trang trang/trung bo qua co chu dich (giu trong
+            # file, 0 luot Lens/Google) khong phai trang chua dich.
+            _untouched_aud |= {int(p) - 1 for p in
+                               (report.get("pages_skipped_blank") or [])}
+            _untouched_aud |= {int(p) - 1 for p in
+                               (report.get("pages_skipped_duplicate") or [])}
+            _untouched_aud -= _dirty
         audit = audit_layout_pdf(src_path, tmp_path, report.get("inpainted_by_page"),
                                  report.get("pictures_redrawn_rects"), skip_pages=_skip_aud,
                                  untouched_pages=_untouched_aud)
@@ -15113,6 +15122,37 @@ def _translate_pdf_layout_inner(
         _silent(report, "toc_window", _e_tocq)
     _bulk_done = set()  # A2: trang ngoai khoang da chep ca cum
     _built_since_spill = 0  # 1.6.8.7: spill theo trang DUNG THAT
+    # 1.6.9.1: trang trang / trang trung (scan) bo qua TRUOC Lens/
+    # Google, van giu trong file ket qua kem ly do. Chi xet trang it
+    # chu lop text (<40 ky tu: trang scan/trang), render nho 50dpi,
+    # phan loai chac chan moi bo; trang trung chep ban dich cua lan
+    # dau, trang trang giu nguyen. Loi phan loai -> dich nhu cu.
+    _skip1691 = {}
+    try:
+        from .core1691_b import classify_pages as _classify1691
+        from PIL import Image as _PIL1691
+
+        _cand1691 = []
+        for _pno1691 in range(len(doc)):
+            if _range_sel is not None and _pno1691 not in _range_sel:
+                continue
+            _txt1691 = doc[_pno1691].get_text("text") or ""
+            if len(_txt1691.strip()) >= 40:
+                continue
+            _pix1691 = doc[_pno1691].get_pixmap(dpi=50, alpha=False)
+            _img1691 = _PIL1691.frombytes(
+                "RGB", (_pix1691.width, _pix1691.height),
+                _pix1691.samples)
+            _cand1691.append({"page": _pno1691 + 1, "img": _img1691,
+                              "text_chars": len(_txt1691.strip()),
+                              "orig_text": _txt1691})
+        for _row1691 in _classify1691(_cand1691):
+            if _row1691.get("action") in ("skip_blank",
+                                          "skip_duplicate"):
+                _skip1691[int(_row1691["page"]) - 1] = _row1691
+    except Exception as _e1691:  # noqa: BLE001 - khong chac thi dich nhu cu
+        _skip1691 = {}
+        _silent(report, "skip_blank_dup1691", _e1691)
     # 1.6.8.6 B + 1.6.8.7 MAJOR-5: trang da dung + qua cong kiem duoc
     # nho NGAY trong dot dich thuong (truoc day chi nho khi xuat
     # cache-only, nen xuat-ngay lan dau dung lai 16 trang ~800 s du
@@ -15238,6 +15278,47 @@ def _translate_pdf_layout_inner(
                     _built_since_spill = 0
                 if progress:
                     progress(_run_end, len(doc))
+            continue
+        if pno in _skip1691:
+            # 1.6.9.1: bo qua Lens/Google, trang van trong file.
+            _row1691 = _skip1691[pno]
+            _dup1691 = _row1691.get("duplicate_of")
+            _copied1691 = False
+            if _row1691.get("action") == "skip_duplicate" and \
+                    _dup1691 and 1 <= int(_dup1691) <= pno and \
+                    len(out) >= int(_dup1691):
+                try:
+                    # Chep trang dich lan dau qua tai lieu tam: copy_page
+                    # trong cung doc mat lop chu tren ban dung scan
+                    # (do cong PC trang trung ra trang trang).
+                    _tmp1691 = fitz.open()
+                    try:
+                        _tmp1691.insert_pdf(
+                            out._d if hasattr(out, "_d") else out,
+                            from_page=int(_dup1691) - 1,
+                            to_page=int(_dup1691) - 1, links=0)
+                        out.insert_pdf(_tmp1691, from_page=0, to_page=0,
+                                       links=0)
+                    finally:
+                        _tmp1691.close()
+                    _copied1691 = len(out) == pno + 1
+                except Exception:  # noqa: BLE001 - chep loi -> giu goc
+                    _copied1691 = False
+                    while len(out) > pno:
+                        out.delete_page(len(out) - 1)
+            if not _copied1691:
+                out.insert_pdf(doc, from_page=pno, to_page=pno, links=1)
+            if _row1691.get("action") == "skip_blank":
+                report.setdefault("pages_skipped_blank", []).append(pno + 1)
+            else:
+                report.setdefault("pages_skipped_duplicate",
+                                  []).append(pno + 1)
+            report["warnings"].append(
+                f"Trang {pno + 1}: " + str(_row1691.get("reason_vi") or
+                                           "bỏ qua trang trắng/trùng")
+                + " (không gửi Lens/Google, trang vẫn giữ trong file)")
+            if progress:
+                progress(pno + 1, len(doc))
             continue
         _pbc_key = None
         _pbc_before = None

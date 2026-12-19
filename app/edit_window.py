@@ -493,7 +493,8 @@ class EditWindow(tk.Toplevel):
             ("Danh sách ▾", (
                 ("Nhảy tới trang in / chương… (Ctrl+G)",
                  self.jump_dialog),
-                ("Đoạn khó…", self.hard_dialog),
+                ("Bảng/công thức/chú thích hình…",
+                 self.core1691_dialog),
                 ("Danh sách vàng…", self.yellow_list_dialog),
                 ("Nhãn hình còn thiếu…", self.figure_labels_dialog),
                 ("Mục lục cá nhân…", self.personal_toc_dialog),
@@ -1870,6 +1871,38 @@ class EditWindow(tk.Toplevel):
             f"còn {len(missing)} (bấm đúp để nhảy tới trang)",
             [line for _pg, line in rows],
             on_pick=pick if any(pg for pg, _l in rows) else None)
+
+    def core1691_dialog(self):
+        """1.6.9.1: bang dung o / cong thuc-Hy Lap-chi so / chu
+        thich+so hinh khop ca sach. Bam dup dong -> nhay doan sua."""
+        from .core1691_a import summary_vi as _sum1691
+
+        issues = ER.core1691_issues(self.segments)
+        if not issues:
+            return self._list_dialog(
+                "Bảng/công thức/chú thích hình",
+                ["Không phát hiện lỗi bảng đúng ô, công thức/ký hiệu "
+                 "Hy Lạp/chỉ số, hay chú thích và số hình trong "
+                 "danh mục hiện tại."])
+        lines = [_sum1691(issues)]
+        for it in issues:
+            lines.append(
+                f"Trang {it.get('page') or '?'} · "
+                + str(it.get("reason_vi") or it.get("kind") or "")
+                + (f" — {it['detail']}" if it.get("detail") else ""))
+
+        def pick(idx):
+            if 1 <= idx <= len(issues):
+                key = issues[idx - 1].get("seg_key") or ""
+                if key:
+                    self.filter_var.set("Tất cả đoạn")
+                    self.refresh_list(keep_key=key)
+                elif issues[idx - 1].get("page"):
+                    self.preview_goto(int(issues[idx - 1]["page"]))
+        return self._list_dialog(
+            f"Bảng/công thức/chú thích hình — {len(issues)} chỗ cần soát "
+            "(bấm đúp để nhảy tới đoạn)",
+            lines, on_pick=pick)
 
     def personal_toc_dialog(self):
         toc = UE.personal_toc(self.store, self.book_id, self.segments)

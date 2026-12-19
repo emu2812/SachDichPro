@@ -14988,43 +14988,93 @@ class App(_BASE_TK):
 
     def _process_image_file(self, path, opts):
         src = opts["src_lang"]
-        page = {
-            "page_no": len(self.pages),
-            "file": os.path.basename(path),
-            "source": path,
-            "page_in_file": None,
-            "orig": "",
-            "trans": "",
-            "ocr_conf": 0,
-            "reviewed": False,
-            "warnings": [],
-            "low_words": [],
-            "image": path,
-        }
-        # A-22: stage OCR + bo dem tung file (anh tinh 1 trang).
-        self.job_queue.put(("file_progress", (path, 0, 1, "ocr")))
-        self.job_queue.put(("stage", (self._ocr_stage_key(), os.path.basename(path), None)))  # 1.6.8.3 N8
+        # 1.6.9.1: anh 2 trang tach 2 muc; trang trang/trung bo qua
+        # Lens/Google kem ly do, van co muc trang trong danh sach.
         try:
-            img = load_image(path)
-            self._vlm_page_label(os.path.basename(path))
-            from .ocr_lens import page_key as _lens_key  # 1.6.8.1: luc xuat PDF anh dung lai, khong gui Lens lan 2
+            _img0 = load_image(path)
+        except Exception:
+            _img0 = None
+        _subs = [(_img0, "")]
+        if _img0 is not None:
+            try:
+                from .core1691_b import split_two_page as _split2
 
-            with _lens_key((path, 0)):
-                res = _ocr_memo(img, src, opts, self.tesseract_cmd) or ocr_page(img, src, opts, self.tesseract_cmd)
-            page["orig"] = res["text"]
-            page["ocr_conf"] = res["avg_conf"]
-            page["warnings"] = list(res["warnings"])
-            page["low_words"] = res["low_conf_words"]
-            _ocr_meta(page, res, img)
-        except Exception as e:
-            page["ocr_error"] = True
-            page["warnings"].append(self.t("warn_ocr_image", e=_safe_err(e, self._lang)))
-            self.job_queue.put(
-                ("log", self.t("log_ocr_image_error", name=os.path.basename(path), e=_safe_err(e, self._lang)))
-            )
-        if page["orig"].strip():
-            self._translate_page_data(page, opts)
-        self.pages.append(page)
+                _l, _r, _rep2 = _split2(_img0)
+                if _l is not None and _r is not None:
+                    _subs = [(_l, " (trang trái)"), (_r, " (trang phải)")]
+            except Exception:  # noqa: BLE001 - khong chac -> 1 trang
+                pass
+        self.job_queue.put(("file_progress", (path, 0, len(_subs), "ocr")))
+        self.job_queue.put(("stage", (self._ocr_stage_key(), os.path.basename(path), None)))
+        for _idx, (_sub_img, _suffix) in enumerate(_subs):
+            page = {
+                "page_no": len(self.pages),
+                "file": os.path.basename(path) + _suffix,
+                "source": path,
+                "page_in_file": _idx if len(_subs) > 1 else None,
+                "orig": "", "trans": "", "ocr_conf": 0,
+                "reviewed": False, "warnings": [], "low_words": [],
+                "image": path,
+            }
+            if _suffix:
+                page["warnings"].append(
+                    "Ảnh hai trang sách đã tách" + _suffix
+                    + " để đọc và dịch riêng.")
+            _skip = None
+            if _sub_img is not None:
+                try:
+                    from .core1691_b import (classify_pages as _cls1691,
+                                              page_fingerprint as _fp1691)
+
+                    _fp = _fp1691(_sub_img)
+                    page["_fp1691"] = _fp
+                    _prev = [{"page": int(q.get("page_no") or 0) + 1,
+                              "fingerprint": q["_fp1691"],
+                              "orig_text": q.get("orig") or ""}
+                             for q in self.pages if q.get("_fp1691")]
+                    _rows = _cls1691(_prev + [{
+                        "page": page["page_no"] + 1, "fingerprint": _fp}])
+                    if _rows and _rows[-1].get("action") in (
+                            "skip_blank", "skip_duplicate"):
+                        _skip = _rows[-1]
+                except Exception:  # noqa: BLE001 - khong chac -> doc nhu cu
+                    _skip = None
+            if _skip is not None:
+                page["skipped1691"] = _skip.get("action")
+                page["warnings"].append(
+                    str(_skip.get("reason_vi") or "Bỏ qua trang trắng/trùng")
+                    + " (không gửi Lens/Google).")
+                _dup = _skip.get("duplicate_of")
+                if _dup:
+                    for q in self.pages:
+                        if int(q.get("page_no") or 0) + 1 == int(_dup):
+                            page["orig"] = q.get("orig") or ""
+                            page["trans"] = q.get("trans") or ""
+                            page["ocr_conf"] = q.get("ocr_conf") or 0
+                            break
+                self.pages.append(page)
+                continue
+            try:
+                img = _sub_img if _sub_img is not None else load_image(path)
+                self._vlm_page_label(os.path.basename(path) + _suffix)
+                from .ocr_lens import page_key as _lens_key
+
+                with _lens_key((path, _idx)):
+                    res = _ocr_memo(img, src, opts, self.tesseract_cmd) or ocr_page(img, src, opts, self.tesseract_cmd)
+                page["orig"] = res["text"]
+                page["ocr_conf"] = res["avg_conf"]
+                page["warnings"] += list(res["warnings"])
+                page["low_words"] = res["low_conf_words"]
+                _ocr_meta(page, res, img)
+            except Exception as e:
+                page["ocr_error"] = True
+                page["warnings"].append(self.t("warn_ocr_image", e=_safe_err(e, self._lang)))
+                self.job_queue.put(
+                    ("log", self.t("log_ocr_image_error", name=os.path.basename(path), e=_safe_err(e, self._lang)))
+                )
+            if page["orig"].strip():
+                self._translate_page_data(page, opts)
+            self.pages.append(page)
 
     def _apply_rejected(self, page, items, exc):
         """FIXT: cau/doan GIU GOC vi ban dich bi kiem tra loai (so / lieu / thuat ngu

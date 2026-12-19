@@ -419,6 +419,12 @@ def recall_file_settings(store, path):
 
 # ---------------------------------------------------------------- changelog
 CHANGELOG = {
+    "1.6.9.1": [
+        "Kiểm bảng đúng ô, công thức/ký hiệu Hy Lạp/chỉ số và chú thích, số Hình/Bảng khớp toàn sách; chỗ lệch liệt kê để soát, bấm nhảy tới đoạn.",
+        "Ảnh chụp hai trang sách được tách thành hai trang đọc và dịch riêng khi chắc chắn; ảnh gốc giữ nguyên.",
+        "Trang trắng và trang trùng bỏ qua trước Lens/Google kèm lý do, vẫn giữ trong file kết quả, không tốn lượt gọi.",
+        "Giao diện rà bỏ mục trùng lặp; vẫn chỉ Lens đọc, chỉ Google dịch, nhịp an toàn giữ nguyên.",
+    ],
     "1.6.9.0": [
         "Đoạn trùng lặp trong sách dùng lại bản dịch; sửa tay một chỗ áp cho mọi chỗ giống hệt, không gửi Google lại.",
         "Trang quét/Lens kém được xếp hạng kèm lý do để soát trước; câu cắt qua cột/trang được nối đúng thứ tự đọc, chỗ chưa chắc được báo soát.",
