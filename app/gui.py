@@ -9170,17 +9170,16 @@ class App(_BASE_TK):
                 self._queue_rows[f] = row
             self._update_queue_row(f, row)
             row["frame"].pack(fill="x", padx=2, pady=2)
-        # fix45: hang doi rong -> an thanh nut tren (man hinh trong da co
-        # nut Chon file/Chon thu muc - khong hien 2 bo nut trung nhau).
+        # 1.6.9.4 don giao dien: thanh nut hang doi LUON hien (ke ca
+        # khi trong) - khung trong khong con 2 nut Chon file/thu muc
+        # trung lenh nua, chi con keo-tha + chi duong toi thanh nay.
         qbar = getattr(self, "_queue_bar", None)
         if qbar is not None:
-            if self.files and not qbar.winfo_manager():
+            if not qbar.winfo_manager():
                 # thanh cuon chi duoc pack khi can (_fit_queue_height) -> dat
                 # thanh nut truoc widget dau tien DANG duoc pack.
                 _first = self.queue_scroll if self.queue_scroll.winfo_manager() else self.queue_canvas
                 qbar.pack(fill="x", padx=4, pady=(4, 2), before=_first)
-            elif not self.files and qbar.winfo_manager():
-                qbar.pack_forget()
             self._refresh_outfmt_state()  # 1.6.8.2: dong xam "Xuất ra" theo thanh nut
         empty = getattr(self, "_queue_empty", None)
         if not self.files:
@@ -9382,17 +9381,15 @@ class App(_BASE_TK):
         ttk.Label(empty, text=self.t("queue_empty_title"), font=_ui_font(13, bold=True)).pack(
             side="left", padx=(0, 14)
         )
-        btns = ttk.Frame(empty)
-        btns.pack(side="left", pady=2)
-        ttk.Button(
-            btns,
-            text=self.t("btn_choose_file"),
-            command=self._add_any_file,
-            style="Primary.TButton",
-        ).pack(side="left", padx=(0, 4))
-        ttk.Button(btns, text=self.t("btn_choose_folder"), command=self._add_folder).pack(
-            side="left", padx=4
-        )
+        # 1.6.9.4 don giao dien: bo 2 nut "Chon file/Chon thu muc" o
+        # day - trung dung lenh _add_any_file/_add_folder voi 2 nut
+        # "Them file/Them thu muc" o thanh hang doi ngay tren, cung
+        # luc hien thi. Giu keo-tha + dong chi duong toi 2 nut do.
+        ttk.Label(
+            empty,
+            text="hoặc bấm “Thêm file” / “Thêm thư mục” ở trên",
+            style="Muted.TLabel",
+        ).pack(side="left", padx=(0, 8))
         # UIC: bo dong "Dich xong, ban dich tu luu va tu mo theo lua chon o muc
         # 4. Ket qua" (queue_empty_sub) - LAP dung dong tom tat ngay o tieu de
         # "4. Ket qua · Luu canh file goc · Xong: tu mo file  Doi…". Khoa i18n giu lai.

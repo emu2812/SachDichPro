@@ -12,6 +12,7 @@ YELLOW_STATUSES = {"yellow", "kept_original", "near_match", "not_fit",
 
 from .core1690_a import OCR_FLAG_WEIGHTS, rank_ocr_pages  # noqa: E402
 from .core1691_a import collect_issues as _collect1691  # noqa: E402
+from .core1694_a import collect_issues as _collect1694  # noqa: E402
 
 
 def core1691_issues(segments):
@@ -21,6 +22,16 @@ def core1691_issues(segments):
     try:
         return [i for i in _collect1691(segments)
                 if i.get("kind") != "formula_placeholder"]
+    except Exception:  # noqa: BLE001 - bao cao khong bao gio hong
+        return []
+
+
+def core1694_issues(segments):
+    """1.6.9.4 lane A: chu Anh sot / phu dinh-dieu kien-pham vi /
+    ngoac-don vi. Chi gan co vang + liet ke, 0 Google/Lens, khong
+    tu sua ban dich."""
+    try:
+        return _collect1694(segments)
     except Exception:  # noqa: BLE001 - bao cao khong bao gio hong
         return []
 
@@ -173,19 +184,23 @@ def review_first_pages(segments, total_pages=None, done_pages=None,
     _iss1691 = {}
     for _i in core1691_issues(segments):
         _iss1691.setdefault(int(_i.get("page") or 0), []).append(_i)
+    _iss1694 = {}
+    for _i in core1694_issues(segments):
+        _iss1694.setdefault(int(_i.get("page") or 0), []).append(_i)
     rows = []
     seen = set()
     for r in page_status(segments, total_pages, done_pages):
         seen.add(r["page"])
         ocr = ocr_rank.get(r["page"])
         _n1691 = len(_iss1691.get(r["page"]) or [])
+        _n1694 = len(_iss1694.get(r["page"]) or [])
         score = (r["real_yellow"] * 3 + r["english"] * 4
                  + r["num_mismatch"] * 5 + r["missing"] * 5
-                 + r["label_yellow"] + _n1691 * 4
+                 + r["label_yellow"] + _n1691 * 4 + _n1694 * 5
                  + (ocr["score"] if ocr else r.get("ocr_score", 0)))
         if score > 0:
             rows.append(dict(r, score=round(score, 1),
-                             core1691=_n1691,
+                             core1691=_n1691, core1694=_n1694,
                              ocr_reasons=(ocr["reasons"] if ocr else []),
                              ocr_level=(ocr["level"] if ocr else "")))
     # Trang scan kem ma danh muc chua co doan (OCR loi / giu nguyen):
@@ -278,6 +293,9 @@ def quality_rows(segments, total_pages=None, done_pages=None, limit=60,
             parts.append(f"{r['missing']} nghi thiếu câu")
         if r.get("core1691"):
             parts.append(f"{r['core1691']} lỗi bảng/công thức/chú thích hình")
+        if r.get("core1694"):
+            parts.append(f"{r['core1694']} lỗi Anh sót/phủ định/"
+                         f"ngoặc-đơn vị")
         for reason in (r.get("ocr_reasons") or [])[:2]:
             parts.append("OCR: " + reason)
         rows.append({"page": r["page"],

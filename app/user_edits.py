@@ -139,6 +139,18 @@ REASON_VI = {
     "fit_risk": "Bản dịch dài hơn khung nhiều — có thể không vừa khung",
     "missing_sentence": "Bản dịch ngắn bất thường so với gốc dài — nghi thiếu câu, đối chiếu bản gốc",
     "no_translate": "Đã đánh dấu không cần dịch (giữ nguyên, không tô vàng)",
+    # 1.6.9.4 lane A: ra soat chat luong (Anh sot / phu dinh-dieu
+    # kien-pham vi / ngoac-don vi) - chi gan co vang + ly do.
+    "leftover_english": "Bản dịch còn chữ Anh chưa dịch — đối chiếu bản gốc",
+    "negation_missing": "Nghi mất ý phủ định của bản gốc — đối chiếu bản gốc",
+    "negation_added": "Nghi thêm ý phủ định không có trong bản gốc — đối chiếu bản gốc",
+    "condition_missing": "Nghi mất điều kiện/phạm vi của bản gốc — đối chiếu bản gốc",
+    "condition_added": "Nghi thêm điều kiện/phạm vi không có trong bản gốc — đối chiếu bản gốc",
+    "quantifier_scope": "Nghi lệch phạm vi lượng từ (tất cả/mỗi/chỉ) — đối chiếu bản gốc",
+    "bracket_unpaired": "Ngoặc trong bản dịch đóng/mở lệch — đối chiếu bản gốc",
+    "bracket_missing": "Nghi mất cặp ngoặc/nội dung trong ngoặc — đối chiếu bản gốc",
+    "bracket_number": "Số trong ngoặc lệch bản gốc — đối chiếu bản gốc",
+    "unit_mismatch": "Đơn vị mất/đổi/thêm so với bản gốc — kiểm tra số + đơn vị/liều",
 }
 
 # Phien ban danh muc: doi so nay -> danh muc cu bi coi la cu (stale) va
@@ -1247,6 +1259,30 @@ class EditStore:
                 if d.get("status") == "translated":
                     d["status"] = "yellow"
                     d["reason_code"] = "missing_sentence"
+        # Ra soat chat luong 1.6.9.4 lane A: Anh sot / phu dinh-
+        # dieu kien-pham vi / ngoac-don vi. Chi gan co vang + ly
+        # do + vao danh sach soat (nhu missing_sentence), 0
+        # Google/Lens, khong tu sua ban dich. Ban sua/duyet cua
+        # user thang (core1694 tu bo qua edited/reviewed).
+        try:
+            from .core1694_a import collect_issues as _collect1694
+            _by_key = {}
+            for _iss in _collect1694(out):
+                _by_key.setdefault(_iss.get("seg_key") or "",
+                                   []).append(_iss["kind"])
+            for d in out:
+                _kinds = _by_key.get(d.get("seg_key") or "") or []
+                if not _kinds or d.get("edited") or \
+                        d.get("status") == "no_translate":
+                    continue
+                for _k in _kinds:
+                    if _k not in (d.get("flags") or []):
+                        d["flags"] = list(d.get("flags") or []) + [_k]
+                if d.get("status") == "translated":
+                    d["status"] = "yellow"
+                    d["reason_code"] = _kinds[0]
+        except Exception:  # noqa: BLE001 - danh muc khong bao gio hong
+            pass
         out = self._apply_segment_ops(book_id, out)
         # Doan kho: gan theo seg_key; danh muc dung lai doi seg_id thi
         # gan lai theo cung trang + cung chu goc chuan hoa (1 doan).
@@ -1724,6 +1760,18 @@ def _cache_only_trans2(translator, text, src, dst, glossary, specialty,
     from .edit_review import missing_sentence as _missing
     if status == "translated" and _missing(text, out):
         flags = flags + ["missing_sentence"]
+    # 1.6.9.4 lane A: cung co vang chat luong o duong cache-only
+    # (0 Google/Lens) de trang thai danh muc khop hop thoai soat.
+    if status == "translated":
+        try:
+            from .core1694_a import collect_issues as _collect1694
+            for _iss in _collect1694([{"orig": text, "trans": out,
+                                       "status": status,
+                                       "seg_key": ""}]):
+                if _iss["kind"] not in flags:
+                    flags = flags + [_iss["kind"]]
+        except Exception:  # noqa: BLE001
+            pass
     status = status_for_flags(flags, base=status)
     if "missing_sentence" in flags and status == "translated":
         status = "yellow"
@@ -1735,6 +1783,15 @@ def _cache_only_trans2(translator, text, src, dst, glossary, specialty,
     if status == "yellow" and "missing_sentence" in flags and \
             reason in ("", "review"):
         reason = "missing_sentence"
+    if status == "yellow" and reason in ("", "review"):
+        for _k in flags:
+            if _k in ("leftover_english", "negation_missing",
+                      "negation_added", "condition_missing",
+                      "condition_added", "quantifier_scope",
+                      "bracket_unpaired", "bracket_missing",
+                      "bracket_number", "unit_mismatch"):
+                reason = _k
+                break
     return out, status, reason, flags
 
 

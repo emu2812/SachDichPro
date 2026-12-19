@@ -16,6 +16,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from . import edit_preview as EP
 from . import edit_review as ER
+from . import review1694 as R1694
 from . import user_edits as UE
 
 FILTERS = [
@@ -29,6 +30,7 @@ FILTERS = [
     ("near_match", "Gần khớp"),
     ("not_fit", "Không vừa khung"),
     ("number_mismatch", "Lệch số/liều"),
+    ("drug_dose", "Thuốc/liều (soát riêng)"),
     ("picture_text", "Chữ trong hình"),
     ("labels", "Nhãn ngắn"),
     ("edited", "Đã sửa"),
@@ -58,6 +60,8 @@ def segment_matches(seg, filt, query="", page_from=None, page_to=None):
     if filt == "missing_sentence" and "missing_sentence" not in \
             (seg.get("flags") or []):
         return False
+    if filt == "drug_dose" and not R1694.is_drug_dose_segment(seg):
+        return False
     if filt == "no_translate" and st != "no_translate":
         return False
     if filt == "picture_text" and seg.get("role") != "picture_text" \
@@ -76,7 +80,7 @@ def segment_matches(seg, filt, query="", page_from=None, page_to=None):
     if filt not in ("all", "yellow", "focus", "picture_text", "edited",
                     "unreviewed", "labels", "bookmarked", "hard",
                     "real_yellow",
-                    "label_yellow", "missing_sentence",
+                    "label_yellow", "missing_sentence", "drug_dose",
                     "no_translate") and st != filt:
         return False
     if query:
@@ -161,6 +165,9 @@ class EditWindow(tk.Toplevel):
         self._src_img = None
         self._crop_img = None
         self._last_bulk_edit_ids = []
+        self._drug_cache = None  # (segments_ref, rows) 1.6.9.4 lane B
+        self._gloss_sugg = []
+        self._gloss_after = None
         # Phien soát/sua: toc do that cho uoc luong thoi gian + hoan
         # tac ca phien (ghi ben trong store, dong/mo lai van hoan tac
         # duoc phien truoc).
@@ -237,14 +244,14 @@ class EditWindow(tk.Toplevel):
         self.filter_var = tk.StringVar(
             value=dict(FILTERS).get(initial_filter, "Chỗ vàng"))
         self.filter_combo = ttk.Combobox(
-            top, textvariable=self.filter_var, state="readonly", width=18,
+            top, textvariable=self.filter_var, state="readonly", width=24,
             values=[label for _k, label in FILTERS])
         self.filter_combo.pack(side="left")
         self.filter_combo.bind("<<ComboboxSelected>>",
                                lambda _e: self.refresh_list())
         ttk.Label(top, text="Tìm:").pack(side="left", padx=(10, 2))
         self.search_var = tk.StringVar()
-        ent = ttk.Entry(top, textvariable=self.search_var, width=30)
+        ent = ttk.Entry(top, textvariable=self.search_var, width=24)
         ent.pack(side="left")
         ent.bind("<Return>", lambda _e: self.refresh_list())
         ttk.Label(top, text="Trang:").pack(side="left", padx=(10, 2))
@@ -396,7 +403,17 @@ class EditWindow(tk.Toplevel):
                        for w in (self.meta_lbl, self.note_lbl,
                                  self.crop_lbl)], add="+")
         self.note_lbl.pack(fill="x", pady=(4, 0))
+        # 1.6.9.4 lane B: goi y tu dien cuon tai cho vang - chi hien
+        # khi thuat ngu khop chu goc, bam moi chen/thay (khong tu sua).
+        self._gloss_frame = ttk.Frame(right)
+        self._gloss_lbl = ttk.Label(
+            self._gloss_frame, wraplength=440, justify="left",
+            text="Gợi ý từ điển cuốn (bấm để chèn/thay, không tự sửa):")
+        self._gloss_lbl.pack(anchor="w")
+        self._gloss_btns = ttk.Frame(self._gloss_frame)
+        self._gloss_btns.pack(fill="x", pady=(2, 0))
         scope = ttk.Frame(right)
+        self._gloss_before = scope
         scope.pack(fill="x", pady=(6, 0))
         self.scope_var = tk.StringVar(value="identical")
         ttk.Radiobutton(scope, text="Mọi chỗ giống hệt",
@@ -422,15 +439,17 @@ class EditWindow(tk.Toplevel):
         ttk.Label(note_row, text="Ghi chú:").grid(row=0, column=0)
         self.note_var = tk.StringVar()
         note_ent = ttk.Entry(note_row, textvariable=self.note_var)
-        note_ent.grid(row=0, column=1, columnspan=3, sticky="ew",
-                      padx=(4, 0))
+        note_ent.grid(row=0, column=1, sticky="ew", padx=(4, 0))
         note_ent.bind("<Return>", lambda _e: self.save_note())
-        ttk.Button(note_row, text="Lưu chú",
-                   command=self.save_note).grid(
-                       row=1, column=2, pady=(3, 0))
+        # 1.6.9.4 don giao dien: bo nut "Luu chu" trung Enter; roi o
+        # ghi chu (doi doan/bam cho khac) tu luu neu chu da doi. Nut
+        # Dau trang len CUNG hang ghi chu (hang rieng bi day xuong
+        # duoi mep khi thanh goi y tu dien hien - doc mat gate PC).
+        note_ent.bind("<FocusOut>",
+                      lambda _e: self._save_note_if_changed())
         ttk.Button(note_row, text="Dấu trang",
                    command=self.toggle_bookmark).grid(
-                       row=1, column=3, padx=(4, 0), pady=(3, 0))
+                       row=0, column=2, padx=(4, 0))
         body.add(right, weight=3)
 
         self.status_lbl = ttk.Label(self, text="", wraplength=1140,
@@ -493,8 +512,9 @@ class EditWindow(tk.Toplevel):
             ("Danh sách ▾", (
                 ("Nhảy tới trang in / chương… (Ctrl+G)",
                  self.jump_dialog),
-                ("Bảng/công thức/chú thích hình…",
+                ("Bảng/công thức/Anh sót/phủ định/ngoặc-đơn vị…",
                  self.core1691_dialog),
+                ("Thuốc/liều soát riêng…", self.drug_dose_dialog),
                 ("Danh sách vàng…", self.yellow_list_dialog),
                 ("Nhãn hình còn thiếu…", self.figure_labels_dialog),
                 ("Mục lục cá nhân…", self.personal_toc_dialog),
@@ -812,16 +832,28 @@ class EditWindow(tk.Toplevel):
             pool = [s for s in self.segments if s["seg_key"] in keep]
         else:
             pool = self.segments
-        shown = [s for s in pool
-                 if segment_matches(s, filt, "", pf, pt)]
+        if filt == "drug_dose":
+            _keys = {r["seg_key"] for r in self._drug_rows()}
+            shown = [s for s in pool if s["seg_key"] in _keys
+                     and segment_matches(s, "all", "", pf, pt)]
+        else:
+            shown = [s for s in pool
+                     if segment_matches(s, filt, "", pf, pt)]
         if query:
             shown = UE.search_segments(shown, query)
         # Mac dinh danh sach soát theo muc quan trong: so/lieu/don vi
         # > sot cau > giu goc > thuat ngu/nhat quan > vang khac >
         # nhan ngan. Bo loc khac giu thu tu trang de doc lien mach.
-        if filt in ("yellow", "real_yellow", "label_yellow",
-                    "focus", "missing_sentence", "number_mismatch",
-                    "kept_original", "near_match", "not_fit"):
+        if filt == "drug_dose":
+            # 1.6.9.4: thuoc/lieu lech nang truoc (don vi de nham dau
+            # tien), doan khop xep sau theo trang.
+            _rank = {r["seg_key"]: r["rank"] for r in self._drug_rows()}
+            self.shown = sorted(shown, key=lambda s: (
+                _rank.get(s["seg_key"], 9), int(s.get("page") or 0),
+                str(s.get("seg_id") or "")))
+        elif filt in ("yellow", "real_yellow", "label_yellow",
+                      "focus", "missing_sentence", "number_mismatch",
+                      "kept_original", "near_match", "not_fit"):
             bad = UE.inconsistent_terms(self.segments)
             self.shown = UE.priority_order(shown, bad)
         else:
@@ -833,6 +865,8 @@ class EditWindow(tk.Toplevel):
                      "number_mismatch": "Lệch số", "edited": "Đã sửa",
                      "translated": "Đã dịch", "picture_text": "Chữ hình",
                      "no_translate": "Không cần dịch"}
+        _drug_bad = {r["seg_key"] for r in self._drug_rows()
+                     if r["mismatch"]}
         for i, (seg, count) in enumerate(self._display_rows):
             preview = " ".join((seg["orig"] or "").split())[:90]
             if count > 1:
@@ -841,16 +875,22 @@ class EditWindow(tk.Toplevel):
                 preview = "🔖 " + preview
             if seg.get("hard"):
                 preview = "📌 " + preview
+            _st = status_vi.get(seg["status"], seg["status"])
+            if seg["seg_key"] in _drug_bad:
+                # Lech thuoc/lieu = vang soat rieng ke ca khi trang
+                # thai goc chua vang (khong doi file xuat, chi danh
+                # dau trong danh sach soat).
+                _st = "⚠ Thuốc/liều"
+                preview = "⚠ " + preview
             self.tree.insert("", "end", iid=str(i),
-                             values=(seg["page"],
-                                     status_vi.get(seg["status"],
-                                                   seg["status"]),
-                                     preview))
+                             values=(seg["page"], _st, preview))
         stats = UE.reviewed_stats(self.segments)
         n_hard = sum(1 for s in self.segments if s.get("hard"))
         self.count_lbl.configure(
             text=f"{len(self.shown)} đoạn · vàng thân bài "
                  f"{stats['real_yellow']} · nhãn {stats['label_yellow']} "
+                 + (f"· ⚠ thuốc/liều lệch {len(_drug_bad)} "
+                    if _drug_bad else "")
                  + (f"· 📌 khó {n_hard} " if n_hard else "")
                  + f"· đã soát {stats['percent']}%")
         self._draw_page_strip()
@@ -924,6 +964,7 @@ class EditWindow(tk.Toplevel):
             pass
         self._show_crop(seg)
         self._save_session_state()
+        self._refresh_glossary_suggestions()
         self._update_note()
 
     def _on_select(self, _event=None):
@@ -954,6 +995,15 @@ class EditWindow(tk.Toplevel):
             self._dirty = True
             self.trans_text.edit_modified(False)
             self._update_note()
+            # Goi y tu dien doi theo chu dang go (tre 600ms, khong
+            # dung lai nut moi phim).
+            if self._gloss_after is not None:
+                try:
+                    self.after_cancel(self._gloss_after)
+                except tk.TclError:
+                    pass
+            self._gloss_after = self.after(
+                600, self._refresh_glossary_suggestions)
 
     def _update_note(self):
         if not self.current:
@@ -961,8 +1011,114 @@ class EditWindow(tk.Toplevel):
             return
         edited = self.trans_text.get("1.0", "end-1c")
         note = UE.number_mismatch(self.current["orig"], edited)
+        # 1.6.9.4: lech thuoc/lieu/duong/tan suat cua chu DANG SUA
+        # nhac ngay tai cho (chi nhac, van luu duoc - sua tay thang).
+        _row = R1694.analyse_segment(
+            {**self.current, "trans": edited})
+        if _row and _row["issues"]:
+            _drug = "⚠ Thuốc/liều: " + "; ".join(_row["issues"])
+            note = (note + " · " + _drug) if note else _drug
         self.note_lbl.configure(
             text=(note + " (chỉ nhắc, vẫn lưu được)") if note else "")
+
+    # -- 1.6.9.4 lane B: thuoc/lieu rieng + goi y tu dien tai cho vang --
+    def _drug_rows(self):
+        cache = self._drug_cache
+        if cache is not None and cache[0] is self.segments:
+            return cache[1]
+        src, dst = self._opts_src_dst() \
+            if hasattr(self, "app") else ("en", "vi")
+        if src in ("auto", "", None):
+            src = "en"
+        rows = R1694.drug_dose_rows(self.segments, src, dst or "vi")
+        self._drug_cache = (self.segments, rows)
+        return rows
+
+    def drug_dose_dialog(self):
+        """Danh sach soat rieng thuoc/lieu: lech vang xep dau, goc/
+        dich tung doan, bam dup nhay toi doan trong danh muc."""
+        rows = self._drug_rows()
+        if not rows:
+            return self._list_dialog(
+                "Thuốc/liều soát riêng",
+                ["Không có đoạn nào chứa tên thuốc, liều/đơn vị, "
+                 "đường dùng hay tần suất trong danh mục hiện tại."])
+        lines = [R1694.summary_vi(rows)
+                 + " — bấm đúp dòng để nhảy tới đoạn sửa."]
+        lines += [R1694.row_line(r) for r in rows]
+
+        def pick(idx):
+            if 1 <= idx <= len(rows):
+                self.filter_var.set("Thuốc/liều (soát riêng)")
+                self.refresh_list(keep_key=rows[idx - 1]["seg_key"])
+        return self._list_dialog(
+            f"Thuốc/liều soát riêng — {len(rows)} đoạn "
+            "(lệch xếp trước, bấm đúp để nhảy tới đoạn)",
+            lines, on_pick=pick)
+
+    def _refresh_glossary_suggestions(self):
+        self._gloss_after = None
+        frame = getattr(self, "_gloss_frame", None)
+        if frame is None:
+            return
+        for w in self._gloss_btns.winfo_children():
+            w.destroy()
+        self._gloss_sugg = []
+        if not self.current:
+            frame.pack_forget()
+            return
+        sugg = R1694.glossary_suggestions(
+            self.current["orig"],
+            self.trans_text.get("1.0", "end-1c"),
+            self._glossary_now())
+        self._gloss_sugg = sugg
+        todo = [s for s in sugg if s["state"] != "present"][:4]
+        done = [s for s in sugg if s["state"] == "present"]
+        if not todo and not done:
+            frame.pack_forget()
+            return
+        if not frame.winfo_manager():
+            frame.pack(fill="x", pady=(4, 0),
+                       before=self._gloss_before)
+        self._gloss_lbl.configure(text=(
+            "Gợi ý từ điển cuốn (bấm để chèn/thay, không tự sửa):"
+            if todo else "Từ điển cuốn: đã đúng cách dịch —")
+            + ((" đã có: " + ", ".join(
+                f"{s['term']} → {s['trans']}" for s in done[:3]))
+               if done else ""))
+        for s in todo:
+            ttk.Button(
+                self._gloss_btns,
+                text=f"{s['term']} → {s['trans']}",
+                command=lambda s=s: self._apply_glossary_suggestion(s),
+            ).pack(side="left", padx=(0, 4), pady=(0, 2))
+
+    def _apply_glossary_suggestion(self, sugg):
+        """Bam goi y: chen/thay vao chu dang sua, CHUA luu (Ctrl+S
+        moi luu; sua tay cua nguoi dung luon thang)."""
+        if not self.current:
+            return
+        text = self.trans_text.get("1.0", "end-1c")
+        try:
+            cursor = len(self.trans_text.get("1.0", "insert"))
+        except tk.TclError:
+            cursor = None
+        new = R1694.apply_suggestion(
+            text, sugg["term"], sugg["trans"], cursor=cursor)
+        if new == text:
+            self.set_status(
+                f"“{sugg['trans']}” đã có trong bản dịch — giữ nguyên "
+                "bản sửa của bạn.")
+            return
+        self._set_text(self.trans_text, new)
+        self._dirty = True
+        self.trans_text.focus_set()
+        self._refresh_glossary_suggestions()
+        self._update_note()
+        self.set_status(
+            f"Đã {'thay chữ gốc còn sót bằng' if sugg['state'] == 'leftover' else 'chèn'} "
+            f"“{sugg['trans']}” (từ điển cuốn: {sugg['term']}) — chưa "
+            "lưu, Ctrl+S để lưu; bạn sửa tiếp tuỳ ý.")
 
     def _stash_draft(self):
         if self.current and self._dirty:
@@ -1218,13 +1374,49 @@ class EditWindow(tk.Toplevel):
         note.pack(fill="x", padx=10, pady=(4, 0))
 
         def _note(_e=None):
-            msg = UE.number_mismatch(seg["orig"],
-                                     trans.get("1.0", "end-1c"))
+            edited = trans.get("1.0", "end-1c")
+            msg = UE.number_mismatch(seg["orig"], edited)
+            _row = R1694.analyse_segment({**seg, "trans": edited})
+            if _row and _row["issues"]:
+                _drug = "⚠ Thuốc/liều: " + "; ".join(_row["issues"])
+                msg = (msg + " · " + _drug) if msg else _drug
             note.configure(
                 text=(msg + " (chỉ nhắc, vẫn lưu được)") if msg else "")
         trans.bind("<<Modified>>", lambda _e: (
             trans.edit_modified(False), _note()))
         _note()
+        # 1.6.9.4: goi y tu dien cuon ngay trong hop sua tren trang,
+        # bam moi chen/thay, khong tu sua, chua luu cho den Ctrl+S.
+        _sugg = [s for s in R1694.glossary_suggestions(
+            seg["orig"], trans.get("1.0", "end-1c"),
+            self._glossary_now()) if s["state"] != "present"][:4]
+        if _sugg:
+            _grow = ttk.Frame(win)
+            _grow.pack(fill="x", padx=10, pady=(4, 0))
+            ttk.Label(_grow, text="Từ điển cuốn (bấm để chèn/thay):"
+                      ).grid(row=0, column=0, columnspan=2, sticky="w")
+
+            def _apply_popup(s):
+                text = trans.get("1.0", "end-1c")
+                try:
+                    cursor = len(trans.get("1.0", "insert"))
+                except tk.TclError:
+                    cursor = None
+                new = R1694.apply_suggestion(
+                    text, s["term"], s["trans"], cursor=cursor)
+                if new != text:
+                    trans.delete("1.0", "end")
+                    trans.insert("1.0", new)
+                    _note()
+                trans.focus_set()
+            for _i, s in enumerate(_sugg):
+                # 2 nut/hang: 1 hang tran mep phai hop sua o 125%
+                # (doc mat gate PC: nut thu hai bi cat chu).
+                ttk.Button(
+                    _grow, text=f"{s['term']} → {s['trans']}",
+                    command=lambda s=s: _apply_popup(s)).grid(
+                        row=1 + _i // 2, column=_i % 2, sticky="w",
+                        padx=(0, 4), pady=(2, 0))
         n_same = sum(1 for s in self.segments if s["orig"] == seg["orig"])
         row = ttk.Frame(win)
         row.pack(fill="x", padx=10, pady=(6, 0))
@@ -1540,6 +1732,16 @@ class EditWindow(tk.Toplevel):
         self.set_status(f"Đã soát {stats['reviewed']}/{stats['total']} "
                         f"({stats['percent']}%) — chỗ vàng tiếp theo.")
 
+    def _save_note_if_changed(self):
+        """Roi o ghi chu: tu luu neu chu khac ban da luu (thay nut
+        'Luu chu' da bo - don giao dien 1.6.9.4)."""
+        if not self.current:
+            return
+        saved = (self.current.get("hard_note")
+                 or self.current.get("note") or "").strip()
+        if self.note_var.get().strip() != saved:
+            self.save_note()
+
     def save_note(self):
         if not self.current:
             return
@@ -1688,7 +1890,16 @@ class EditWindow(tk.Toplevel):
         win.geometry("900x480")
         win.transient(self)
         lb = tk.Listbox(win, width=130, height=24)
-        lb.pack(fill="both", expand=True, padx=8, pady=8)
+        # 1.6.9.4: dong dai (goc/dich thuoc-lieu) cuon ngang duoc,
+        # khong bi cat mat phan dich o mep phai (doc mat gate PC).
+        # Luoi co dinh hang cuon/nut: pack expand ep mat thanh cuon.
+        _xsb = ttk.Scrollbar(win, orient="horizontal",
+                             command=lb.xview)
+        lb.configure(xscrollcommand=_xsb.set)
+        win.rowconfigure(0, weight=1)
+        win.columnconfigure(0, weight=1)
+        lb.grid(row=0, column=0, sticky="nsew", padx=8, pady=(8, 0))
+        _xsb.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 8))
         for line in lines or ["(trống)"]:
             lb.insert("end", line)
         if on_pick:
@@ -1699,7 +1910,8 @@ class EditWindow(tk.Toplevel):
                     win.destroy()
             lb.bind("<Double-Button-1>", pick)
             ttk.Button(win, text="Đi tới / Chọn mục đã chọn",
-                       command=pick).pack(pady=(0, 8))
+                       command=pick).grid(row=2, column=0,
+                                          pady=(0, 8))
         return win
 
     def terminology_dialog(self):
@@ -1873,18 +2085,24 @@ class EditWindow(tk.Toplevel):
             on_pick=pick if any(pg for pg, _l in rows) else None)
 
     def core1691_dialog(self):
-        """1.6.9.1: bang dung o / cong thuc-Hy Lap-chi so / chu
-        thich+so hinh khop ca sach. Bam dup dong -> nhay doan sua."""
+        """1.6.9.1 + 1.6.9.4 lane A (cung mot muc menu, khong them
+        dieu khien): bang dung o / cong thuc-Hy Lap-chi so / chu
+        thich+so hinh + chu Anh sot / phu dinh-dieu kien-pham vi /
+        ngoac-don vi khop ca sach. Bam dup dong -> nhay doan sua."""
         from .core1691_a import summary_vi as _sum1691
+        from .core1694_a import summary_vi as _sum1694
 
-        issues = ER.core1691_issues(self.segments)
+        issues1691 = ER.core1691_issues(self.segments)
+        issues1694 = ER.core1694_issues(self.segments)
+        issues = issues1691 + issues1694
         if not issues:
             return self._list_dialog(
-                "Bảng/công thức/chú thích hình",
+                "Bảng/công thức/Anh sót/phủ định/ngoặc-đơn vị",
                 ["Không phát hiện lỗi bảng đúng ô, công thức/ký hiệu "
-                 "Hy Lạp/chỉ số, hay chú thích và số hình trong "
-                 "danh mục hiện tại."])
-        lines = [_sum1691(issues)]
+                 "Hy Lạp/chỉ số, chú thích và số hình, chữ Anh sót, "
+                 "lệch phủ định/điều kiện/phạm vi, hay lệch "
+                 "ngoặc/đơn vị trong danh mục hiện tại."])
+        lines = [_sum1691(issues1691), _sum1694(issues1694)]
         for it in issues:
             lines.append(
                 f"Trang {it.get('page') or '?'} · "
@@ -1892,16 +2110,16 @@ class EditWindow(tk.Toplevel):
                 + (f" — {it['detail']}" if it.get("detail") else ""))
 
         def pick(idx):
-            if 1 <= idx <= len(issues):
-                key = issues[idx - 1].get("seg_key") or ""
+            if 2 <= idx <= len(issues) + 1:
+                key = issues[idx - 2].get("seg_key") or ""
                 if key:
                     self.filter_var.set("Tất cả đoạn")
                     self.refresh_list(keep_key=key)
-                elif issues[idx - 1].get("page"):
-                    self.preview_goto(int(issues[idx - 1]["page"]))
+                elif issues[idx - 2].get("page"):
+                    self.preview_goto(int(issues[idx - 2]["page"]))
         return self._list_dialog(
-            f"Bảng/công thức/chú thích hình — {len(issues)} chỗ cần soát "
-            "(bấm đúp để nhảy tới đoạn)",
+            f"Bảng/công thức/Anh sót/phủ định/ngoặc-đơn vị — "
+            f"{len(issues)} chỗ cần soát (bấm đúp để nhảy tới đoạn)",
             lines, on_pick=pick)
 
     def personal_toc_dialog(self):
@@ -3207,7 +3425,15 @@ class EditWindow(tk.Toplevel):
             "Xuất lại có kiểm dấu/font/tràn khung trước; app chỉ "
             "liệt kê để bạn sửa, không tự sửa/tự cắt chữ.",
             "Ghi chú/dấu trang là của riêng bạn, xuất riêng, không vào "
-            "file dịch. Vị trí sửa được nhớ cho lần mở sau.",
+            "file dịch. Ghi chú tự lưu khi Enter hoặc rời ô. Vị trí "
+            "sửa được nhớ cho lần mở sau.",
+            "Bộ lọc Thuốc/liều (soát riêng) + menu Danh sách ▾ → "
+            "Thuốc/liều soát riêng: đoạn có thuốc/liều/đường dùng/tần "
+            "suất xếp riêng, lệch (đơn vị dễ nhầm mg/mcg trước) xếp "
+            "đầu kèm gốc/dịch, bấm đúp nhảy tới đoạn.",
+            "Gợi ý từ điển cuốn hiện ngay dưới ô sửa khi thuật ngữ "
+            "khớp bản gốc: bấm mới chèn/thay vào chữ đang sửa, app "
+            "không tự sửa và chưa lưu cho đến Ctrl+S.",
             "Xuất lại bản đã sửa dùng bản dịch đã lưu, 0 lượt "
             "Google/Lens; đoạn chưa dịch giữ gốc + vàng + đếm rõ.",
         ])

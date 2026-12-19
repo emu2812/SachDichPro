@@ -419,6 +419,12 @@ def recall_file_settings(store, path):
 
 # ---------------------------------------------------------------- changelog
 CHANGELOG = {
+    "1.6.9.4": [
+        "Phát hiện chữ Anh còn sót, kiểm phủ định/điều kiện/phạm vi, ngoặc và cặp số–đơn vị: chỗ lệch tô vàng kèm lý do tiếng Việt, không thêm lượt Google/Lens.",
+        "Danh sách soát riêng thuốc/liều: lệch đơn vị/liều/đường dùng/tần suất xếp lên đầu kèm bản gốc và bản dịch, bấm nhảy tới đoạn.",
+        "Tại chỗ vàng có gợi ý thuật ngữ từ từ điển cuốn, bấm để thay hoặc chèn; không bấm thì không đổi chữ, sửa tay luôn thắng.",
+        "Giao diện bỏ nút trùng ở màn hình chính và trình sửa; vẫn chỉ Lens đọc, chỉ Google dịch, nhịp an toàn giữ nguyên.",
+    ],
     "1.6.9.3": [
         "Học ngưỡng chặn từ sổ số liệu và gợi ý ngân sách thận trọng (chỉ đổi khi bạn bấm Áp dụng gợi ý).",
         "Đoạn Google trả lời hỏng được chia riêng theo câu gửi lại, không gửi lại cả trang.",
