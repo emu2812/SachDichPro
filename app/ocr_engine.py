@@ -6831,6 +6831,56 @@ def _lens_cols(img, settings):
         return [(0, img.size[0])], 0.0
 
 
+def _deskew_before_lens(img, settings):
+    """1.6.9.0 (5) tich hop: chinh thang trang scan nghieng TRUOC Lens.
+
+    Chi khi Lens that su duoc gui (lens_allowed): cache-only / offline /
+    Chi may -> tra nguyen anh, khong xoay, khong gui gi. Chi xoay khi
+    goc chac chan (imageprep.deskew_for_lens); anh goc khong bi sua.
+    Tra (anh_gui_Lens, bao_cao|None)."""
+    st = settings or {}
+    if st.get("_cache_only"):
+        return img, None
+    try:
+        from . import ocr_lens as _ol
+
+        if not _ol.lens_allowed(st)[0]:
+            return img, None
+        from .imageprep import deskew_for_lens
+
+        out, rep = deskew_for_lens(
+            img, settings=st,
+            page=st.get("_page_no") or st.get("page_no"))
+        if rep.get("applied"):
+            _log_event("INFO", "OCR-DESKEW", rep.get("summary_vi") or "",
+                       {"page": rep.get("page"),
+                        "angle": rep.get("angle")})
+        return out, rep
+    except Exception as e:  # noqa: BLE001 - loi thi gui anh goc nhu cu
+        _sd_note("ocr_engine._deskew_before_lens", e)
+        return img, None
+
+
+def _map_res_bbox(res, size, angle, back):
+    """Anh xa moi khung trong ket qua OCR giua anh goc va anh da thang
+    (khoi + tu + vung hong + so trang) bang core1690_b.map_bbox."""
+    if not angle:
+        return res
+    from .core1690_b import map_bbox
+
+    for b in res.get("blocks") or []:
+        if b.get("bbox"):
+            b["bbox"] = map_bbox(b["bbox"], size, angle, back=back)
+        for w in b.get("words") or []:
+            if isinstance(w, dict) and w.get("bbox"):
+                w["bbox"] = map_bbox(w["bbox"], size, angle, back=back)
+    for k in ("failed_regions", "page_numbers"):
+        for r in res.get(k) or []:
+            if isinstance(r, dict) and r.get("bbox"):
+                r["bbox"] = map_bbox(r["bbox"], size, angle, back=back)
+    return res
+
+
 def _ocr_page_lens(img, src_lang, settings):
     """1.6.8.3 R1/R2 (user 2026-12-11 10:08 "chỉ len là mỗi len đọc thôi chứ"; 10:12 "việc ai thì người đó làm"):
     trang scan o che do Chi Lens. KHONG mot luot Tesseract nao (khong available_engines / OSD / detect_ocr_lang / 4 view /
@@ -6840,7 +6890,12 @@ def _ocr_page_lens(img, src_lang, settings):
     from . import ocr_lens
 
     t0 = _now()
-    cols, ink = _lens_cols(img, settings)
+    # 1.6.9.0 (5): trang nghieng -> gui ban da thang cho Lens, khung
+    # Lens anh xa nguoc ve toa do trang GOC o duoi (anh goc giu nguyen).
+    _lens_img, _deskew = _deskew_before_lens(img, settings)
+    _dang = float((_deskew or {}).get("angle") or 0.0) \
+        if (_deskew or {}).get("applied") else 0.0
+    cols, ink = _lens_cols(_lens_img, settings)
     res = {"text": "", "blocks": [], "avg_conf": 0.0, "engine": "lens", "engines_used": ["lens"], "columns": len(cols),
            "low_conf_words": [], "prep": {"steps": [], "angle": 0.0, "scale": 1.0, "threshold": None}, "warnings": [],
            "tess_lang": tess_lang_for(src_lang), "ocr_lang_detected": None, "noise_lines": 0, "noise_words": 0,
@@ -6848,7 +6903,10 @@ def _ocr_page_lens(img, src_lang, settings):
            "budget_hit": 0, "degraded_layers": 0, "layer_error": None}
     t_cols = round(_now() - t0, 2)
     try:
-        res = ocr_lens.apply_lens(img, res, src_lang, settings)
+        _st = dict(settings or {}, _deskew_angle=_dang) if _dang else settings
+        res = ocr_lens.apply_lens(_lens_img, res, src_lang, _st)
+        if _dang and not (res.get("lens") or {}).get("kept_page"):
+            _map_res_bbox(res, img.size, _dang, back=True)
     except ocr_lens.LensModeChanged:
         raise
     except Exception as e:  # noqa: BLE001 - loi bat ngo: giu anh goc ca trang + vang (khong chu may)
@@ -6870,6 +6928,10 @@ def _ocr_page_lens(img, src_lang, settings):
                 res["ocr_lang_detected"] = _d
         except Exception as e:  # noqa: BLE001
             _sd_note("ocr_engine._ocr_page_lens.lang", e)
+    if _deskew:
+        res["deskew"] = {k: _deskew.get(k) for k in
+                         ("angle", "applied", "page", "summary_vi",
+                          "reason_vi")}
     ll = res.setdefault("lens_layout", {})
     ll["ink_ratio"] = round(ink, 4)
     ll["seconds_cols"] = t_cols
@@ -6962,10 +7024,18 @@ def _ocr_page_core(img, src_lang, settings, tesseract_cmd=None, progress=None):
     res.setdefault("tess_lang", tess_lang_for(src_lang))
     # 1.6.8 B1 (user 2026-12-02 19:52/20:10): Google Lens doc lai trang - cho khac bo doc trong may ->
     # TO VANG; Lens loi/bi chan -> giu ket qua tren + thong bao. Tat / che do (3) -> khong gui gi.
+    # 1.6.9.0 (5): che do Tu dong cung chinh thang truoc Lens; khoi may
+    # anh xa sang toa do anh da thang de ghep, roi anh xa nguoc ve goc.
+    _lens_img, _deskew = _deskew_before_lens(img, settings)
+    _dang = float((_deskew or {}).get("angle") or 0.0) \
+        if (_deskew or {}).get("applied") else 0.0
+    if _dang:
+        _map_res_bbox(res, img.size, _dang, back=False)
     try:
         from . import ocr_lens
 
-        res = ocr_lens.apply_lens(img, res, src_lang, settings)
+        _st = dict(settings or {}, _deskew_angle=_dang) if _dang else settings
+        res = ocr_lens.apply_lens(_lens_img, res, src_lang, _st)
     except Exception as e:  # noqa: BLE001 - lop phu khong bao gio lam mat trang
         if type(e).__name__ == "LensWaitStopped":
             raise  # user bam Dung khi dang cho Lens (che do Chi Lens) -> dung dot, khong doc may lang le
@@ -6987,6 +7057,12 @@ def _ocr_page_core(img, src_lang, settings, tesseract_cmd=None, progress=None):
                     res.setdefault("warnings", []).append(wmsg("ocr_lens_auto_fb", why=wmsg("ocr_lens_why_error")))
         except Exception as _e2:  # noqa: BLE001
             _sd_note("ocr_engine.ocr_page.lens_fallback", _e2)
+    if _dang:
+        if not (res.get("lens") or {}).get("kept_page"):
+            _map_res_bbox(res, img.size, _dang, back=True)
+        res["deskew"] = {k: _deskew.get(k) for k in
+                         ("angle", "applied", "page", "summary_vi",
+                          "reason_vi")}
     # OCRV (v1.6.7): Q90 + luat 'x' o MOI muc doc - chi THEM to vang, khong doi
     # chu/do tin cay (do that 23 trang: bat '04-25', '4.1)', 'x'->'×').
     try:

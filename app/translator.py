@@ -2412,6 +2412,13 @@ class Translator:
         self.last_user_edit = False
         self.last_no_translate = False
         self.user_edit_count = 0
+        # 1.6.9.0 Lane A: doan giong het lap lai trong sach dich 1 lan,
+        # dung lai moi cho (ke ca ban co co vang - co duoc phat lai y
+        # het, khong mat vang, khong gui Google lai cung 1 doan).
+        self._dup_memo = {}
+        self.dup_saved_calls = 0
+        self.dup_saved_chars = 0
+        self.last_dup_reuse = False
 
     # -- lop sua cua nguoi dung -------------------------------------------
     def edit_store(self):
@@ -4497,6 +4504,9 @@ class Translator:
                     continue
                 if self._flag_memo_has(para, _psrc, dst, specialty, glossary, _mg, _provider):
                     continue
+                if self._dup_has(para, _psrc, dst, specialty, glossary,
+                                 _mg, _provider):
+                    continue  # 1.6.9.0: doan trung da dich trong phien
                 if self._ctx_lookup(para, dst, self._ctx_cfg(specialty, glossary, _mg, _provider), src=_psrc) is not None:
                     continue
                 if self._near_cache_candidate(para, dst, specialty, glossary, _mg, _provider) is not None:
@@ -4513,9 +4523,14 @@ class Translator:
             if len(chunks) != 1:
                 continue
             key = (chunks[0], _src, dst)
-            if key in self._google_prefetch or key in seen:
+            # 1.6.9.0: bien the hinh thuc cua cung 1 doan trong cung danh
+            # sach chi gui 1 lan (khoa theo dup_norm + cau hinh dich).
+            _dk = self._dup_key(para, _src, dst, specialty, glossary,
+                                _mg, _provider)
+            if key in self._google_prefetch or key in seen or _dk in seen:
                 continue
             seen.add(key)
+            seen.add(_dk)
             items.append((para, chunks[0], _src))
         return items
 
@@ -5142,6 +5157,7 @@ class Translator:
         self.last_needs_review = False
         self.last_user_edit = False
         self.last_no_translate = False
+        self.last_dup_reuse = False
         # Ban sua tay cua user thang tat ca (tu dien tieu de, TM, gan khop,
         # Google) va khong vang: luu sua = het vang ngay. Tra tren van ban
         # goc that, truoc bao ve placeholder; ban sua tra nguyen van.
@@ -5171,6 +5187,8 @@ class Translator:
         if _provider != "argos" and not self.settings.get("offline_only"):
             _cx = self._ctx_lookup(para, dst, self._ctx_cfg(specialty, glossary, _mg, _provider), src=src)
             if _cx is not None:
+                self._dup_remember(para, _cx, src, dst, specialty, glossary,
+                                   _mg, _provider)
                 return _cx
         cached = self._tm_lookup_any(para, src, dst, specialty, glossary, _mg, _provider)
         if cached and _provider != "argos" and self._symbol_bad(para, cached):
@@ -5180,11 +5198,26 @@ class Translator:
             cached = None
         if cached:
             self.stats["cache_hit"] += 1
-            if _provider == "argos" or self.settings.get("offline_only"):
+            _off = _provider == "argos" or self.settings.get("offline_only")
+            if _off:
                 self._mark_offline()
+            self._dup_remember(para, cached, src, dst, specialty, glossary,
+                               _mg, _provider, offline=bool(_off))
             return cached
+        _dup = self._dup_lookup(para, src, dst, specialty, glossary, _mg,
+                                _provider)
+        if _dup is not None:
+            return _dup
+        _tf_before = getattr(self, "term_flag_count", 0)
         _fm = self._flag_memo_get(para, src, dst, specialty, glossary, _mg, _provider)
         if _fm is not None:
+            self._dup_remember(
+                para, _fm, src, dst, specialty, glossary, _mg, _provider,
+                term=(list(self.last_term_flag)
+                      if getattr(self, "term_flag_count", 0) > _tf_before
+                      and getattr(self, "last_term_flag", None) else None),
+                review=((REVIEW_MARK, _provider or "")
+                        if self.last_needs_review else None))
             return _fm
         _near = self._near_cache_candidate(
             para, dst, specialty, glossary, _mg, _provider)
@@ -5213,6 +5246,8 @@ class Translator:
             if off_cached and not self._online_possible():
                 self.stats["cache_hit"] += 1
                 self._mark_offline()
+                self._dup_remember(para, off_cached, src, dst, specialty,
+                                   glossary, _mg, _provider, offline=True)
                 return off_cached
         text, slots, slot_open, pre_gloss, terms = self._protect_para(para, glossary, specialty, src)
         self._offline_hint = (text, pre_gloss, terms, slots)
@@ -5373,10 +5408,25 @@ class Translator:
             self.stats["translated"] += 1
             if _put_provider != "argos":
                 self._flag_memo_put(para, out, src, dst, specialty, glossary, _mg, _provider, _rv0, _tfa)
+            # 1.6.9.0: ban co co vang cung nho cho doan trung sau dung lai
+            # (co vang phat lai y het) thay vi gui Google lai cung 1 doan.
+            self._dup_remember(
+                para, out, src, dst, specialty, glossary, _mg, _provider,
+                offline=(_put_provider == "argos"),
+                term=(list(self.last_term_flag)
+                      if getattr(self, "term_flag_count", 0) > _tfa
+                      and getattr(self, "last_term_flag", None) else None),
+                review=((((self.review_flags[-1].get("why") or REVIEW_MARK)
+                          if getattr(self, "review_count", 0) > _rv0
+                          and getattr(self, "review_flags", None)
+                          else REVIEW_MARK), _provider or "")
+                        if self.last_needs_review else None))
             return out
         self.tm.put(para, out, src, dst, specialty, glossary, _mg, _put_provider)
         if _put_provider != "argos":
             self._ctx_remember(para, out, src, dst, self._ctx_cfg(specialty, glossary, _mg, _provider))
+        self._dup_remember(para, out, src, dst, specialty, glossary, _mg,
+                           _provider, offline=(_put_provider == "argos"))
         self.stats["translated"] += 1
         return out
 
@@ -5603,6 +5653,91 @@ class Translator:
     # dich VA dat lai DUNG co (term_flag_count/last_term_flag, review_count/review_flags qua _mark_review) ->
     # lop tren to vang y nhu lan dau. Tat: cai dat "export_reuse_flagged" = False.
     _FLAG_MEMO_MAX = 5000
+
+    # -- 1.6.9.0 Lane A: doan trung lap dich 1 lan ----------------------
+    def _dup_key(self, para, src, dst, specialty, glossary, mg, provider):
+        from .core1690_a import dup_key
+        # Provider khong vao khoa: ban Google dung lai o moi duong online;
+        # ban offline phan biet bang co offline trong gia tri nho (de con
+        # nang cap online khi mang tro lai, khong khoa cung ban offline).
+        return dup_key(para, src, dst, specialty, glossary, mg, "")
+
+    def _dup_remember(self, para, out, src, dst, specialty, glossary, mg,
+                      provider, offline=False, term=None, review=None):
+        try:
+            if not str(out or "").strip() or not str(para or "").strip():
+                return
+            memo = self.__dict__.setdefault("_dup_memo", {})
+            if len(memo) > 30000:
+                memo.clear()
+            key = self._dup_key(para, src, dst, specialty, glossary, mg,
+                                provider)
+            old = memo.get(key)
+            # Ban online thang ban offline da nho (nang cap xong thi cac
+            # cho trung sau dung ban online, khong quay lai ban offline).
+            if old is not None and not old.get("offline") and offline:
+                return
+            memo[key] = {"out": out, "offline": bool(offline),
+                         "term": list(term) if term else None,
+                         "review": review,
+                         "provider": provider or ""}
+        except Exception as _sd_e:  # noqa: BLE001 - chi la toi uu
+            _sd_note("translator._dup_remember", _sd_e)
+
+    def _dup_lookup(self, para, src, dst, specialty, glossary, mg,
+                    provider):
+        """Ban dich da co cua doan giong het (chi khac hinh thuc phan
+        doan) trong phien nay, hoac None. Ban sua tay da duoc tra TRUOC
+        o _translate_paragraph_core nen sua tay luon thang ban dung lai.
+        Ban offline chi dung lai khi van offline/cache-only; online
+        dung duoc thi de duong thuong nang cap len Google nhu cu."""
+        try:
+            memo = self.__dict__.get("_dup_memo") or {}
+            hit = memo.get(self._dup_key(para, src, dst, specialty,
+                                         glossary, mg, provider))
+            if hit is None:
+                return None
+            if hit.get("offline") and provider != "argos" \
+                    and not self.settings.get("offline_only") \
+                    and not self._tl_depth("_cache_only_depth") \
+                    and self._online_possible():
+                return None  # cho nang cap online nhu cu
+            if self._symbol_bad(para, hit["out"]):
+                return None
+            if hit.get("term"):
+                self.term_flag_count = \
+                    getattr(self, "term_flag_count", 0) + 1
+                self.last_term_flag = list(hit["term"])
+            if hit.get("review"):
+                why, prov = hit["review"]
+                self._mark_review([why] if why else [], prov)
+            if hit.get("offline"):
+                self._mark_offline()
+            self.last_dup_reuse = True
+            self.dup_saved_calls = getattr(self, "dup_saved_calls", 0) + 1
+            self.dup_saved_chars = getattr(self, "dup_saved_chars", 0) \
+                + len(str(para or ""))
+            self.stats["dup_reuse"] = self.stats.get("dup_reuse", 0) + 1
+            self.stats["cache_hit"] += 1
+            return hit["out"]
+        except Exception as _sd_e:  # noqa: BLE001
+            _sd_note("translator._dup_lookup", _sd_e)
+            return None
+
+    def _dup_has(self, para, src, dst, specialty, glossary, mg, provider):
+        try:
+            memo = self.__dict__.get("_dup_memo") or {}
+            hit = memo.get(self._dup_key(para, src, dst, specialty,
+                                         glossary, mg, provider))
+            if hit is None:
+                return False
+            if hit.get("offline") and provider != "argos" \
+                    and not self.settings.get("offline_only") \
+                    and self._online_possible():
+                return False
+            return True
+        except Exception:  # noqa: BLE001
+            return False
 
     def _flag_memo_key(self, para, src, dst, specialty, glossary, mg, provider):
         return _hash(para, src, dst, specialty, glossary, mg, provider)

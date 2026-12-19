@@ -2530,7 +2530,7 @@ def _redraw_office_pictures(path, ext, translator, opts, report):
                 raise
             _sd_note("office.pic_window", _e_win)
     for name in [i.filename for i in infos if _MEDIA_RX.match(i.filename)]:
-        new, info = PX.redraw(data[name], _tl, _nr, dst=dst, src=src, settings=opts, prefetch_lines=_pf_lines, line_context=_line_ctx)
+        new, info = PX.redraw(data[name], _tl, _nr, dst=dst, src=src, settings=dict(opts, _page_no=1), prefetch_lines=_pf_lines, line_context=_line_ctx)
         if new is not None:
             changed[name] = new
             report["pictures_redrawn"] = int(report.get("pictures_redrawn", 0) or 0) + 1

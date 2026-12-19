@@ -1719,7 +1719,11 @@ def apply_lens(img, res, src_lang, settings, fetcher=None, picture=False):
     src = img.rotate(rot, expand=True) if rot else img
     key = getattr(_TL, "key", None)
     if key is not None:
-        key = key + (str(lang), rot)
+        # 1.6.9.0: anh gui Lens da chinh thang co toa do khac anh goc ->
+        # khoa nho rieng theo goc, khong tron ban doc goc/da thang.
+        _dk = (settings or {}).get("_deskew_angle")
+        key = key + (str(lang), rot,
+                     round(float(_dk), 1) if _dk else 0)
         with _LOCK:
             raw = _CACHE.get(key)
         if raw is None:

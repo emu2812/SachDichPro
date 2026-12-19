@@ -250,11 +250,15 @@ class EditWindow(tk.Toplevel):
         ttk.Label(top, text="Trang:").pack(side="left", padx=(10, 2))
         self.page_from_var = tk.StringVar()
         self.page_to_var = tk.StringVar()
-        ttk.Entry(top, textvariable=self.page_from_var, width=6).pack(side="left")
+        _pf = ttk.Entry(top, textvariable=self.page_from_var, width=6)
+        _pf.pack(side="left")
+        _pf.bind("<Return>", lambda _e: self.refresh_list())
         ttk.Label(top, text="–").pack(side="left")
-        ttk.Entry(top, textvariable=self.page_to_var, width=6).pack(side="left")
-        ttk.Button(top, text="Lọc", command=self.refresh_list).pack(
-            side="left", padx=(6, 0))
+        _pt = ttk.Entry(top, textvariable=self.page_to_var, width=6)
+        _pt.pack(side="left")
+        _pt.bind("<Return>", lambda _e: self.refresh_list())
+        # 1.6.9.0 don giao dien: bo nut "Loc" - doi bo loc tu loc,
+        # Enter o Tim/trang tu/trang den deu loc (khong mat duong).
         self.count_lbl = ttk.Label(top, text="")
         self.count_lbl.pack(side="right")
 
@@ -491,6 +495,7 @@ class EditWindow(tk.Toplevel):
                  self.jump_dialog),
                 ("Đoạn khó…", self.hard_dialog),
                 ("Danh sách vàng…", self.yellow_list_dialog),
+                ("Nhãn hình còn thiếu…", self.figure_labels_dialog),
                 ("Mục lục cá nhân…", self.personal_toc_dialog),
                 ("Soát trước + thời gian còn lại…",
                  self.review_first_dialog),
@@ -1827,6 +1832,45 @@ class EditWindow(tk.Toplevel):
         n = UE.export_yellow_list(self.segments, path, fmt)
         self.set_status(f"Đã xuất danh sách {n} chỗ vàng: {path}")
 
+    def figure_labels_dialog(self):
+        """1.6.9.0 (4): nhan hinh con thieu (giu goc + vang) kem
+        trang/khung; bam dup dong co trang -> nhay xem truoc trang do
+        de bam dung cho vang sua tay."""
+        from . import core1690_b as _c1690
+
+        reps = _c1690.figure_reports()
+        missing = _c1690.missing_figure_labels()
+        rows = []  # (trang hoac None, dong chu)
+        for rep in reps:
+            rows.append((rep.get("page"), rep.get("summary_vi") or ""))
+        for it in missing:
+            pg = it.get("page")
+            bb = it.get("bbox") or [0, 0, 0, 0]
+            rows.append((pg,
+                         f"THIẾU nhãn: “{it.get('text') or ''}”"
+                         + (f" ở trang {pg}" if pg else "")
+                         + f" (khung {bb[0]:.0f},{bb[1]:.0f}–"
+                           f"{bb[2]:.0f},{bb[3]:.0f} trên hình) — "
+                         + str(it.get("reason_vi") or "")))
+        if not rows:
+            rows = [(None, "Chưa có hình nào được kiểm nhãn trong phiên "
+                           "này. Nhãn chưa dịch được sẽ hiện ở đây "
+                           "(giữ gốc + tô vàng).")]
+
+        def pick(idx):
+            if idx < len(rows) and rows[idx][0]:
+                self.preview_goto(int(rows[idx][0]))
+                self.set_status(
+                    f"Đã nhảy tới trang {rows[idx][0]} — bấm chỗ vàng "
+                    "trên hình để sửa nhãn.")
+        total = sum(int(r.get("total") or 0) for r in reps)
+        done = sum(int(r.get("translated") or 0) for r in reps)
+        return self._list_dialog(
+            f"Nhãn hình còn thiếu — đã dịch {done}/{total}, "
+            f"còn {len(missing)} (bấm đúp để nhảy tới trang)",
+            [line for _pg, line in rows],
+            on_pick=pick if any(pg for pg, _l in rows) else None)
+
     def personal_toc_dialog(self):
         toc = UE.personal_toc(self.store, self.book_id, self.segments)
         notes_n = len(self.store.notes(self.book_id))
@@ -2383,7 +2427,8 @@ class EditWindow(tk.Toplevel):
             head.append("")
         rows = ER.review_first_pages(
             self.segments, done_pages=set(self.partial_pages)
-            if self.partial_pages else None)
+            if self.partial_pages else None,
+            ocr_pages=getattr(self.app, "_ocr_pages", None))
         lines = list(head)
         for r in rows:
             parts = []

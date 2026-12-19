@@ -10,6 +10,8 @@ import unicodedata
 YELLOW_STATUSES = {"yellow", "kept_original", "near_match", "not_fit",
                    "number_mismatch"}
 
+from .core1690_a import OCR_FLAG_WEIGHTS, rank_ocr_pages  # noqa: E402
+
 
 def _fold(text):
     t = unicodedata.normalize("NFD", str(text or ""))
@@ -116,6 +118,14 @@ def page_status(segments, total_pages=None, done_pages=None):
         reviewed = sum(1 for s in segs
                        if s.get("reviewed") or s.get("edited"))
         no_tr = sum(1 for s in segs if s.get("status") == "no_translate")
+        # 1.6.9.0 Lane A: tin hieu OCR kem tren trang (co trong danh muc)
+        ocr_flags = {}
+        for s in segs:
+            for f in (s.get("flags") or []):
+                if f in OCR_FLAG_WEIGHTS:
+                    ocr_flags[f] = ocr_flags.get(f, 0) + 1
+        ocr_score = sum(OCR_FLAG_WEIGHTS[f] * n
+                        for f, n in ocr_flags.items())
         if done is not None and page not in done:
             state = "todo"
         elif not segs:
@@ -134,22 +144,46 @@ def page_status(segments, total_pages=None, done_pages=None):
                     "english": english, "num_mismatch": num,
                     "missing": missing, "edited": edited,
                     "reviewed": reviewed, "total": len(segs),
-                    "no_translate": no_tr})
+                    "no_translate": no_tr,
+                    "ocr_flags": ocr_flags, "ocr_score": ocr_score})
     return out
 
 
 def review_first_pages(segments, total_pages=None, done_pages=None,
-                       limit=None):
+                       limit=None, ocr_pages=None):
     """Trang can soát truoc: nhieu vang that / con tieng Anh / lech so
-    / nghi thieu cau len dau. Diem: vang that x3 + tieng Anh x4 +
-    lech so x5 + thieu cau x5 + vang nhan x1. Chi trang co diem > 0."""
+    / nghi thieu cau / OCR kem len dau. Diem: vang that x3 + tieng Anh
+    x4 + lech so x5 + thieu cau x5 + vang nhan x1 + diem OCR kem
+    (1.6.9.0: co OCR trong danh muc + tin hieu trang scan/Lens neu
+    ocr_pages duoc truyen - scan_pages cua report). Chi trang diem > 0.
+    Moi dong kem ocr_reasons tieng Viet khi co."""
+    ocr_rank = {r["page"]: r for r in rank_ocr_pages(ocr_pages, segments)}
     rows = []
+    seen = set()
     for r in page_status(segments, total_pages, done_pages):
+        seen.add(r["page"])
+        ocr = ocr_rank.get(r["page"])
         score = (r["real_yellow"] * 3 + r["english"] * 4
                  + r["num_mismatch"] * 5 + r["missing"] * 5
-                 + r["label_yellow"])
+                 + r["label_yellow"]
+                 + (ocr["score"] if ocr else r.get("ocr_score", 0)))
         if score > 0:
-            rows.append(dict(r, score=score))
+            rows.append(dict(r, score=round(score, 1),
+                             ocr_reasons=(ocr["reasons"] if ocr else []),
+                             ocr_level=(ocr["level"] if ocr else "")))
+    # Trang scan kem ma danh muc chua co doan (OCR loi / giu nguyen):
+    # van phai len danh sach soát truoc.
+    for page, ocr in ocr_rank.items():
+        if page not in seen and ocr["score"] > 0:
+            rows.append({"page": page, "state": "yellow", "yellow": 0,
+                         "real_yellow": 0, "label_yellow": 0,
+                         "english": 0, "num_mismatch": 0, "missing": 0,
+                         "edited": 0, "reviewed": 0, "total": 0,
+                         "no_translate": 0, "ocr_flags": {},
+                         "ocr_score": ocr["score"],
+                         "score": ocr["score"],
+                         "ocr_reasons": ocr["reasons"],
+                         "ocr_level": ocr["level"]})
     rows.sort(key=lambda r: (-r["score"], r["page"]))
     return rows[:limit] if limit else rows
 
@@ -202,7 +236,8 @@ def chapter_stats(segments, chapters, locked=None):
     return out
 
 
-def quality_rows(segments, total_pages=None, done_pages=None, limit=60):
+def quality_rows(segments, total_pages=None, done_pages=None, limit=60,
+                 ocr_pages=None):
     """Dong bao cao chat luong bam duoc: moi dong gan trang + seg_key
     doan vang dau tien cua trang de nhay thang vao trinh sua."""
     first_yellow = {}
@@ -212,7 +247,7 @@ def quality_rows(segments, total_pages=None, done_pages=None, limit=60):
                                     s.get("seg_key") or "")
     rows = []
     for r in review_first_pages(segments, total_pages, done_pages,
-                                limit=limit):
+                                limit=limit, ocr_pages=ocr_pages):
         parts = []
         if r["real_yellow"]:
             parts.append(f"{r['real_yellow']} chỗ vàng thân bài")
@@ -224,6 +259,8 @@ def quality_rows(segments, total_pages=None, done_pages=None, limit=60):
             parts.append(f"{r['num_mismatch']} lệch số/liều")
         if r["missing"]:
             parts.append(f"{r['missing']} nghi thiếu câu")
+        for reason in (r.get("ocr_reasons") or [])[:2]:
+            parts.append("OCR: " + reason)
         rows.append({"page": r["page"],
                      "seg_key": first_yellow.get(r["page"], ""),
                      "score": r["score"],

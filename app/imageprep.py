@@ -379,3 +379,15 @@ def osd_rotation(img, tesseract_cmd=None):
     except Exception:
         pass
     return 0
+
+
+def deskew_for_lens(img, settings=None, page=None):
+    """1.6.9.0 (5): chinh thang trang/anh nghieng TRUOC khi gui Lens.
+
+    Chi xoay khi goc chac chan (core1690_b.detect_skew); khong chac
+    thi tra nguyen anh goc. Tra (anh, bao_cao{goc, applied, summary_vi})
+    de log/giao dien bao dung goc + trang. Khung Lens doc tren anh da
+    thang anh xa ve goc bang core1690_b.map_bbox(..., back=True)."""
+    from . import core1690_b
+
+    return core1690_b.deskew_for_lens(img, settings=settings, page=page)

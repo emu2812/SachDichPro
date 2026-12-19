@@ -358,9 +358,26 @@ def _lens_only_lines(rgb, src, st, dig):
         return []
     res = {"blocks": [], "text": "", "low_conf_words": [], "low_sticky": [], "warnings": [], "failed_regions": [],
            "_lens_layout": True}
+    # 1.6.9.0 (5): hinh/trang nghieng -> chinh thang ban GUI Lens khi
+    # goc chac chan; anh goc giu nguyen, khung Lens anh xa nguoc ve
+    # toa do goc o duoi. Cache-only: khong gui gi, khong xoay (ban doc
+    # da luu o toa do goc) - offline/cache khong bi anh huong.
+    _deskew = {"angle": 0.0, "applied": False}
+    _lens_rgb = rgb
+    if not st.get("_cache_only"):
+        try:
+            from . import core1690_b as _c1690
+
+            _lens_rgb, _deskew = _c1690.deskew_for_lens(
+                rgb, settings=st, page=st.get("_page_no"))
+        except Exception:  # noqa: BLE001 - chinh thang loi thi gui goc
+            _lens_rgb, _deskew = rgb, {"angle": 0.0, "applied": False}
     try:
+        _st1690 = dict(st, _deskew_angle=float(_deskew.get("angle") or 0.0)) \
+            if _deskew.get("applied") else st
         with ocr_lens.image_key(dig):
-            res = ocr_lens.apply_lens(rgb, res, src, st, picture=True)
+            res = ocr_lens.apply_lens(_lens_rgb, res, src, _st1690,
+                                      picture=True)
     except ocr_lens.LensModeChanged:
         return None
     lz = res.get("lens") or {}
@@ -417,10 +434,22 @@ def _lens_only_lines(rgb, src, st, dig):
         if sum(ch.isalpha() for ch in txt) < 2:
             continue
         bbf = [float(v) for v in bb]
+        if _deskew.get("applied"):
+            # Khung Lens o toa do anh da thang -> ve toa do anh GOC.
+            from . import core1690_b as _c1690b
+
+            bbf = _c1690b.map_bbox(bbf, rgb.size, _deskew["angle"],
+                                   back=True)
+            for _w in ws:
+                if _w.get("bbox"):
+                    _w["bbox"] = _c1690b.map_bbox(
+                        _w["bbox"], rgb.size, _deskew["angle"], back=True)
         if _ink is not None:
             bbf = _grow_to_ink(_ink, bbf)
         L = {"text": txt, "bbox": bbf, "words": [(str(w["text"]), _conf(w)) for w in ws],
-             "wd": ws, "lens": True, "lens_only": True, "old_min_conf": None, "lens_bbox": [float(v) for v in bb]}
+             "wd": ws, "lens": True, "lens_only": True, "old_min_conf": None, "lens_bbox": [float(v) for v in bb],
+             "deskew_angle": float(_deskew.get("angle") or 0.0)
+             if _deskew.get("applied") else 0.0}
         dw, whole = _line_doubt_words(L, low_set, src)
         L["doubt_words"] = dw
         L["doubt"] = bool(dw or whole)
@@ -1097,6 +1126,38 @@ def redraw(img_bytes, translate_line, needs_review=None, keep_line=None, dst=Non
         if _got[0] is None:
             return None, _got[1]
         orig, rgb, lines, n_noise = _got
+        # 1.6.9.0 (4): doi chieu nhan goc vs ket qua tung dong; dong
+        # thieu da vang o duoi + liet ke trang/khung/diem bam o day.
+        _fig_outcomes = {}
+
+        def _fig_report(default_status=None, reason_vi=None):
+            try:
+                import hashlib as _hl1690
+
+                from . import core1690_b as _c1690f
+
+                _ocs = []
+                for _L in lines:
+                    _oc = dict(_fig_outcomes.get(id(_L)) or {})
+                    if not _oc.get("status"):
+                        _oc["status"] = default_status or "missing"
+                    if reason_vi and _oc["status"] not in (
+                            "translated", "translated_yellow", "kept_ok"):
+                        _oc.setdefault("reason_vi", reason_vi)
+                    _oc.setdefault("translation",
+                                   _trs.get(id(_L), ""))
+                    _ocs.append(_oc)
+                _rep = _c1690f.figure_label_report(
+                    lines, _ocs,
+                    page=(settings or {}).get("_page_no")
+                    or (settings or {}).get("page_no"),
+                    image_size=rgb.size,
+                    image_key=_hl1690.sha1(img_bytes).hexdigest()[:16])
+                _c1690f.record_figure_report(_rep)
+                return _rep
+            except Exception:  # noqa: BLE001 - bao cao khong lam hong ve
+                return None
+
         has_alpha = _really_transparent(orig)  # FIX-PC1 (b): RGBA duc (alpha 255 het) = anh DUC
         if prefetch_lines is not None:
             # S2: gom lo moi dong chu trong hinh thanh lo day truoc khi dich
@@ -1132,6 +1193,7 @@ def redraw(img_bytes, translate_line, needs_review=None, keep_line=None, dst=Non
                     if _ctx is not None:
                         _ctx.__exit__(None, None, None)
             except Exception as e:  # noqa: BLE001
+                _fig_report("failed", "bộ dịch lỗi, giữ gốc + tô vàng")
                 return None, f"loi_dich:{type(e).__name__}"
             if isinstance(_tr, tuple) and len(_tr) == 2 \
                     and isinstance(_tr[1], dict):
@@ -1139,6 +1201,7 @@ def redraw(img_bytes, translate_line, needs_review=None, keep_line=None, dst=Non
                     _user_edited.add(id(L))
                 _tr = _tr[0]
             if not _tr or not str(_tr).strip():
+                _fig_report("missing", "bản dịch rỗng, giữ gốc + tô vàng")
                 return None, "ban_dich_rong"
             _trs[id(L)] = str(_tr)
         _cache_key = None
@@ -1150,6 +1213,14 @@ def redraw(img_bytes, translate_line, needs_review=None, keep_line=None, dst=Non
                 [_trs.get(id(L)) for L in lines])
             _hit = _redraw_cache_get(_cache_key)
             if _hit is not None:
+                # Ban ve da luu: ghi lai bao cao nhan (chong trung) de
+                # danh sach thieu van co khi xuat tu ban da dich.
+                try:
+                    from . import core1690_b as _c1690h
+                    _c1690h.record_figure_report(
+                        (_hit[1] or {}).get("figure_labels"))
+                except Exception:  # noqa: BLE001
+                    pass
                 return _hit
         except Exception:  # noqa: BLE001
             _cache_key = None
@@ -1182,9 +1253,11 @@ def redraw(img_bytes, translate_line, needs_review=None, keep_line=None, dst=Non
         for L in lines:
             if L.get("keep_orig"):
                 hl.append(L)  # PICLENS-2: Lens khong doc dong nay -> giu net goc + vang (khong dich chu may)
+                _fig_outcomes[id(L)] = {"status": "kept_yellow"}
                 continue
             tr = _trs.get(id(L))
             if not tr or not str(tr).strip():
+                _fig_report("missing", "bản dịch rỗng, giữ gốc + tô vàng")
                 return None, "ban_dich_rong"
             # Sua tay dong nay = user da doi chieu goc -> het vang nghi OCR
             # (vang cham net ke van giu o duoi qua touch).
@@ -1197,16 +1270,23 @@ def redraw(img_bytes, translate_line, needs_review=None, keep_line=None, dst=Non
                 info["same"] += 1
                 if _doubt0 or _real_words(L["text"]):
                     hl.append(L)
+                    _fig_outcomes[id(L)] = {"status": "same_yellow",
+                                            "translation": tr}
+                else:
+                    _fig_outcomes[id(L)] = {"status": "kept_ok",
+                                            "translation": tr}
                 continue
             x0, y0, x1, y1 = L["bbox"]
             pad = max(1, int(round(0.1 * (y1 - y0))))  # FIX-PC1 (b): vung xoa gom ca vien khu rang cua net chu
             po = (max(0, x0 - pad), max(0, y0 - pad), min(rgb.width, x1 + pad), min(rgb.height, y1 + pad))
             patch = clean_line_patch(rgb, (x0, y0, x1, y1), po)
             if patch is None:
+                _fig_report("failed", "không xoá được nét chữ gốc an toàn, giữ gốc + tô vàng")
                 return None, "khong_xoa_duoc_net_chu"  # fallback: giu anh + chu thich vang
             f, px, org_m, box_m = _fit_match(dr, str(tr), x0, y0, x1, y1, ink_all, rgb.width, rgb.height, L["text"],
                                              _pxs.get(id(L)))
             if f is None:
+                _fig_report("failed", "bản dịch không vừa khung nhãn, giữ gốc + tô vàng")
                 return None, "ban_dich_khong_vua_khung"
             touch = False
             if rule is not None:
@@ -1214,7 +1294,11 @@ def redraw(img_bytes, translate_line, needs_review=None, keep_line=None, dst=Non
                 touch = bool(sub.size and (sub > 0).mean() > 0.01)
             doubt = _doubt0
             plan.append((L, str(tr), patch, f, doubt or touch, touch, po, org_m, box_m))
+            _fig_outcomes[id(L)] = {
+                "status": "translated_yellow" if (doubt or touch)
+                else "translated", "translation": str(tr)}
         if not plan and not hl:
+            _fig_report()
             return None, "khong_doi"
         # FIX-PC1 (b, mat do ck1 image11): phong ve khac phong goc -> moi dong vua khung o co khac nhau (29..34 px) ->
         # cac dong CUNG CO goc (co chu goc lech <= 25 %) dung CHUNG co nho nhat trong nhom (deu co nhu ban goc)
@@ -1244,11 +1328,16 @@ def redraw(img_bytes, translate_line, needs_review=None, keep_line=None, dst=Non
             _pa = np.asarray(pimg).astype(int)  # nen CUC BO = trung vi vien vung xoa (nen mau / gradient)
             _bgl = np.median(np.concatenate([_pa[0], _pa[-1], _pa[:, 0], _pa[:, -1]]), axis=0)
             if _aft.size and float((np.abs(_aft - _bgl).sum(axis=2) > 60).mean()) > GHOST_MAX:
+                _fig_report("failed", "còn bóng nét chữ gốc sau khi xoá, giữ gốc + tô vàng")
                 return None, "khong_xoa_duoc_net_chu"
             if yellow and on_graphic(rgb, L["bbox"]) > GRAPHIC_RING_INK:
                 # FIX-PC1 (a): dong nam giua net ve -> KHONG to vang len hinh; vang ghi ra NGOAI anh (chu thich/ghi chu)
                 info["yellow_outside"].append((L["text"], tr))
                 yellow = False
+                # Da dich nhung vang ngoai hinh: van tinh da dich,
+                # khong phai nhan thieu.
+                _fig_outcomes[id(L)] = {"status": "translated_yellow",
+                                        "translation": tr}
             if yellow:  # FIX-PC1: o vang phu CA chu moi (chu moi co the tran khung goc tren nen sach)
                 yb = (box_m[0] - 1, box_m[1] - 1, box_m[2] + 1, box_m[3] + 1)
                 dr.rectangle(list(yb), fill=(255, 255, 0))
@@ -1282,6 +1371,7 @@ def redraw(img_bytes, translate_line, needs_review=None, keep_line=None, dst=Non
             if on_graphic(rgb, L["bbox"]) > GRAPHIC_RING_INK:
                 info["yellow_outside"].append((L["text"], L["text"]))  # FIX-PC1 (a): khong to len net ve
                 info["kept_lines"] = info.get("kept_lines", 0) + 1
+                _fig_outcomes.setdefault(id(L), {"status": "yellow_outside"})
                 continue
             x0, y0, x1, y1 = (int(round(v)) for v in L["bbox"])
             bx = (max(0, x0 - 1), max(0, y0 - 1), min(out.width, x1 + 2), min(out.height, y1 + 2))
@@ -1311,6 +1401,10 @@ def redraw(img_bytes, translate_line, needs_review=None, keep_line=None, dst=Non
         else:
             return None, f"dinh_dang_{fmt}"
         _out_bytes = buf.getvalue()
+        # 1.6.9.0 (4): bao cao nhan hinh day du kem ket qua ve.
+        _frep = _fig_report()
+        if _frep:
+            info["figure_labels"] = _frep
         if _cache_key:
             _redraw_cache_put(_cache_key, _out_bytes, info, _cache_base)
         return _out_bytes, info

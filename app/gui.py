@@ -1824,9 +1824,9 @@ class App(_BASE_TK):
         # GOP voi "Quên các chỗ đã sửa trong Word" -> 1 nut trong Cai dat > Nang cao.
         fm.add_command(label=self.t("menu_history"), command=self._show_history)  # 1.6.8
         fm.add_separator()
-        # 1.6.8.8 lane B (A1/R3-1/R3-4/R3-5): nut that, noi vao loi san co.
-        fm.add_command(label="Kiểm tra nhanh trước khi dịch", command=self._show_preflight)
-        fm.add_command(label="Dịch tiếp hôm nay", command=self._today_start)
+        # 1.6.9.0 don giao dien: "Kiem tra nhanh truoc khi dich" +
+        # "Dich tiep hom nay" trung dung 2 nut o man hinh chinh
+        # (btn_preflight/btn_today) -> bo khoi menu, khong mat duong.
         # 1.6.8.9 don giao dien: 4 nut Sao luu/Khoi phuc/Don dem/Quay lai
         # trung y het nut trong Cai dat > Nang cao -> bo khoi menu (van con
         # duong o Nang cao). Thay bang gop/tach/nen trong luong san co.
@@ -1840,6 +1840,8 @@ class App(_BASE_TK):
                        command=self._figure_refs_dialog)
         fm.add_command(label="Kiểm tra bản xuất so với gốc…",
                        command=self._compare_export_dialog)
+        fm.add_command(label="Nhãn hình còn thiếu…",
+                       command=self._figure_labels_dialog)
         fm.add_separator()
         fm.add_command(label=self.t("menu_exit"), command=self.destroy)
         m.add_cascade(label=self.t("menu_file"), menu=fm)
@@ -5981,6 +5983,61 @@ class App(_BASE_TK):
             win.destroy()
 
         lb.bind("<Double-Button-1>", _jump)
+
+    def _figure_labels_dialog(self):
+        """1.6.9.0 (4)+(5): danh sach nhan hinh con thieu (giu goc +
+        vang) kem trang/khung, bam dup nhay toi trang; kem cac trang
+        da xoay chinh thang truoc Lens (goc do that)."""
+        from . import core1690_b as _c1690
+
+        reps = _c1690.figure_reports()
+        missing = _c1690.missing_figure_labels()
+        rows = []  # (trang nhay hoac None, dong chu)
+        for rep in reps:
+            rows.append((rep.get("page"), rep.get("summary_vi") or ""))
+        for it in missing:
+            pg = it.get("page")
+            bb = it.get("bbox") or [0, 0, 0, 0]
+            rows.append((pg,
+                         f"THIẾU nhãn: “{it.get('text') or ''}”"
+                         + (f" ở trang {pg}" if pg else "")
+                         + f" (khung {bb[0]:.0f},{bb[1]:.0f}–"
+                           f"{bb[2]:.0f},{bb[3]:.0f} trên hình) — "
+                         + str(it.get("reason_vi") or "")))
+        for rep in _c1690.deskew_reports():
+            rows.append((rep.get("page"), rep.get("summary_vi") or ""))
+        if not rows:
+            rows = [(None, "Chưa có hình nào được kiểm nhãn trong phiên "
+                           "này. Dịch/xuất một sách có hình, nhãn nào "
+                           "chưa dịch được sẽ hiện ở đây (giữ gốc + "
+                           "tô vàng, không mất chữ).")]
+        win = tk.Toplevel(self)
+        win.title("Nhãn hình còn thiếu")
+        win.transient(self)
+        lb = tk.Listbox(win, width=96, height=min(24, len(rows)))
+        lb.pack(fill="both", expand=True, padx=8, pady=8)
+        for _pg, line in rows:
+            lb.insert("end", line)
+        total = sum(int(r.get("total") or 0) for r in reps)
+        done = sum(int(r.get("translated") or 0) for r in reps)
+        ttk.Label(win, text=f"Nhãn hình đã dịch {done}/{total} · "
+                            f"còn thiếu {len(missing)} (giữ gốc + vàng). "
+                            "Bấm đúp một dòng có trang để nhảy tới trang đó.",
+                  style="Muted.TLabel").pack(pady=(0, 8))
+
+        def _jump(_e=None):
+            sel = lb.curselection()
+            if not sel:
+                return
+            pg = rows[sel[0]][0]
+            if pg:
+                self._range_set_box(str(pg))
+                self.set_status(
+                    f"Đã đặt ô Trang: = {pg} (trang PDF) để xem chỗ vàng.")
+                win.destroy()
+
+        lb.bind("<Double-Button-1>", _jump)
+        return win
 
     def _compare_export_dialog(self):
         """Kiem ban xuat so goc (trang/doan/hinh/bang), bam dup dong lech
@@ -15816,6 +15873,10 @@ class App(_BASE_TK):
                         if manual and os.path.exists(dst):
                             _hist.append((src, dst, "error"))
                         continue
+                    # 1.6.9.0: tin hieu trang quet/Lens cho soát truoc
+                    # (trinh sua + hop bao cao dung khi co).
+                    if rep.get("scan_pages"):
+                        self._ocr_pages = list(rep["scan_pages"])
                     summaries.append(self._layout_report_text(rep, format_layout_report))  # B5 + AE
                     try:  # 1.6.8.9: kiem ban xuat so goc ngay sau xuat
                         _outp = rep.get("output_path") or dst
@@ -16818,7 +16879,12 @@ class App(_BASE_TK):
                 _store = self.translator.edit_store()
                 _book = self.translator.set_book_context(_src)
                 _segs = _store.list_segments(_book)
-                _rows = _ER.quality_rows(_segs)
+                _ocr_pages = getattr(self, "_ocr_pages", None) or [
+                    {"page": _i + 1, "mean_conf": _p.get("ocr_conf")}
+                    for _i, _p in enumerate(
+                        getattr(self, "pages", None) or [])
+                    if isinstance(_p.get("ocr_conf"), (int, float))]
+                _rows = _ER.quality_rows(_segs, ocr_pages=_ocr_pages)
             if _rows:
                 ttk.Label(win, text="Trang cần soát trước — bấm đúp để "
                                     "mở sửa đúng trang:",
@@ -19689,6 +19755,19 @@ class App(_BASE_TK):
         _wrap_self(_lb9)
         self.chk_compress_scan = _cb9
         row += 1
+        # 1.6.9.0 (5): chinh thang trang/hinh nghieng truoc Lens, chi
+        # khi goc chac chan; mac dinh BAT (ocr_deskew san co), tat duoc.
+        self.deskew_var = tk.BooleanVar(
+            value=bool(self.settings.get("ocr_deskew", True)))
+        _fr10, _lb10, _cb10 = self._mk_check(
+            f, "Chỉnh thẳng trang/hình nghiêng trước khi Lens đọc "
+               "(chỉ khi đo chắc góc, bản gốc giữ nguyên)",
+            self.deskew_var)
+        _fr10.grid(row=row, column=0, columnspan=4, sticky="we",
+                   padx=6, pady=(6, 1))
+        _wrap_self(_lb10)
+        self.chk_deskew = _cb10
+        row += 1
         # Quen moi cho da sua (gop 2 nut Quen)
         ttk.Button(f, text=self.t("btn_forget_all_fixes"), command=self._forget_all_fixes).grid(
             row=row, column=0, columnspan=2, sticky="w", padx=6, pady=(4, 6))
@@ -20004,6 +20083,9 @@ class App(_BASE_TK):
             # Cong tac Nang cao la lua chon cuoi cua user (ke ca tat nen
             # khi dang dung mau chia se).
             self.settings["compress_scan_pdf"] = bool(_cv.get())
+        _dv = getattr(self, "deskew_var", None)
+        if _dv is not None:
+            self.settings["ocr_deskew"] = bool(_dv.get())
         self._save_settings_attention()  # T5
         self._save_settings_speed()  # P5
         migrate_settings_1683(self.settings)  # giu gia tri thuan Lens + Google + lua chon da bo

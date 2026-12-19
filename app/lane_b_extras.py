@@ -419,6 +419,12 @@ def recall_file_settings(store, path):
 
 # ---------------------------------------------------------------- changelog
 CHANGELOG = {
+    "1.6.9.0": [
+        "Đoạn trùng lặp trong sách dùng lại bản dịch; sửa tay một chỗ áp cho mọi chỗ giống hệt, không gửi Google lại.",
+        "Trang quét/Lens kém được xếp hạng kèm lý do để soát trước; câu cắt qua cột/trang được nối đúng thứ tự đọc, chỗ chưa chắc được báo soát.",
+        "Nhãn chữ trong hình được đối chiếu đủ/thiếu kèm trang và khung; nhãn thiếu giữ gốc và tô vàng, không mất lặng lẽ.",
+        "Trang/ảnh quét nghiêng được chỉnh thẳng trước khi Lens đọc khi góc chắc chắn, bản gốc giữ nguyên; giao diện bỏ mục trùng lặp, vẫn chỉ Lens đọc và Google dịch.",
+    ],
     "1.6.8.9": [
         "Trình sửa học từ chỗ bạn sửa tay, kiểm nhất quán thuật ngữ, tìm–thay toàn cuốn, dọn dấu câu/khoảng trắng, danh sách viết tắt và tên riêng giữ nguyên.",
         "Đoạn khó, nhảy theo trang in/chương, phiên soát tiếp nối kèm ước lượng thời gian, kiểm dấu/phông/tràn khung trước xuất, sao lưu và hoàn tác cả phiên sửa.",

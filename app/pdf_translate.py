@@ -5155,6 +5155,40 @@ def _xcol_pair_blocks(tb_, report):
         report["xcol_pair"] = report.get("xcol_pair", 0) + 1
 
 
+def _join_check_1690(blocks, report, pno=None):
+    """1.6.9.0 Lane A: kiem tra noi cau qua cot/khoi TRUOC khi dich,
+    bo sung cho _xcol_join_fragments/_xcol_pair_blocks (2 duong cu chi
+    bat A ket thuc chu/so khong dau cau + B chu thuong cung font).
+    Cap chac chan con sot (A dung o dau phay/cham phay/tu noi/gach
+    noi, B mo dau so/Hy Lap/ten rieng/quote) -> danh dau cap
+    _xcol_pid de dich CA CAU 1 lan bang co che san co. Nghi ngo chua
+    chac -> dem + canh bao tieng Viet de soát, KHONG doan noi.
+    Tra (so cap noi, so cap nghi)."""
+    from .core1690_a import find_join_candidates
+
+    joined = review = 0
+    for cand in find_join_candidates(blocks):
+        a, b = blocks[cand["a"]], blocks[cand["b"]]
+        if cand["verdict"] == "join":
+            if a.get("_xcol_pid") is not None or b.get("_xcol_pid") is not None:
+                continue
+            pid = next(_XCOL_PAIR_IDS)
+            a["_xcol_pid"], a["_xcol_role"] = pid, "a"
+            b["_xcol_pid"], b["_xcol_role"] = pid, "b"
+            joined += 1
+            report["join1690_pair"] = report.get("join1690_pair", 0) + 1
+        elif cand["verdict"] == "review":
+            review += 1
+            report["join1690_review"] = report.get("join1690_review", 0) + 1
+            if pno is not None:
+                report.setdefault("join_review_pages", []).append(pno + 1)
+                report["warnings"].append(
+                    f"Trang {pno + 1}: {cand['reason']} "
+                    f"(đoạn kết thúc “…{str(a.get('text') or '')[-40:]}” → "
+                    f"đoạn sau “{str(b.get('text') or '')[:40]}…”)")
+    return joined, review
+
+
 _XPAGE_ABBR = frozenset(("e.g", "i.e", "al", "fig", "figs", "vs", "cf", "approx", "etc", "ref", "refs", "no", "vol",
                          "dr", "mr", "mrs", "st", "ca", "resp", "eq", "tab", "sp", "spp"))
 
@@ -5203,7 +5237,15 @@ def _xpage_peek_next(src_page, a):
             return None
         _last = re.sub(r"[^\w]", "", str(a["text"]).split()[-1].lower())
         if not (tb[:1].islower() or tb[:1] == "(" or _last in _XCOL_OPEN_WORDS):
-            return None  # khoi than dau trang sau la cau MOI -> khong noi
+            # 1.6.9.0: A dung o dau phay/cham phay/gach noi + B mo dau
+            # so/Hy Lap/quote/ten rieng van la 1 cau qua trang.
+            from .core1690_a import join_verdict as _jv1690
+            _v = _jv1690(a.get("text"), tb, relation="cross_page",
+                         size_diff=float(a.get("size") or 0)
+                         - float(b.get("size") or 0),
+                         font_same=(b.get("font") == a.get("font")))
+            if _v["verdict"] != "join":
+                return None  # khoi than dau trang sau la cau MOI -> khong noi
         head = _xpage_head(tb)
         # V168-NEXT-8b: khoi B CHI gom phan dau (khong con gi sau het cau) -> khong noi (B se trong)
         if head and len(head) >= len(re.sub(r"\s+", " ", tb).strip()) - 2:
@@ -5532,6 +5574,9 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
         try:
             _sk2 = {_map[i] for i in _skip} if len(_nb) != len(blocks) or blocks is _nb else set(_skip)
             _xcol_join_fragments([b for i, b in enumerate(blocks) if i not in _sk2 and i not in hf_idx], report)
+            # 1.6.9.0 Lane A: kiem tra noi cau con sot truoc khi dich
+            _join_check_1690([b for i, b in enumerate(blocks) if i not in _sk2 and i not in hf_idx],
+                             report, pno=pno)
         except Exception as e:  # noqa: BLE001 - FIX-F9 (ROOTCAUSE-2b item 7): lop noi manh cau
             # qua cot that bai KHONG duoc im lang - ghi log + canh bao (giu nguyen cac khoi).
             log_event("WARNING", "E-LAY-01", f"Trang {pno + 1}: noi manh cau qua cot loi: {e}")
@@ -5738,7 +5783,8 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
                 if _k in hf_idx or (_o.get("font"), round(float(_o.get("size") or 0), 1)) != _df:
                     continue
                 _ta = str(_o.get("text") or "").rstrip()
-                if (len(_ta.split()) >= 4 and not _XCOL_END_RE.search(_ta) and _ta[-1:].isalnum()
+                if (len(_ta.split()) >= 4 and not _XCOL_END_RE.search(_ta)
+                        and (_ta[-1:].isalnum() or _ta[-1:] in ",;-(")
                         and _o.get("_xcol_pid") is None and not _o.get("_xcol_frag") and _xp_plain(_k)
                         and _formula_segments(_o) is None):
                     _xpg_ia = _k
@@ -5759,7 +5805,8 @@ def _translate_text_page_core(page, src_page, translator, opts, report, pno):
                 if not head:
                     return None
                 wa = f"Trang {pno + 1}: {_block_ref(pno, i)}"
-                send = str(b["text"]).rstrip() + " " + head
+                _bt = str(b["text"]).rstrip()
+                send = _bt + head if _bt.endswith("-") else _bt + " " + head
                 n0 = len(report.get("_flag_where") or [])
                 trans = _translate_one(translator, send, src, dst, glossary, specialty, report, wa)
                 if not trans or not trans.strip() or _same_as_src(send, trans):
@@ -12866,7 +12913,9 @@ def enumerate_page_picture_lines(page, opts, state=None):
             continue
         seen_dig.add(dig)
         keep = _pic_keep_fn(words, m0, (int(info[2]), int(info[3])))
-        out.extend(PX.enumerate_lines(raw, keep_line=keep, dst=dst, src=src, settings=opts))
+        out.extend(PX.enumerate_lines(
+            raw, keep_line=keep, dst=dst, src=src,
+            settings=dict(opts, _page_no=page.number + 1)))
     return out
 
 
@@ -13086,7 +13135,8 @@ def _redraw_pdf_pictures(page, translator, opts, report, pno, state):
             _cap = []
             _new, _res = PX.redraw(
                 _buf.getvalue(), _make_tl("", _cap), _nr, dst=dst, src=src,
-                settings=opts, prefetch_lines=_pf_lines,
+                settings=dict(opts, _page_no=pno + 1),
+                prefetch_lines=_pf_lines,
                 line_context=_make_line_ctx(""))
             if _new is None:
                 _ledger_pic_lines(_cap, kept=True)
@@ -13162,7 +13212,8 @@ def _redraw_pdf_pictures(page, translator, opts, report, pno, state):
             try:
                 new, res = PX.redraw(
                     raw, _make_tl(dig[:6], _cap), _nr, keep_line=_keep,
-                    dst=dst, src=src, settings=opts,
+                    dst=dst, src=src,
+                    settings=dict(opts, _page_no=pno + 1),
                     prefetch_lines=_pf_lines,
                     line_context=_make_line_ctx(dig[:6]))
             except Exception as e:  # noqa: BLE001
@@ -13216,7 +13267,8 @@ def _redraw_pdf_pictures(page, translator, opts, report, pno, state):
                     from . import imageprep
 
                     _prgb = imageprep.load_image(io.BytesIO(raw))
-                    raw_lines = [L for L in PX.ocr_lines_checked(_prgb, src, opts)
+                    raw_lines = [L for L in PX.ocr_lines_checked(
+                        _prgb, src, dict(opts, _page_no=pno + 1))
                                  if _keep(L) and not PX.is_dst_lang(L["text"], dst)
                                  and PX.is_text_like(L, _prgb)]  # FIX-PC1 (a): net ve doc thanh chu -> bo
                 except Exception as e:  # noqa: BLE001
@@ -14682,7 +14734,8 @@ def _ocr_scan_page(src_path, src_page, pno, opts, tesseract_cmd, report, render,
         try:
             big = render(src_path, pno, dpi=hi)
             with _lens_key((src_path, pno)):
-                res = ocr(big, opts["src_lang"], opts, tesseract_cmd)
+                res = ocr(big, opts["src_lang"],
+                          dict(opts, _page_no=pno + 1), tesseract_cmd)
             scale_ocr_result(res, img.size[0] / float(big.size[0]), img.size[1] / float(big.size[1]))
             report.setdefault("scan_ocr_native_dpi", []).append({"page": pno + 1, "dpi": hi, "base_dpi": base})
             return img, res
@@ -14697,7 +14750,8 @@ def _ocr_scan_page(src_path, src_page, pno, opts, tesseract_cmd, report, render,
         finally:
             del big
     with _lens_key((src_path, pno)):
-        return img, ocr(img, opts["src_lang"], opts, tesseract_cmd)
+        return img, ocr(img, opts["src_lang"],
+                        dict(opts, _page_no=pno + 1), tesseract_cmd)
 
 
 def translate_pdf_layout(src_path, dst_path, translator, opts, tesseract_cmd=None, progress=None):
@@ -15312,9 +15366,63 @@ def _translate_pdf_layout_inner(
                     for b in blocks
                     if isinstance(b.get("conf"), (int, float)) and 0 <= b["conf"] and not _ocr_conf_ok(b)
                 )
+                # 1.6.9.0 Lane A: tin hieu chat luong OCR/Lens cua trang
+                # de xep hang soát truoc kem ly do tieng Viet.
+                _confs = [float(b["conf"]) for b in blocks
+                          if isinstance(b.get("conf"), (int, float))
+                          and 0 <= b["conf"] <= 100]
                 report["scan_pages"].append(
-                    {"page": pno + 1, "blocks": len(blocks), "low_conf": low}
+                    {"page": pno + 1, "blocks": len(blocks), "low_conf": low,
+                     "low_conf_words": len(res.get("low_conf_words") or ()),
+                     "failed_regions": len(res.get("failed_regions") or ()),
+                     "lens_pending": bool(res.get("lens_pending")),
+                     "budget_hit": bool(res.get("budget_hit")),
+                     "ocr_by": res.get("ocr_by") or "",
+                     "mean_conf": (round(sum(_confs) / len(_confs), 1)
+                                   if _confs else None),
+                     "deskew_angle": (res.get("deskew") or {}).get("angle")
+                     if (res.get("deskew") or {}).get("applied") else None}
                 )
+                _dsk = res.get("deskew") or {}
+                if _dsk.get("applied") and _dsk.get("summary_vi"):
+                    # 1.6.9.0 (5): bao ro trang nghieng da xoay truoc
+                    # Lens; anh/trang goc giu nguyen, khung ve toa do goc.
+                    report["warnings"].append(_dsk["summary_vi"])
+                try:
+                    from .core1690_a import (cross_page_candidate as _cpc,
+                                              rank_ocr_pages as _rank_ocr)
+                    report["ocr_review_pages"] = _rank_ocr(
+                        report["scan_pages"])
+                    # Cau cat qua trang o trang QUET: chua noi tu dong
+                    # (bo cuc scan khac) nhung phai bao de soát, khong
+                    # de 2 manh dich rieng trong im lang.
+                    _body = [b for b in blocks
+                             if len(str(b.get("text") or "").split()) >= 4
+                             and b.get("bbox")]
+                    _prev = report.get("_scan_last_block")
+                    if _prev and _prev.get("page") == pno and _body:
+                        _first = min(_body, key=lambda b: (b["bbox"][0],
+                                                           b["bbox"][1]))
+                        _v = _cpc(_prev["block"], _first)
+                        if _v["verdict"] in ("join", "review"):
+                            report["join1690_scan_review"] = \
+                                report.get("join1690_scan_review", 0) + 1
+                            report.setdefault("join_review_pages",
+                                              []).append(pno + 1)
+                            report["warnings"].append(
+                                f"Trang {pno}–{pno + 1} (quét): "
+                                f"{_v['reason']} — hai mảnh đang dịch "
+                                f"riêng, cần soát chỗ ngắt qua trang")
+                    if _body:
+                        _last = max(_body, key=lambda b: (b["bbox"][0],
+                                                          b["bbox"][1]))
+                        report["_scan_last_block"] = {
+                            "page": pno + 1,
+                            "block": {k: _last.get(k) for k in
+                                      ("text", "bbox", "font", "size",
+                                       "role")}}
+                except Exception as _e_q:  # noqa: BLE001 - chi bao cao
+                    _silent(report, "ocr_quality1690", _e_q, pno)
                 # A-17: trang scan fail-closed theo muc trang: khong co
                 # dong OCR nao -> giu nguyen trang; >50% dong tin cay
                 # thap -> giu nguyen ca trang (khong dich nua trang,
@@ -15798,6 +15906,17 @@ def format_layout_report(report, lang="vi"):
         lines.append(
             L("lrep_scan", list=", ".join(L("lrep_scan_item", p=s["page"], b=s["blocks"], w=s["low_conf"]) for s in scan))
         )
+        # 1.6.9.0 Lane A: trang OCR/Lens kem nhat + ly do, soát truoc
+        try:
+            from .core1690_a import ocr_review_text, rank_ocr_pages
+            _rows = report.get("ocr_review_pages") or rank_ocr_pages(scan)
+            _txt = ocr_review_text(_rows)
+            if _txt:
+                lines.append(_txt if lang == "vi" else
+                             "Scanned/Lens pages to review first: "
+                             + ", ".join(str(r["page"]) for r in _rows[:10]))
+        except Exception:  # noqa: BLE001 - bao cao khong bao gio hong
+            pass
     audit = report.get("audit")
     if audit:
         lines.append(L("lrep_audit", e=len(audit["errors"]), w=len(audit["warnings"])))
